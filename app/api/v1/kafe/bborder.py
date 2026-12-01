@@ -1,29 +1,36 @@
+
 from datetime import date
 import select
 
 from fastapi import APIRouter, Depends, HTTPException
-from requests import session
 from sqlalchemy import Subquery
+
 from app.auth import get_current_user
 from app.database import SessionDBKafe, SessionDBKafeLogin, get_session
-from sqlmodel import Session, select,func
+from sqlmodel import Session, select, func
+
 from app.model.kafe import bboreder
 from app.model.kafe.bboreder import Bborder
 from app.model.kafe.member import Member
 from app.model.kafe.orderstock import Orderstock
 from app.model.kafe.belanja import Belanja
+
 from app.request.pengecekaan_request import PengecekaanRequest
 from app.request.updatepengecekaanrequest import UpdatePengecekaan
 from app.request.updatestockpengecekaan import UpdateStockPengecekaan
+
 router = APIRouter()
 
-    
+
+# ============================================================
+# GET ALL ORDER BELUM CHECKED
+# ============================================================
+
 @router.get("/getall")
 def get_all(
     session: SessionDBKafe,
     current_user: dict = Depends(get_current_user)
 ):
- 
     query = (
         select(Bborder)
         .where(Bborder.Checked == 0)
@@ -34,14 +41,18 @@ def get_all(
 
     return {
         "data": results
-    }  
+    }
+
+
+# ============================================================
+# GET ALL ORDER SUDAH CHECKED
+# ============================================================
 
 @router.get("/getallchecked")
 def get_all_checked(
     session: SessionDBKafe,
     current_user: Member = Depends(get_current_user)
 ):
- 
     query = (
         select(Bborder)
         .where(Bborder.Checked == 1)
@@ -52,9 +63,18 @@ def get_all_checked(
 
     return {
         "data": results
-    }  
+    }
+
+
+# ============================================================
+# GET BBORDER
+# ============================================================
+
 @router.get("/")
-def get_bborder(session: Session = Depends(get_session),current_user: dict = Depends(get_current_user)):
+def get_bborder(
+    session: Session = Depends(get_session),
+    current_user: dict = Depends(get_current_user)
+):
     try:
         subquery = (
             select(func.count(Orderstock.IDOrder))
@@ -63,100 +83,176 @@ def get_bborder(session: Session = Depends(get_session),current_user: dict = Dep
             .scalar_subquery()
         )
 
-        query = select(
+        query = (
+            select(
                 Bborder,
                 func.coalesce(subquery, 0).label("total_items")
-            ).where(Bborder.Checked==False).limit(100).order_by(Bborder.IDOrder.desc())
-
-        
+            )
+            .where(Bborder.Checked == False)
+            .limit(100)
+            .order_by(Bborder.IDOrder.desc())
+        )
 
         results = session.exec(query).all()
 
         data = []
+
         for bborder, total in results:
-            item = bborder.dict()    
+            item = bborder.dict()
             item["total_items"] = total
             data.append(item)
 
-        return  {"data": data,
-                "paging": {
-                 "total": total
-             }}
+        return {
+            "data": data,
+            "paging": {
+                "total": len(data)
+            }
+        }
 
     except Exception as e:
-        return {"error": str(e)}    
+        return {
+            "error": str(e)
+        }
+
+
+# ============================================================
+# PENGECEKAN ITEM
+# Bborder.Checked TRUE HANYA JIKA SEMUA ITEM CHECKED
+# ============================================================
 
 @router.put("/pengecekaan")
 def pengecekaan(
     req: PengecekaanRequest,
     session: SessionDBKafe,
-   current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_current_user)
 ):
 
+    # --------------------------------------------------------
+    # 1. Cari item yang akan dicek
+    # --------------------------------------------------------
+
     if req.category == "OB":
+
         query = select(Belanja).where(
             Belanja.ID == req.id,
             Belanja.Jenis == req.jenis
         )
-    else:
+
+    elif req.category == "OS":
+
         query = select(Orderstock).where(
             Orderstock.IDOrder == req.id,
             Orderstock.Jenis == req.jenis
         )
-    
+
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Category tidak valid"
+        )
 
     data = session.exec(query).first()
 
-    data1 = session.exec(
-        select(Bborder).where(Bborder.IDOrder == req.id)
+    # --------------------------------------------------------
+    # 2. Cari header order
+    # --------------------------------------------------------
+
+    header = session.exec(
+        select(Bborder).where(
+            Bborder.IDOrder == req.id
+        )
     ).first()
 
     if data is None:
         raise HTTPException(
             status_code=404,
-            detail="Data tidak ditemukan"
+            detail="Item tidak ditemukan"
         )
 
-    if data1 is None:
+    if header is None:
         raise HTTPException(
             status_code=404,
-            detail="Bborder tidak ditemukan"
+            detail="Header order tidak ditemukan"
         )
+
+    # --------------------------------------------------------
+    # 3. Tandai item ini checked
+    # --------------------------------------------------------
 
     data.Checked = 1
 
-    data1.Checked = 1
-    data1.Total = (data1.Total or 0) + req.total
-
     session.add(data)
-    session.add(data1)
+
+    # --------------------------------------------------------
+    # 4. Ambil SELURUH item dalam order
+    # --------------------------------------------------------
+
+    if req.category == "OB":
+
+        all_items = session.exec(
+            select(Belanja).where(
+                Belanja.ID == req.id
+            )
+        ).all()
+
+    else:
+
+        all_items = session.exec(
+            select(Orderstock).where(
+                Orderstock.IDOrder == req.id
+            )
+        ).all()
+
+    # --------------------------------------------------------
+    # 5. Hitung item checked
+    # --------------------------------------------------------
+
+    total_item = len(all_items)
+
+    total_checked = sum(
+        1 for item in all_items
+        if bool(item.Checked)
+    )
+
+    # --------------------------------------------------------
+    # 6. Header hanya checked jika seluruh item checked
+    # --------------------------------------------------------
+
+    semua_checked = (
+        total_item > 0
+        and total_checked == total_item
+    )
+
+    header.Checked = semua_checked
+    header.Total = req.total
+
+    session.add(header)
+
+    # --------------------------------------------------------
+    # 7. Simpan perubahan
+    # --------------------------------------------------------
 
     session.commit()
     session.refresh(data)
+    session.refresh(header)
 
     return {
-        "message": "Berhasil update",
-        "data": data
+        "message": "Berhasil update pengecekan",
+        "data": data,
+        "progress": {
+            "total_item": total_item,
+            "total_checked": total_checked,
+            "belum_checked": total_item - total_checked,
+            "selesai": semua_checked,
+            "Bborder_Checked": header.Checked
+        }
     }
-@router.get("/getbytanggal/{tanggal}")
-def get_by_tanggal(
-    tanggal: date,
-    session: SessionDBKafe,
-    current_user: dict = Depends(get_current_user)
-):
- 
-    query = (
-        select(Bborder)
-        .where(Bborder.Tgl == tanggal)
-        .where(Bborder.Checked == 0)
-        .order_by(Bborder.IDOrder.desc())
-    )
 
-    results = session.exec(query).all()
 
-    return {
-        "data": results
-    }
+# ============================================================
+# GET BBORDER BERDASARKAN TANGGAL CHECKED
+# ============================================================
+
 @router.get("/{tanggal}/tanggal/checked")
 def get_bborder_by_tanggal(
     tanggal: date,
@@ -170,15 +266,103 @@ def get_bborder_by_tanggal(
         .order_by(Bborder.IDOrder.desc())
     )
 
-    return {"data": session.exec(query).all()}
+    return {
+        "data": session.exec(query).all()
+    }
+
+
+# ============================================================
+# GET BBORDER CATEGORY + TANGGAL
+# ============================================================
+
+@router.get("/{Category}/{Tanggal}")
+def GetBYCategoryAndTanggal(
+    session: SessionDBKafe,
+    Category: str,
+    Tanggal: date,
+    current_user: dict = Depends(get_current_user)
+):
+
+    query = select(Bborder).where(
+        Bborder.Category == Category,
+        Bborder.Tgl == Tanggal
+    )
+
+    results = session.exec(query).first()
+
+    if not results:
+
+        latest_query = select(func.max(Bborder.IDOrder))
+        latest_result = session.exec(latest_query).first()
+
+        if latest_result is None:
+            current_id = 1
+        else:
+            current_id = latest_result + 1
+
+        new_bborder = Bborder(
+            IDOrder=current_id,
+            Category=Category,
+            Tgl=Tanggal,
+            Total=0,
+            Aktif=True,
+            Inputer=0,
+            Checked=False,
+            ID_Check=0,
+            Ket="",
+            PengambilanUang=0,
+            PenambahanUang=0
+        )
+
+        session.add(new_bborder)
+        session.commit()
+
+        return {
+            "message": "Data tidak ditemukan"
+        }
+
+    return {
+        "data": results
+    }
+
+
+# ============================================================
+# FILTER CATEGORY
+# ============================================================
+
+@router.get("/category/filter/{category}")
+def filterbycategory(
+    session: SessionDBKafe,
+    category: str,
+    current_user: Member = Depends(get_current_user)
+):
+
+    query = select(Bborder).where(
+        Bborder.Category == category
+    )
+
+    subquery = session.exec(query).all()
+
+    return {
+        "data": subquery
+    }
+
+
+# ============================================================
+# GET BBORDER BY ID ORDER
+# ============================================================
+
 @router.get("/bborder/{id_order}")
 def get_bborder_by_order(
     id_order: int,
     session: SessionDBKafe,
     current_user: Member = Depends(get_current_user),
 ):
+
     bborder = session.exec(
-        select(Bborder).where(Bborder.IDOrder == id_order)
+        select(Bborder).where(
+            Bborder.IDOrder == id_order
+        )
     ).first()
 
     if bborder is None:
@@ -191,39 +375,11 @@ def get_bborder_by_order(
         "message": "Berhasil",
         "data": bborder
     }
-@router.get("/{Category}/{Tanggal}")
-def GetBYCategoryAndTanggal(session:SessionDBKafe, Category:str,Tanggal:str,current_user: dict = Depends(get_current_user)):
-    
-    query = select(Bborder).where(Bborder.Category   == Category, Bborder.Tgl == Tanggal)
-    results = session.exec(query).first()
-    if not results:
-        latest_query = select(func.max(Bborder.IDOrder))
-        latest_result = session.exec(latest_query).first()
-        if latest_result is  None:
-            current_id = 1
-        else:
-            current_id = latest_result + 1
-        new_bborder = Bborder(IDOrder=current_id, Category=Category, Tgl=Tanggal, Total=0, Aktif=True, Inputer=0, Checked=False, ID_Check=0, Ket="")
-        session.add(new_bborder)
-        session.commit()
-        querysearch = select(Bborder).where(Bborder.IDOrder == latest_result)
-        results = session.exec(querysearch).first()
-        return {"message": "Data tidak ditemukan"}
-    return {"data": results}
-
-@router.get("/category/filter/{category}")
-def filterbycategory(
-    session:SessionDBKafe,
-    category:str,
-    current_user: Member = Depends(get_current_user)
-):
-    query=select(Bborder).where(Bborder.Category==category).order_by(Bborder.IDOrder.desc())
-    subquery=session.exec(query).all()
-    return {
-        "data": subquery
-    }
 
 
+# ============================================================
+# GET ORDER BY CATEGORY
+# ============================================================
 
 @router.get("/{Category}")
 def get(
@@ -234,11 +390,16 @@ def get(
     offset: int = 0,
     current_user: dict = Depends(get_current_user),
 ):
+
     if Category.upper() == "OS":
+
         query = (
             select(Bborder, Orderstock.IDOrder)
-            .join(Orderstock, Orderstock.IDOrder == Bborder.IDOrder)   
-            .distinct(Bborder.IDOrder)            
+            .join(
+                Orderstock,
+                Orderstock.IDOrder == Bborder.IDOrder
+            )
+            .distinct(Bborder.IDOrder)
             .where(
                 Bborder.Category == Category,
                 Bborder.Checked == 0,
@@ -247,12 +408,16 @@ def get(
             .limit(limit)
             .offset(offset)
         )
+
     else:
+
         query = (
             select(Bborder, Belanja.ID)
-            .join(Belanja, Belanja.ID == Bborder.IDOrder)   
+            .join(
+                Belanja,
+                Belanja.ID == Bborder.IDOrder
+            )
             .distinct(Bborder.IDOrder)
-         
             .where(
                 Bborder.Category == Category,
                 Bborder.Checked == 0,
@@ -264,14 +429,20 @@ def get(
 
     results = session.exec(query).all()
 
-    # Ambil semua ID Inputer
-    inputer_ids = list({bb.Inputer for bb, _ in results if bb.Inputer})
+    inputer_ids = list({
+        bb.Inputer
+        for bb, _ in results
+        if bb.Inputer
+    })
 
-    # Ambil Username dari database Login
     member_map = {}
+
     if inputer_ids:
+
         members = session_login.exec(
-            select(Member).where(Member.ID.in_(inputer_ids))
+            select(Member).where(
+                Member.ID.in_(inputer_ids)
+            )
         ).all()
 
         member_map = {
@@ -280,10 +451,16 @@ def get(
         }
 
     data = []
+
     for bb, divisi in results:
-        item = bb.model_dump()
+
+        item = bb.dict()
         item["Divisi"] = divisi
-        item["Inputer"] = member_map.get(bb.Inputer, str(bb.Inputer))
+        item["Inputer"] = member_map.get(
+            bb.Inputer,
+            str(bb.Inputer)
+        )
+
         data.append(item)
 
     total = session.exec(
@@ -301,6 +478,12 @@ def get(
             "total": total,
         },
     }
+
+
+# ============================================================
+# GET ORDER BY CATEGORY + DIVISI
+# ============================================================
+
 @router.get("/{category}/{divisi}/divisi")
 def get_bborder(
     session: SessionDBKafe,
@@ -311,10 +494,15 @@ def get_bborder(
     offset: int = 0,
     current_user: dict = Depends(get_current_user),
 ):
+
     if category.upper() == "OS":
+
         query = (
             select(Bborder, Orderstock.Divisi)
-            .join(Orderstock, Orderstock.IDOrder == Bborder.IDOrder)
+            .join(
+                Orderstock,
+                Orderstock.IDOrder == Bborder.IDOrder
+            )
             .where(
                 Bborder.Category == category,
                 Orderstock.Divisi == divisi,
@@ -325,10 +513,15 @@ def get_bborder(
             .limit(limit)
             .offset(offset)
         )
+
     else:
+
         query = (
             select(Bborder, Belanja.Divisi)
-            .join(Belanja, Belanja.ID == Bborder.IDOrder)
+            .join(
+                Belanja,
+                Belanja.ID == Bborder.IDOrder
+            )
             .where(
                 Bborder.Category == category,
                 Belanja.Divisi == divisi,
@@ -342,27 +535,38 @@ def get_bborder(
 
     results = session.exec(query).all()
 
-    # Ambil semua ID Inputer
-    inputer_ids = list({bb.Inputer for bb, _ in results if bb.Inputer})
+    inputer_ids = list({
+        bb.Inputer
+        for bb, _ in results
+        if bb.Inputer
+    })
 
-    # Ambil Username dari database Login
     member_map = {}
+
     if inputer_ids:
+
         members = session_login.exec(
-            select(Member).where(Member.ID.in_(inputer_ids))
+            select(Member).where(
+                Member.ID.in_(inputer_ids)
+            )
         ).all()
 
         member_map = {
-            member.ID: member.Username   # ganti menjadi member.Nama jika ingin nama
+            member.ID: member.Username
             for member in members
         }
 
     data = []
 
     for bb, divisi_db in results:
+
         item = bb.model_dump()
         item["Divisi"] = divisi_db
-        item["Inputer"] = member_map.get(bb.Inputer, str(bb.Inputer))
+        item["Inputer"] = member_map.get(
+            bb.Inputer,
+            str(bb.Inputer)
+        )
+
         data.append(item)
 
     return {
@@ -373,6 +577,12 @@ def get_bborder(
             "total": len(data)
         }
     }
+
+
+# ============================================================
+# GET ITEM YANG BELUM CHECKED
+# ============================================================
+
 @router.get("/{id}/{category}/pengecekaan")
 def get_item_by_category_and_id(
     id: int,
@@ -380,22 +590,36 @@ def get_item_by_category_and_id(
     session: SessionDBKafe,
     current_user: Member = Depends(get_current_user)
 ):
+
     if category == "OB":
+
         query = select(Belanja).where(
             Belanja.ID == id,
             Belanja.Checked != 1
         )
+
     elif category == "OS":
+
         query = select(Orderstock).where(
             Orderstock.IDOrder == id,
             Orderstock.Checked != 1
         )
+
     else:
-        return {"data": []}
+        return {
+            "data": []
+        }
 
     total = session.exec(query).all()
-    return {"data": total}
 
+    return {
+        "data": total
+    }
+
+
+# ============================================================
+# RECAP PENGECEKAN
+# ============================================================
 
 @router.get("/{id}/{category}/RecapanPengecekaan/recap")
 def get_item_recap_by_category_and_id(
@@ -404,15 +628,17 @@ def get_item_recap_by_category_and_id(
     session: SessionDBKafe,
     current_user: Member = Depends(get_current_user)
 ):
+
     if category == "OB":
+
         data = session.exec(
             select(Belanja).where(
                 Belanja.ID == id,
             )
-
         ).all()
 
     elif category == "OS":
+
         data = session.exec(
             select(Orderstock).where(
                 Orderstock.IDOrder == id,
@@ -420,25 +646,35 @@ def get_item_recap_by_category_and_id(
         ).all()
 
     else:
+
         return {
             "total": 0,
             "data": []
         }
 
     bborder = session.exec(
-        select(Bborder).where(Bborder.IDOrder == id)
+        select(Bborder).where(
+            Bborder.IDOrder == id
+        )
     ).first()
 
     return {
         "total": bborder.Total if bborder else 0,
         "data": data
     }
+
+
+# ============================================================
+# UPDATE BELANJA PENGECEKAN
+# ============================================================
+
 @router.put("/updatebelanjapengecekaan")
 def updatebelanjapengecekaan(
     session: SessionDBKafe,
     request: UpdatePengecekaan,
     current_user: Member = Depends(get_current_user)
 ):
+
     belanja = session.exec(
         select(Belanja).where(
             Belanja.ID == request.id,
@@ -463,34 +699,40 @@ def updatebelanjapengecekaan(
         "message": "Berhasil update",
         "data": belanja
     }
-@router.delete("/deleteBBorderbycategoryandid/{id}/{category}")
-def delete_bborder_by_category(
-    category: str,
-    id:int,
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user)
-):
-    if category not in ["OB", "OS"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Kategori tidak valid"
-        )
 
-    bborder_to_delete = session.exec(
-        select(Bborder).where(Bborder.Category == category).where(Bborder.IDOrder==id)
-    ).all()
 
-    if not bborder_to_delete:
-        raise HTTPException(
-            status_code=404,
-            detail="Tidak ada data untuk dihapus"
-        )
+# ============================================================
+# UPDATE STOCK PENGECEKAN (ENDPOINT LAMA NONAKTIF)
+# ============================================================
 
-    for bborder in bborder_to_delete:
-        session.delete(bborder)
-
-    session.commit()
-
-    return {
-        "message": f"Berhasil menghapus semua data dengan kategori {category}"
-    }
+# @router.put("/updatestockpengecekaan")
+# def updatestockpengecekaan(
+#     session: SessionDBKafe,
+#     request: UpdateStockPengecekaan,
+#     current_user: Member = Depends(get_current_user)
+# ):
+#
+#     stock = session.exec(
+#         select(Orderstock).where(
+#             Orderstock.IDOrder == request.id,
+#             Orderstock.Jenis == request.jenis
+#         )
+#     ).first()
+#
+#     if stock is None:
+#         raise HTTPException(
+#             status_code=404,
+#             detail="Data tidak ditemukan"
+#         )
+#
+#     stock.JmlhInput = request.jmlhinput
+#     stock.JmlhPengiriman = request.jmlhpengiriman
+#
+#     session.add(stock)
+#     session.commit()
+#     session.refresh(stock)
+#
+#     return {
+# #         "message": "Berhasil update",
+# #         "data": stock
+# #     }
