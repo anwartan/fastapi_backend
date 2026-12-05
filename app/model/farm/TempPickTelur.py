@@ -4,7 +4,7 @@ from sqlmodel import SQLModel, Field
 from sqlalchemy import Column, Integer
 
 class TempPickTelur(SQLModel, table=True):
-    __tablename__ = "tempPickTelur"
+    __tablename__ = "TempPickTelur"
     id: int = Field(primary_key=True,)
     Tgl: str | None = Field(default=None)
     Dist: int | None = Field(default=None)

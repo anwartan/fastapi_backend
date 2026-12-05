@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import func
 from app.auth import get_current_user, get_current_user_farm
 from app.database import SessionDB1, get_session
-from app.model.farm.TempPickupTelur import TempPickUpTelur
+from app.model.farm.TempPickTelur import TempPickTelur as TempPickUpTelur
 from app.model.farm.ayam import Ayam
 from app.request import create_pickuptelur_request
 from app.request.create_pickuptelur_request import Createpickuptelurrequest
@@ -32,9 +32,6 @@ def getOption(session:SessionDB1):
     return {
         "data": mapped_data_kandang
     }
-from datetime import date
-from fastapi import Depends
-from sqlmodel import select
 
 
 @router.post("/make")
