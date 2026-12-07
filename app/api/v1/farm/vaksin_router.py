@@ -1,3 +1,5 @@
+from unittest import result
+
 from fastapi import APIRouter, Depends
 from sqlmodel import select
 
@@ -12,10 +14,11 @@ from app.model.farm.mskanakayam import Mskanakayam
 router = APIRouter()
 
 
-@router.get("/vaksin/{date}")
+@router.get("/vaksin/{date}/{kandang}")
 def getvaksin(
     session: SessionDB1,
     date: str,
+    kandang: str,
     current_user=Depends(get_current_user_farm)
 ):
     vaksin_umur = (
@@ -39,7 +42,7 @@ def getvaksin(
             Mskanakayam.ID == Ayamvaksin.ID_Kcl,
             isouter=True
         )
-        .where(Ayamvaksin.Tgl == date)
+        .where((Ayamvaksin.Tgl == date) & (Ayam.Kandang == kandang))
     )
     result = session.exec(vaksin_umur).all()
 
@@ -57,4 +60,34 @@ def getvaksin(
             for row in result
         ]
     }
-    
+@router.get("/kandangmini/vaksin")
+def get_vaksin_kandang_mini(
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    stmt = (
+        select(Ayamvaksin, Mskanakayam)
+        .join(Mskanakayam, Ayamvaksin.ID_Mini == Mskanakayam.ID)
+        .where(Ayamvaksin.ID_Mini.is_not(None))
+        .where(Mskanakayam.PosAyamMini == True)  # noqa: E712
+        .where(Mskanakayam.Kelas.is_not(None))
+        .order_by(Mskanakayam.Kelas, Ayamvaksin.Tgl.desc())
+    )
+    rows = session.exec(stmt).all()
+
+    return {
+        "data": [
+            {
+                "Kandang": f"Mini {m.Kelas.strip().upper()}",
+                "tglmsk": m.TglMsk or "",   # tanggal ayam masuk (untuk umur ayam)
+                "tgl": v.Tgl or "",         # tanggal vaksin
+                "vaksin": v.Vaksin or "",
+                "pervaksin": v.PerVaksin or "",
+                "obat": v.Obat or "",
+                "perobat": v.PerObat or "",
+                "ketumum": v.KetUmum or "",
+            }
+            for v, m in rows
+            if m.Kelas and m.Kelas.strip()
+        ]
+    }
