@@ -446,33 +446,48 @@ def review_feedback(feedback_id: int, request: ReviewRequest, session: SessionDB
 
 @router.post("/warnings/scan")
 def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_farm)):
-    """Pemindaian hanya berjalan saat Tingkat 1/2 menekan tombol Scan Sekarang."""
+    """Scan manual: data internal live + konteks benchmark eksternal terkurasi."""
     _require_farm_ai_level(current_user)
     from datetime import date, datetime, timedelta
     from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
     import json
+
     result = analyze_farm_anomalies(session)
     warnings = result.get("data", [])
-    if not warnings:
-        return {"success": True, "status": "normal", "data": [],
-                "meta": {"total_anomali": 0, "message": "Tidak ditemukan kejanggalan pada data yang diperiksa."}}
     now = datetime.now()
     user_key = _user_key(current_user)
-    # ID unik per hasil scan agar acknowledgement scan lama tidak menyembunyikan hasil scan baru.
+
+    # ID unik per hasil scan agar acknowledgement scan lama tidak menyembunyikan hasil baru.
     for warning in warnings:
         warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
+
+    # Simpan juga scan normal agar histori menunjukkan kapan database terakhir diperiksa.
     row = FarmAIManualScan(
-        UserKey=user_key, ScannedAt=now, WarningCount=len(warnings),
+        UserKey=user_key,
+        ScannedAt=now,
+        WarningCount=len(warnings),
         WarningsJson=json.dumps(warnings, ensure_ascii=False, default=str),
-        PeriodStart=(date.today()-timedelta(days=30)).isoformat(),
+        PeriodStart=(date.today() - timedelta(days=30)).isoformat(),
         PeriodEnd=date.today().isoformat(),
     )
     session.add(row)
     session.commit()
     session.refresh(row)
-    return {"success": True, "status": "anomali", "scan_id": row.ID,
-            "data": warnings, "meta": {"total_anomali": len(warnings),
-            "message": "Ditemukan kejanggalan yang perlu diperiksa."}}
+
+    meta = result.get("meta", {})
+    meta["message"] = (
+        "Ditemukan kejanggalan internal yang perlu diperiksa."
+        if warnings else
+        "Tidak ditemukan anomali internal berdasarkan aturan pemantauan. "
+        "Perbandingan eksternal tetap disertakan."
+    )
+    return {
+        "success": True,
+        "status": "anomali" if warnings else "normal",
+        "scan_id": row.ID,
+        "data": warnings,
+        "meta": meta,
+    }
 
 
 @router.get("/warnings/latest")

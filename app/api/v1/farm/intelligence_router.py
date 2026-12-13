@@ -11,6 +11,8 @@ from app.database import SessionDB1
 from app.model.farm.ayamklr import Ayamklr
 from app.model.farm.telurpro import Telurpro
 from app.model.farm.TempLangsirMkn import TempLangsirMkn
+from app.model.farm.TempJmlhAyam import TempJmlhAyam
+from app.services.farm.external_benchmarks import build_external_comparison
 
 
 router = APIRouter()
@@ -549,6 +551,39 @@ def _detect_feed_consumption(
 # ============================================================
 
 
+def _mortality_population_context(session: Session, today: date) -> dict[str, Any]:
+    """Hitung mortalitas 7 hari terhadap populasi terbaru yang tercatat.
+
+    TempJmlhAyam adalah snapshot populasi per kandang. Hanya tanggal terbaru
+    yang dipakai agar histori populasi tidak terjumlah berulang.
+    """
+    start = today - timedelta(days=6)
+    mortality_rows = session.exec(
+        select(Ayamklr).where(Ayamklr.Tgl >= start).where(Ayamklr.Tgl <= today)
+    ).all()
+    mortality_7d = sum(_integer(row.mati) for row in mortality_rows)
+
+    try:
+        population_rows = session.exec(
+            select(TempJmlhAyam).order_by(TempJmlhAyam.Tgl.desc())
+        ).all()
+        dated = [(_to_date(row.Tgl), row) for row in population_rows]
+        dated = [(d, row) for d, row in dated if d is not None]
+        if not dated:
+            return {"mortality_7d": mortality_7d, "population": None, "population_date": None}
+        latest_date = max(d for d, _ in dated)
+        latest_rows = [row for d, row in dated if d == latest_date]
+        population = sum(_integer(row.Jmlh) for row in latest_rows)
+        return {
+            "mortality_7d": mortality_7d,
+            "population": population if population > 0 else None,
+            "population_date": latest_date.isoformat(),
+        }
+    except Exception:
+        session.rollback()
+        return {"mortality_7d": mortality_7d, "population": None, "population_date": None}
+
+
 def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[str, Any]:
     """Fungsi analisis murni yang dipakai API dan pemindai mingguan."""
     today = today or date.today()
@@ -559,6 +594,12 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
     bird_warnings, bird_meta = _detect_bird_events(session, start)
     egg_warnings, egg_meta = _detect_egg_production(session, start_iso)
     feed_warnings, feed_meta = _detect_feed_consumption(session, start_iso)
+    mortality_context = _mortality_population_context(session, today)
+    external_comparison = build_external_comparison(
+        mortality_7d=mortality_context["mortality_7d"],
+        population=mortality_context["population"],
+        population_date=mortality_context["population_date"],
+    )
 
     warnings.extend(bird_warnings)
     warnings.extend(egg_warnings)
@@ -582,14 +623,18 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
                 "atau diagnosis kesehatan hewan."
             ),
             "total_anomali": len(warnings),
+            "perbandingan_eksternal": external_comparison,
             "kategori": {
                 "ayam": bird_meta,
                 "produksi_telur": egg_meta,
                 "pemakaian_pakan": feed_meta,
             },
             "catatan": (
-                "Analisis mencakup data seluruh peternakan, belum dipisahkan per kandang. "
-                "Periksa kelengkapan pencatatan sebelum mengambil tindakan."
+                "Anomali internal dibandingkan dengan histori database Farm. "
+                "Referensi eksternal disertakan sebagai pembanding; ambang numerik "
+                "hanya boleh diterapkan jika jenis ayam, umur flock, dan sistem "
+                "produksi cocok. Analisis kematian saat ini masih tingkat peternakan, "
+                "belum dipisahkan per kandang."
             ),
         },
     }

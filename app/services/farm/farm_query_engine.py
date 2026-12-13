@@ -26,8 +26,6 @@ from app.model.farm.TempPickTelur import TempPickTelur
 CONTEXT_DAYS = 60
 MAX_ROWS = 40
 
-end_iso = date.today()
-start_iso = end_iso - timedelta(days=60)
 
 def _value(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
@@ -182,12 +180,10 @@ def _house_context(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     kandang = str(house["kandang"])
     start_iso = start.isoformat()
-    end_iso = date.today().isoformat()
     source_status: dict[str, Any] = {}
     result: dict[str, Any] = {
         "kandang": house,
         "periode_data_riwayat_mulai": start_iso,
-        "periode_data_riwayat_selesai": end_iso,
     }
 
     ayam_rows, source_status["ayam"] = _safe_query(
