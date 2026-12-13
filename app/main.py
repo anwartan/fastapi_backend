@@ -4,9 +4,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1.farm import ayamklr_router, ayammini_router, inputprice_router, isigudang_router, biometric_router as biometric_farm_router, langsir_router, pickuptelur_router, produksiluar_router, report_router, update_router, vaksin_router, auth_router as auth_farm_router
+from app.api.v1.farm import ai_chat_router, ayamklr_router, ayammini_router, farm_ai_router, inputprice_router, intelligence_router, isigudang_router, biometric_router as biometric_farm_router, langsir_router, pickuptelur_router, produksiluar_router, report_router, update_router, vaksin_router, auth_router as auth_farm_router
 
-from app.api.v1.kafe import biometric_router, notifikasi_router, payrol, price_router
+from app.api.v1.kafe import alat_router, biometric_router, notifikasi_router, payrol, price_router
 from app.database import test_database_connection
 import logging
 from fastapi import FastAPI
@@ -108,6 +108,7 @@ app.include_router(laporanperitem, prefix=base_kafe_url+"/laporanperitem", tags=
 app.include_router(payrol, prefix=base_kafe_url+"/payrol", tags=["payrol"])
 app.include_router(ai_router, prefix=base_kafe_url+"/ai", tags=["AI Intelligence"])
 app.include_router(testing_router,prefix=base_kafe_url+"/testing",tags=['testing'])
+app.include_router(alat_router.router, prefix=base_kafe_url+"/alat", tags=["alat"])
 base_farm_url = base_url + "/farm"
 app.include_router(ayammini_router.router, prefix=base_farm_url+"/ayammini", tags=["Ayammini"])
 app.include_router(ayamklr_router.router, prefix=base_farm_url+"/ayamklr", tags=["Ayamklr"])
@@ -120,6 +121,14 @@ app.include_router(auth_farm_router.router, prefix=base_farm_url+"/auth", tags=[
 app.include_router(isigudang_router.router, prefix=base_farm_url+"/isigudang", tags=["Isigudang"])
 app.include_router(biometric_farm_router.router, prefix=base_farm_url+"/biometric", tags=["Biometric"])
 app.include_router(update_router.router, prefix=base_farm_url+"/update", tags=["Update"])
+app.include_router(
+    farm_ai_router.router,
+    prefix=base_farm_url+"/farm-ai",
+)
+
+# Farm AI chat dan intelligence memakai database Farm (SessionDB1).
+app.include_router(ai_chat_router.router, prefix=base_farm_url+"/ai", tags=["Farm AI Chat"])
+app.include_router(intelligence_router.router, prefix=base_farm_url+"/intelligence", tags=["Farm Intelligence"])
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
     logging.error(f"Terjadi kesalahan: {exc}")
