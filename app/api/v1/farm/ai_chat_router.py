@@ -60,131 +60,308 @@ def _knowledge_for_question(session: Session, question: str) -> list[str]:
     return [f"{row.Title}: {row.Content}" for _, row in scored[:5]]
 
 
+
+class ContextPreviewRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    days: int = Field(default=60, ge=1, le=365)
+
+
+@router.post("/context/preview")
+def preview_context(
+    request: ContextPreviewRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    """Endpoint pemeriksaan: tampilkan data DB yang akan diberikan kepada AI tanpa memanggil model."""
+    _require_farm_ai_level(current_user)
+    from app.services.farm.farm_query_engine import build_question_context
+
+    try:
+        return {
+            "success": True,
+            "context": build_question_context(
+                session=session,
+                question=request.question,
+                days=request.days,
+            ),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        import logging
+        logging.getLogger("farm_ai").exception("Farm AI context preview failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Gagal menyusun konteks database Farm: {type(exc).__name__}: {str(exc)[:300]}",
+        ) from exc
+
+
 @router.post("/chat")
-def chat(request: ChatRequest, session: SessionDB1, current_user=Depends(get_current_user_farm)):
+def chat(
+    request: ChatRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    import logging
+
+    logger = logging.getLogger("farm_ai.chat")
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
     if not user_key:
-        raise HTTPException(401, "Identitas pengguna tidak valid.")
+        raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
 
     if request.conversation_id:
-        conversation = session.exec(select(FarmAIConversation).where(
-            FarmAIConversation.ID == request.conversation_id,
-            FarmAIConversation.UserKey == user_key,
-        )).first()
+        conversation = session.exec(
+            select(FarmAIConversation).where(
+                FarmAIConversation.ID == request.conversation_id,
+                FarmAIConversation.UserKey == user_key,
+                FarmAIConversation.IsArchived == False,
+            )
+        ).first()
         if not conversation:
-            raise HTTPException(404, "Percakapan tidak ditemukan.")
+            raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
     else:
-        conversation = FarmAIConversation(UserKey=user_key, Title=request.message[:100])
+        conversation = FarmAIConversation(
+            UserKey=user_key,
+            Title=request.message.strip()[:100],
+        )
         session.add(conversation)
         session.commit()
         session.refresh(conversation)
 
-    # Rebuild current anomaly data on the server; never trust client-supplied farm figures.
-    # If a source table is temporarily unavailable, chat may continue with an
-    # explicit empty anomaly context rather than failing the whole conversation.
+    # Ambil ulang konteks langsung dari DB setiap pesan. Riwayat chat tidak dipakai
+    # sebagai sumber angka operasional.
     try:
-        anomaly_payload = get_anomalies(session=session, current_user=current_user)
-        anomalies = anomaly_payload.get("data", [])
+        from app.services.farm.farm_query_engine import build_question_context
+
+        farm_context = build_question_context(
+            session=session,
+            question=request.message,
+            days=60,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        session.rollback()
+        logger.exception("Gagal membangun konteks database Farm")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Gagal membaca data Farm: {type(exc).__name__}: {str(exc)[:300]}",
+        ) from exc
+
+    anomalies = []
+    if request.warning_id:
+        try:
+            weekly_rows = session.exec(
+                select(FarmAIManualScan)
+                .order_by(FarmAIManualScan.ScannedAt.desc())
+                .limit(20)
+            ).all()
+            persisted = []
+            for scan in weekly_rows:
+                try:
+                    persisted.extend(json.loads(scan.WarningsJson or "[]"))
+                except (TypeError, ValueError):
+                    continue
+            anomalies = [
+                item for item in persisted
+                if str(item.get("id")) == request.warning_id
+            ][:1]
+            if not anomalies:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Warning tidak ditemukan atau sudah tidak tersedia.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            session.rollback()
+            logger.exception("Gagal membaca warning terkait chat")
+            raise HTTPException(status_code=500, detail="Gagal membaca detail warning.")
+
+    history = session.exec(
+        select(FarmAIMessage)
+        .where(
+            FarmAIMessage.ConversationID == conversation.ID,
+            FarmAIMessage.UserKey == user_key,
+        )
+        .order_by(FarmAIMessage.CreatedAt.asc())
+    ).all()
+
+    try:
+        knowledge = _knowledge_for_question(session, request.message)
     except Exception:
         session.rollback()
-        anomalies = []
+        logger.exception("Gagal membaca pengetahuan Farm AI")
+        knowledge = []
 
-    if request.warning_id:
-        # Warning diambil dari hasil scan manual yang tersimpan agar konteks tetap ada
-        # walaupun data live berubah setelah tombol Scan Sekarang ditekan.
-        weekly_rows = session.exec(
-            select(FarmAIManualScan)
-            .order_by(FarmAIManualScan.ScannedAt.desc())
-            .limit(12)
-        ).all()
-        persisted = []
-        for scan in weekly_rows:
-            try:
-                persisted.extend(json.loads(scan.WarningsJson or "[]"))
-            except (TypeError, ValueError):
-                continue
-        matched = [x for x in persisted if str(x.get("id")) == request.warning_id]
-        if matched:
-            anomalies = matched[:1]
-        else:
-            anomalies = [x for x in anomalies if str(x.get("id")) == request.warning_id]
-        if not anomalies:
-            raise HTTPException(404, "Warning tidak ditemukan atau sudah tidak tersedia.")
+    system_prompt = f"""
+Kamu adalah Ternak AI Intelligence, analis operasional peternakan ayam.
+Jawab dalam Bahasa Indonesia yang jelas, teliti, profesional, dan mudah dipahami.
 
-    history = session.exec(select(FarmAIMessage).where(
-        FarmAIMessage.ConversationID == conversation.ID,
-        FarmAIMessage.UserKey == user_key,
-    ).order_by(FarmAIMessage.CreatedAt.asc())).all()
+ATURAN KERJA WAJIB:
+1. Gunakan DATA DATABASE TERBARU yang disediakan di bawah sebagai sumber angka utama.
+2. Konteks database ini dibuat ulang pada setiap pesan. Jika riwayat percakapan bertentangan
+   dengan data database saat ini, utamakan data database saat ini.
+3. Jangan mengarang angka, nama kandang, tanggal, ID, kapasitas, relasi, atau satuan.
+4. Jangan menganggap data yang gagal dibaca atau tidak ditemukan sebagai angka nol.
+5. Bedakan FAKTA DATABASE, PERHITUNGAN, INDIKASI, HIPOTESIS, dan REKOMENDASI.
+6. Sebutkan tanggal/periode data. Untuk data populasi, gunakan catatan tanggal terbaru;
+   jangan menjumlahkan catatan dari beberapa tanggal.
+7. Jangan menganggap data telur gudang sebagai data satu kandang. Ikuti catatan scope sumber.
+8. Relasi TempLangsirMkn.Kandang ke Ayam.Indexing masih berupa pencocokan nilai/index,
+   bukan foreign key yang dideklarasikan. Jelaskan batasan ini jika relevan.
+9. Jika pengguna bertanya tentang satu kandang, fokus pada kandang yang terpilih dan jangan
+   mencampur angka kandang lain.
+10. Jika nama kandang tidak cocok dengan daftar kandang, jangan menebak. Minta nama kandang
+    persis atau jelaskan bahwa kandang belum ditemukan.
+11. Jangan menghitung saldo telur gudang dari masuk dikurangi keluar jika komponen pembelian,
+    telur pecah, retur, dan penyesuaian lainnya belum lengkap. Gunakan catatan Telursisa
+    sebagai saldo tercatat dan jelaskan keterbatasannya.
+12. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
+13. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan
+    petugas kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
 
-    # Muat ringkasan data Farm. Jika salah satu model/tabel belum cocok,
-    # percakapan tetap berjalan dan AI diberi tahu bahwa konteks tidak tersedia.
-    try:
-        farm_snapshot = build_farm_snapshot(session, days=30)
-        predictions = build_predictions(farm_snapshot)
-    except Exception as snapshot_error:
-        session.rollback()
-        farm_snapshot = {
-            "available": False,
-            "reason": "Ringkasan data belum dapat dibaca dari database Farm.",
-            "error_type": type(snapshot_error).__name__,
-        }
-        predictions = {"available": False, "reason": "Snapshot Farm belum tersedia."}
+CARA MENJAWAB:
+- Mulai dengan jawaban langsung.
+- Untuk analisis kandang, bahas identitas/kapasitas, populasi terbaru, masuk/keluar,
+  perubahan data, vaksin, pakan, dan telur yang diambil dari kandang jika datanya tersedia.
+- Tampilkan angka beserta satuan dan tanggal.
+- Jelaskan perhitungan secara transparan.
+- Tutup dengan kesimpulan dan tindakan pemeriksaan yang masuk akal.
+- Jangan menampilkan dump JSON mentah kepada pengguna.
 
-    knowledge = _knowledge_for_question(session, request.message)
-    system_prompt = f"""Kamu adalah Ternak AI Intelligence, asisten analisis operasional peternakan ayam.
-Gunakan bahasa Indonesia yang jelas, profesional, dan mudah dipahami.
+KONTEKS DATABASE FARM (LIVE):
+{json.dumps(farm_context, ensure_ascii=False, default=str)}
 
-ATURAN WAJIB:
-- Utamakan data yang diberikan server dan pengetahuan terverifikasi.
-- Jangan mengarang angka, kandang, penyebab, gejala, atau hubungan antar tabel.
-- Bedakan FAKTA DATA, INDIKASI, HIPOTESIS, dan REKOMENDASI.
-- Jika data tidak cukup, jelaskan data apa yang kurang.
-- Jangan menyatakan diagnosis penyakit hewan. Untuk kematian/sakit berlanjut, sarankan pemeriksaan petugas kesehatan hewan/dokter hewan.
-- Periksa tanggal, satuan, rentang pembanding, dan kemungkinan pencatatan ganda sebelum menyimpulkan.
-- Berikan ringkasan, temuan berbukti, kemungkinan penyebab (sebagai hipotesis), langkah pemeriksaan, dan data tambahan yang diperlukan.
-- Jika angka tidak tersedia, jangan menganggapnya nol.
-
-RINGKASAN DATA AKTUAL FARM DARI SERVER:
-{json.dumps({"snapshot": farm_snapshot, "predictions": predictions}, ensure_ascii=False, default=str)}
-
-DATA ANOMALI TERKINI DARI SERVER:
+WARNING YANG DIPILIH:
 {json.dumps(anomalies, ensure_ascii=False, default=str)}
 
-PENGETAHUAN YANG SUDAH DISETUJUI ADMIN:
-{json.dumps(knowledge, ensure_ascii=False)}
-"""
+PENGETAHUAN YANG TELAH DISETUJUI:
+{json.dumps(knowledge, ensure_ascii=False, default=str)}
+""".strip()
+
     messages = [{"role": "system", "content": system_prompt}]
-    for item in history[-12:]:
-        if item.Role in ("user", "assistant"):
+    for item in history[-10:]:
+        if item.Role in ("user", "assistant") and item.Content:
             messages.append({"role": item.Role, "content": item.Content})
-    messages.append({"role": "user", "content": request.message})
+    messages.append({"role": "user", "content": request.message.strip()})
 
     try:
         reply, usage, model = ask_farm_ai(messages)
+        if not reply or not str(reply).strip():
+            raise RuntimeError("Model AI mengembalikan jawaban kosong.")
     except Exception as exc:
         session.rollback()
-        raise HTTPException(502, f"Gagal menghubungi layanan AI: {str(exc)[:500]}")
+        logger.exception("Provider Farm AI gagal")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gagal menghubungi layanan AI Farm: {type(exc).__name__}: {str(exc)[:400]}",
+        ) from exc
 
-    user_message = FarmAIMessage(ConversationID=conversation.ID, UserKey=user_key, Role="user", Content=request.message)
-    session.add(user_message)
-    assistant_message = FarmAIMessage(
-        ConversationID=conversation.ID, UserKey=user_key, Role="assistant", Content=reply,
-        Model=model, PromptTokens=int(usage.get("prompt_tokens") or 0),
-        CompletionTokens=int(usage.get("completion_tokens") or 0),
-    )
-    session.add(assistant_message)
-    conversation.UpdatedAt = datetime.now()
-    session.add(conversation)
-    session.commit()
-    session.refresh(assistant_message)
+    try:
+        user_message = FarmAIMessage(
+            ConversationID=conversation.ID,
+            UserKey=user_key,
+            Role="user",
+            Content=request.message.strip(),
+        )
+        assistant_message = FarmAIMessage(
+            ConversationID=conversation.ID,
+            UserKey=user_key,
+            Role="assistant",
+            Content=str(reply).strip(),
+            Model=str(model)[:100] if model else None,
+            PromptTokens=int((usage or {}).get("prompt_tokens") or 0),
+            CompletionTokens=int((usage or {}).get("completion_tokens") or 0),
+        )
+        session.add(user_message)
+        session.add(assistant_message)
+        conversation.UpdatedAt = datetime.now()
+        session.add(conversation)
+        session.commit()
+        session.refresh(assistant_message)
+    except Exception as exc:
+        session.rollback()
+        logger.exception("Gagal menyimpan percakapan Farm AI")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Jawaban AI berhasil dibuat tetapi gagal disimpan: {type(exc).__name__}",
+        ) from exc
+
+    source_status = farm_context.get("source_status", {})
     return {
         "conversation_id": conversation.ID,
         "message_id": assistant_message.ID,
-        "reply": reply,
+        "reply": str(reply).strip(),
         "model": model,
-        "usage": usage,
-        "learning_status": "Percakapan disimpan. Pengetahuan hanya bertambah setelah feedback ditinjau dan disetujui admin.",
+        "usage": usage or {},
+        "context_generated_at": farm_context.get("generated_at"),
+        "selected_kandang": farm_context.get("selected_kandang"),
+        "sources_checked": source_status,
+        "learning_status": (
+            "Percakapan disimpan. Pengetahuan hanya bertambah setelah feedback "
+            "ditinjau dan disetujui admin."
+        ),
+    }
+
+
+
+@router.delete("/conversations")
+def delete_all_conversations(
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    if not user_key:
+        raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
+
+    rows = session.exec(
+        select(FarmAIConversation).where(
+            FarmAIConversation.UserKey == user_key,
+            FarmAIConversation.IsArchived == False,
+        )
+    ).all()
+    for row in rows:
+        row.IsArchived = True
+        session.add(row)
+    session.commit()
+    return {
+        "success": True,
+        "deleted": len(rows),
+        "message": "Semua riwayat percakapan berhasil dihapus.",
+    }
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: int,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    if not user_key:
+        raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
+
+    conversation = session.exec(
+        select(FarmAIConversation).where(
+            FarmAIConversation.ID == conversation_id,
+            FarmAIConversation.UserKey == user_key,
+            FarmAIConversation.IsArchived == False,
+        )
+    ).first()
+    if not conversation:
+        raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
+
+    conversation.IsArchived = True
+    session.add(conversation)
+    session.commit()
+    return {
+        "success": True,
+        "conversation_id": conversation_id,
+        "message": "Percakapan berhasil dihapus.",
     }
 
 
