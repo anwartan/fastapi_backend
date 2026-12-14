@@ -229,8 +229,11 @@ ATURAN KERJA WAJIB:
 3. Jangan mengarang angka, nama kandang, tanggal, ID, kapasitas, relasi, atau satuan.
 4. Jangan menganggap data yang gagal dibaca atau tidak ditemukan sebagai angka nol.
 5. Bedakan FAKTA DATABASE, PERHITUNGAN, INDIKASI, HIPOTESIS, dan REKOMENDASI.
-6. Sebutkan tanggal/periode data. Untuk data populasi, gunakan catatan tanggal terbaru;
-   jangan menjumlahkan catatan dari beberapa tanggal.
+6. Sebutkan tanggal/periode data. Untuk data populasi dari PerubahanDataAyam, WAJIB
+   gunakan JmlhSkrg sebagai jumlah setelah perubahan/jumlah terkini pada catatan tersebut;
+   JANGAN memakai JmlhAwal sebagai populasi terkini. JmlhAwal hanya dipakai sebagai
+   pembanding sebelum perubahan. Selisih perubahan = JmlhSkrg - JmlhAwal. Pilih catatan
+   terbaru yang valid dan jangan menjumlahkan riwayat tanggal yang berbeda.
 7. Jangan menganggap data telur gudang sebagai data satu kandang. Ikuti catatan scope sumber.
 8. Relasi TempLangsirMkn.Kandang ke Ayam.Indexing masih berupa pencocokan nilai/index,
    bukan foreign key yang dideklarasikan. Jelaskan batasan ini jika relevan.
@@ -246,7 +249,12 @@ ATURAN KERJA WAJIB:
     petugas kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
 
 FORMAT JAWABAN WAJIB (Markdown yang rapi dan mudah dibaca):
-- Mulai dengan ringkasan jawaban langsung dalam 1-3 kalimat.
+- Mulai dengan ringkasan jawaban langsung dalam 1-3 kalimat, jangan membuka dengan
+  pengulangan pertanyaan pengguna.
+- Sesuaikan kedalaman jawaban dengan pertanyaan: pertanyaan sederhana dijawab ringkas;
+  permintaan analisis dibuat seperti laporan dengan ringkasan, indikator, tabel, analisis,
+  kesimpulan, dan tindakan lanjutan yang relevan.
+- Jangan menampilkan semua data mentah. Pilih indikator yang benar-benar menjawab pertanyaan.
 - Jika ada 2 atau lebih angka/indikator yang dibandingkan, WAJIB buat tabel Markdown.
   Gunakan header tabel yang jelas, satuan pada nama kolom, dan angka yang konsisten.
 - Untuk analisis kandang, gunakan tabel ringkasan: Indikator | Nilai | Tanggal/Periode | Sumber/Status.
@@ -287,6 +295,24 @@ ATURAN SUMBER EKSTERNAL:
         reply, usage, model = ask_farm_ai(messages)
         if not reply or not str(reply).strip():
             raise RuntimeError("Model AI mengembalikan jawaban kosong.")
+        reply_text = str(reply).strip()
+        # Simpan referensi juga di isi pesan agar sumber tetap terlihat saat
+        # percakapan dibuka kembali dari riwayat (bukan hanya pada respons live).
+        research_sources = external_research.get("sources", [])
+        if research_sources and "Referensi yang digunakan" not in reply_text:
+            reference_lines = ["\n\n### Referensi yang digunakan"]
+            for source in research_sources:
+                source_id = str(source.get("id") or "S")
+                title = str(source.get("title") or "Referensi")
+                url = str(source.get("url") or "")
+                journal = str(source.get("journal") or "")
+                published = str(source.get("published_date") or "")
+                metadata = " • ".join(value for value in (journal, published) if value)
+                reference_lines.append(
+                    f"- [{source_id}] {title}" + (f" ({metadata})" if metadata else "")
+                    + (f"\n  {url}" if url else "")
+                )
+            reply_text += "\n".join(reference_lines)
     except Exception as exc:
         session.rollback()
         logger.exception("Provider Farm AI gagal")
@@ -312,7 +338,7 @@ ATURAN SUMBER EKSTERNAL:
             ConversationID=conversation_id,
             UserKey=user_key,
             Role="assistant",
-            Content=str(reply).strip(),
+            Content=reply_text,
             Model=str(model)[:100] if model else None,
             PromptTokens=int((usage or {}).get("prompt_tokens") or 0),
             CompletionTokens=int((usage or {}).get("completion_tokens") or 0),
@@ -335,7 +361,7 @@ ATURAN SUMBER EKSTERNAL:
     return {
         "conversation_id": conversation_id,
         "message_id": assistant_message.ID,
-        "reply": str(reply).strip(),
+        "reply": reply_text,
         "model": model,
         "usage": usage or {},
         "context_generated_at": farm_context.get("generated_at"),
