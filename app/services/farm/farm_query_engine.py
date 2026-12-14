@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, text
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 from app.model.farm.ayam import Ayam
@@ -46,17 +47,37 @@ def _row_dict(row: Any, fields: tuple[str, ...] | list[str]) -> dict[str, Any]:
 
 
 def _safe_query(session: Session, label: str, statement: Any) -> tuple[list[Any], dict[str, Any]]:
-    try:
-        rows = list(session.exec(statement).all())
-        return rows, {"status": "ok", "rows": len(rows)}
-    except Exception as exc:
-        session.rollback()
-        return [], {
-            "status": "error",
-            "rows": 0,
-            "error_type": type(exc).__name__,
-            "message": str(exc)[:300],
-        }
+    """Query read-only dengan satu retry untuk koneksi DB yang terputus sesaat."""
+    for attempt in range(2):
+        try:
+            rows = list(session.exec(statement).all())
+            return rows, {"status": "ok", "rows": len(rows), "attempts": attempt + 1}
+        except OperationalError as exc:
+            session.rollback()
+            original = getattr(exc, "orig", None)
+            error_code = original.args[0] if getattr(original, "args", None) else None
+            transient_codes = {2006, 2013, 2055, 1927}
+            if attempt == 0 and (
+                getattr(exc, "connection_invalidated", False)
+                or error_code in transient_codes
+            ):
+                continue
+            return [], {
+                "status": "error",
+                "rows": 0,
+                "error_type": type(exc).__name__,
+                "message": str(exc)[:300],
+                "attempts": attempt + 1,
+            }
+        except Exception as exc:
+            session.rollback()
+            return [], {
+                "status": "error",
+                "rows": 0,
+                "error_type": type(exc).__name__,
+                "message": str(exc)[:300],
+                "attempts": attempt + 1,
+            }
 
 
 def _normal(value: Any) -> str:
@@ -155,30 +176,16 @@ def _find_house(question: str, houses: list[dict[str, Any]]) -> dict[str, Any] |
     return max(matches, key=lambda item: len(_normal(item["kandang"])))
 
 
-def _date_sort_key(raw: Any) -> tuple[int, str]:
-    """Urutkan tanggal ISO dan format tanggal operasional yang umum tanpa menebak."""
-    if raw is None:
-        return (0, "")
-    value = str(raw).strip()
-    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
-        try:
-            return (1, datetime.strptime(value[:19], fmt).strftime("%Y%m%d%H%M%S"))
-        except ValueError:
-            continue
-    return (0, value)
-
-
 def _latest_daily_rows(rows: list[Any], date_field: str, value_field: str) -> dict[str, Any]:
-    dated: list[tuple[tuple[int, str], str, Any]] = []
+    dated: list[tuple[str, Any]] = []
     for row in rows:
         raw = _value(row, date_field)
         if raw is not None:
-            dated.append((_date_sort_key(raw), str(raw), row))
+            dated.append((str(raw), row))
     if not dated:
         return {"available": False, "reason": "Belum ada catatan."}
-    latest_key = max(x[0] for x in dated)
-    selected = [row for sort_key, _, row in dated if sort_key == latest_key]
-    latest = next(stamp for sort_key, stamp, _ in dated if sort_key == latest_key)
+    latest = max(x[0] for x in dated)
+    selected = [row for stamp, row in dated if stamp == latest]
     total = sum(float(_value(row, value_field, 0) or 0) for row in selected)
     return {
         "available": True,
@@ -301,38 +308,21 @@ def _house_context(
         ]
 
         if ayam_ids or batch_ids:
-            # Samakan relasi dengan vaksin_router.py:
-            # ID_Bsr -> Ayam.ID; ID_Kcl -> Mskanakayam.ID untuk kelompok kecil;
-            # ID_Mini -> Mskanakayam.ID dengan PosAyamMini=True.
-            small_batch_ids = sorted({
-                int(row.ID) for row in batch_rows
-                if row.ID is not None and bool(row.PosAyamKcl)
-            })
-            mini_batch_ids = sorted({
-                int(row.ID) for row in batch_rows
-                if row.ID is not None and bool(row.PosAyamMini)
-            })
             vaccine_conditions = []
             if ayam_ids:
                 vaccine_conditions.append(Ayamvaksin.ID_Bsr.in_(ayam_ids))
-            if small_batch_ids:
-                vaccine_conditions.append(Ayamvaksin.ID_Kcl.in_(small_batch_ids))
-            if mini_batch_ids:
-                vaccine_conditions.append(Ayamvaksin.ID_Mini.in_(mini_batch_ids))
-            if vaccine_conditions:
-                vaccine_rows, source_status["ayamvaksin"] = _safe_query(
-                    session, "ayamvaksin",
-                    select(Ayamvaksin)
-                    .where(or_(*vaccine_conditions), Ayamvaksin.Tgl >= start_iso)
-                    .order_by(Ayamvaksin.Tgl.desc())
-                    .limit(MAX_ROWS),
-                )
-            else:
-                vaccine_rows = []
-                source_status["ayamvaksin"] = {
-                    "status": "no_matching_group_id", "rows": 0,
-                    "note": "Tidak ada ID kelompok yang cocok dengan flag PosAyamKcl/PosAyamMini dan ID ayam besar.",
-                }
+            if batch_ids:
+                vaccine_conditions.extend([
+                    Ayamvaksin.ID_Kcl.in_(batch_ids),
+                    Ayamvaksin.ID_Mini.in_(batch_ids),
+                ])
+            vaccine_rows, source_status["ayamvaksin"] = _safe_query(
+                session, "ayamvaksin",
+                select(Ayamvaksin)
+                .where(or_(*vaccine_conditions), Ayamvaksin.Tgl >= start_iso)
+                .order_by(Ayamvaksin.Tgl.desc())
+                .limit(MAX_ROWS),
+            )
         else:
             vaccine_rows = []
             source_status["ayamvaksin"] = {"status": "not_found_by_verified_relation", "rows": 0}
@@ -345,13 +335,11 @@ def _house_context(
             ))
             for row in vaccine_rows
         ]
-        result["relasi_vaksin"] = {
-            "ayam_besar": "ayamvaksin.ID_Bsr = ayam.ID",
-            "ayam_kecil": "ayamvaksin.ID_Kcl = mskanakayam.ID dengan PosAyamKcl=True",
-            "ayam_mini": "ayamvaksin.ID_Mini = mskanakayam.ID dengan PosAyamMini=True",
-            "jalur_asal_mini": "ayam.ID_Mini = ayammini.ID; ayammini.ID_kcl = mskanakayam.ID",
-            "catatan": "Untuk vaksin mini, mengikuti join yang digunakan vaksin_router.py pada endpoint kandangmini/vaksin.",
-        }
+        result["relasi_vaksin"] = (
+            "ayamvaksin.ID_Bsr = ayam.ID; "
+            "ayamvaksin.ID_Kcl dan ID_Mini dicocokkan dengan ID mskanakayam "
+            "yang ditemukan melalui ayammini.ID_kcl"
+        )
 
         # Jumlah ayam adalah catatan operasional per kandang; ambil tanggal terbaru,
         # bukan menjumlahkan seluruh histori.
@@ -372,23 +360,13 @@ def _house_context(
         }
 
     if "telur" in domains:
-        # Model TempPickTelur mendefinisikan Kandang sebagai integer, sedangkan
-        # Ayam.Kandang adalah string. Router laporan melakukan join langsung.
-        # Hanya nama kandang numerik yang dapat dicocokkan tanpa konversi spekulatif.
-        if kandang.strip().isdigit():
-            pickup_rows, source_status["temp_pick_telur"] = _safe_query(
-                session, "TempPickTelur",
-                select(TempPickTelur)
-                .where(TempPickTelur.Kandang == int(kandang.strip()), TempPickTelur.Tgl >= start_iso)
-                .order_by(TempPickTelur.Tgl.desc(), TempPickTelur.Dist.desc())
-                .limit(MAX_ROWS),
-            )
-        else:
-            pickup_rows = []
-            source_status["temp_pick_telur"] = {
-                "status": "not_joined_key_type_mismatch", "rows": 0,
-                "note": "TempPickTelur.Kandang dimodelkan integer, sedangkan nama kandang ini bukan angka. Tidak dipaksakan join.",
-            }
+        pickup_rows, source_status["temp_pick_telur"] = _safe_query(
+            session, "TempPickTelur",
+            select(TempPickTelur)
+            .where(TempPickTelur.Kandang == kandang, TempPickTelur.Tgl >= start_iso)
+            .order_by(TempPickTelur.Tgl.desc(), TempPickTelur.Dist.desc())
+            .limit(MAX_ROWS),
+        )
         result["telur_dibawa_ke_gudang_dari_kandang"] = [
             _row_dict(row, (
                 "id", "Tgl", "Dist", "Kandang", "Ikat", "Ppn",
@@ -400,11 +378,7 @@ def _house_context(
             (str(row.Tgl), row.Dist) for row in pickup_rows
             if row.Dist is not None
         })
-        result["relasi_pickup_telur"] = {
-            "referensi_router": "report_router.py menggabungkan Ayam.Kandang dengan TempPickTelur.Kandang.",
-            "tipe_model": "Ayam.Kandang adalah string; TempPickTelur.Kandang adalah integer.",
-            "aturan_ai": "Join hanya dilakukan untuk nama kandang numerik; kandang alfanumerik tidak dipaksakan cocok.",
-        }
+        result["relasi_pickup_telur"] = "TempPickTelur.Kandang = ayam.Kandang (nama kandang)."
 
     if "pakan" in domains:
         indexes = sorted({

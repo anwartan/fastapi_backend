@@ -233,10 +233,12 @@ def _detect_bird_events(
 
     latest = max(daily)
 
-    baseline_dates = [
-        latest - timedelta(days=i)
-        for i in range(BASELINE_DAYS, 0, -1)
-    ]
+    # Hanya hari yang benar-benar memiliki catatan yang boleh menjadi baseline.
+    # Hari tanpa baris bukan berarti nol kematian/ayam sakit.
+    baseline_dates = sorted(
+        (tanggal for tanggal in daily if tanggal < latest),
+        reverse=True,
+    )[:BASELINE_DAYS]
 
     warnings = []
 
@@ -247,12 +249,11 @@ def _detect_bird_events(
 
     for metric, title, label in metrics:
 
-        values = [
-            daily[tanggal][metric]
-            for tanggal in baseline_dates
-        ]
+        if len(baseline_dates) < 5:
+            continue
 
-        average = sum(values) / BASELINE_DAYS
+        values = [daily[tanggal][metric] for tanggal in baseline_dates]
+        average = sum(values) / len(values)
         actual = daily[latest][metric]
 
         if actual <= 0:
@@ -281,11 +282,11 @@ def _detect_bird_events(
             unit="ekor",
             risk=risk,
             direction="naik",
-            baseline_days=BASELINE_DAYS,
+            baseline_days=len(baseline_dates),
             description=(
                 f"Tercatat {actual} ekor {label} pada "
-                f"{latest:%d-%m-%Y}; rata-rata tujuh hari "
-                f"kalender sebelumnya {average:.1f} ekor per hari."
+                f"{latest:%d-%m-%Y}; rata-rata {len(baseline_dates)} "
+                f"hari pencatatan sebelumnya {average:.1f} ekor per hari."
             ),
             analysis=(
                 "Jumlah hari terakhir melewati ambang "
@@ -306,8 +307,13 @@ def _detect_bird_events(
 
     return warnings, {
         "tanggal_terakhir": latest.isoformat(),
-        "baseline": "7 hari kalender sebelumnya",
+        "baseline": f"{len(baseline_dates)} hari pencatatan sebelumnya",
+        "jumlah_hari_pembanding": len(baseline_dates),
         "jumlah_hari_data": len(daily),
+        "catatan_kualitas": (
+            "Hari tanpa catatan tidak dihitung sebagai nol. "
+            "Deteksi kematian/sakit memerlukan minimal 5 hari pembanding tercatat."
+        ),
     }
 
 
