@@ -24,11 +24,11 @@ from app.model.farm.TempLangsirMkn import TempLangsirMkn
 from app.model.farm.TempPickTelur import TempPickTelur
 
 
-CONTEXT_DAYS = 60
-MAX_ROWS = 40
+CONTEXT_DAYS = 180
+MAX_ROWS = 600
 
 end_iso = date.today()
-start_iso = end_iso - timedelta(days=60)
+start_iso = end_iso - timedelta(days=179)
 
 def _value(obj: Any, name: str, default: Any = None) -> Any:
     return getattr(obj, name, default)
@@ -278,7 +278,7 @@ def _house_context(
             change_rows, source_status["perubahandataayam"] = _safe_query(
                 session, "perubahandataayam",
                 select(PerubahanDataAyam)
-                .where(PerubahanDataAyam.ID.in_(ayam_ids))
+                .where(PerubahanDataAyam.ID.in_(ayam_ids), PerubahanDataAyam.Tgl >= start_iso)
                 .order_by(PerubahanDataAyam.Tgl.desc())
                 .limit(MAX_ROWS),
             )
@@ -514,6 +514,11 @@ def build_question_context(
         "selected_kandang": selected_house,
         "source_status": {"directory": directory_status},
         "data": {},
+        "analysis_guidance": {
+            "default_history_days": days,
+            "monthly_analysis_required": days >= 90,
+            "instruction": "Untuk periode 90 hari atau lebih, analisis tren per bulan dan bandingkan bulan pertama dengan bulan terakhir. Jangan hanya memakai catatan terbaru.",
+        },
         "data_quality_rules": [
             "Data yang diambil langsung dari database pada permintaan ini.",
             "Tidak menjumlahkan catatan populasi dari tanggal berbeda.",

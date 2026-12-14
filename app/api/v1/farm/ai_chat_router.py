@@ -64,7 +64,7 @@ def _knowledge_for_question(session: Session, question: str) -> list[str]:
 
 class ContextPreviewRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
-    days: int = Field(default=60, ge=1, le=365)
+    days: int = Field(default=180, ge=1, le=365)
 
 
 @router.post("/context/preview")
@@ -140,7 +140,7 @@ def chat(
         farm_context = build_question_context(
             session=session,
             question=request.message,
-            days=60,
+            days=180,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -245,7 +245,12 @@ ATURAN KERJA WAJIB:
     telur pecah, retur, dan penyesuaian lainnya belum lengkap. Gunakan catatan Telursisa
     sebagai saldo tercatat dan jelaskan keterbatasannya.
 12. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
-13. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan
+13. Untuk analisis historis default 180 hari, jangan menyimpulkan hanya dari catatan terbaru.
+    Kelompokkan data yang tersedia per bulan, bandingkan jumlah/total/rata-rata sesuai makna kolom,
+    tunjukkan perubahan antarbulan dan tanggal data terakhir. Untuk populasi, gunakan catatan
+    JmlhSkrg terbaru yang valid per periode/kandang; jangan menjumlahkan snapshot populasi.
+    Jika histori kurang dari enam bulan, sebutkan rentang aktual yang tersedia.
+14. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan
     petugas kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
 
 FORMAT JAWABAN WAJIB (Markdown yang rapi dan mudah dibaca):
