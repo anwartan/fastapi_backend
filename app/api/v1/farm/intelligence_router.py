@@ -4,10 +4,12 @@ from typing import Any, Callable
 
 from fastapi import APIRouter, Depends
 from sqlmodel import Session, select
+from sqlalchemy import text
 
 from app.auth import get_current_user_farm
 from app.database import SessionDB1
 
+from app.model.farm.ayam import Ayam
 from app.model.farm.ayamklr import Ayamklr
 from app.model.farm.telurpro import Telurpro
 from app.model.farm.TempLangsirMkn import TempLangsirMkn
@@ -22,7 +24,7 @@ router = APIRouter()
 # KONFIGURASI
 # ============================================================
 
-MONITORING_DAYS = 30
+MONITORING_DAYS = 180
 BASELINE_DAYS = 7
 
 BIRD_MEDIUM_MULTIPLIER = 2
@@ -552,6 +554,331 @@ def _detect_feed_consumption(
     }
 
 
+
+# ============================================================
+# ANALISIS PER KANDANG: KEMATIAN + PRODUKSI TELUR
+# ============================================================
+
+HOUSE_COMPARISON_DAYS = 7
+HOUSE_MORTALITY_MIN_INCREASE = 5
+HOUSE_EGG_DROP_MEDIUM = 0.20
+HOUSE_EGG_DROP_HIGH = 0.35
+
+
+def _row_value(row: Any, key: str, default: Any = None) -> Any:
+    try:
+        return row._mapping.get(key, default)
+    except Exception:
+        try:
+            return row[key]
+        except Exception:
+            return default
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def _detect_house_anomalies(
+    session: Session,
+    start: date,
+    end: date,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Bandingkan kematian dan produksi per kandang.
+
+    Data diambil dengan SQL kolom mentah agar beberapa catatan historis yang
+    memiliki ID flock sama tidak terlipat oleh identity-map ORM apabila skema
+    model mendeklarasikan ID sebagai primary key tunggal.
+    """
+    warnings: list[dict[str, Any]] = []
+    try:
+        house_rows = session.exec(select(Ayam.ID, Ayam.Kandang)).all()
+        id_to_house: dict[int, str] = {}
+        for ayam_id, kandang in house_rows:
+            if ayam_id is not None and kandang is not None and str(kandang).strip():
+                id_to_house[int(ayam_id)] = str(kandang).strip()
+
+        if not id_to_house:
+            return [], {"status": "data_kandang_kosong", "keterangan": "Tidak ada relasi Ayam.ID ke Ayam.Kandang."}
+
+        # Query raw SQL: satu ID ayam/flock dapat mempunyai beberapa tanggal histori.
+        mortality_result = session.execute(text("""
+            SELECT ID AS ayam_id, Tgl AS tanggal, mati, sakit, jual
+            FROM ayamklr
+            WHERE Tgl >= :start_date AND Tgl <= :end_date
+            ORDER BY Tgl
+        """), {"start_date": start.isoformat(), "end_date": end.isoformat()}).fetchall()
+
+        egg_result = session.execute(text("""
+            SELECT ID AS ayam_id, Tgl AS tanggal, Jmlh AS jumlah, Persen AS persen
+            FROM telurpro
+            ORDER BY Tgl
+        """)).fetchall()
+    except Exception as exc:
+        session.rollback()
+        return [], {
+            "status": "error",
+            "keterangan": "Query analisis per kandang gagal; data tidak dianggap nol.",
+            "error": str(exc)[:500],
+        }
+
+    # Data umur dan standar bersifat tambahan: jika salah satu sumber belum
+    # tersedia, deteksi tren kematian/produksi tetap berjalan tanpa mengarang standar.
+    age_by_ayam: dict[int, date] = {}
+    standard_ranges: list[tuple[int, int, float]] = []
+    standard_status = "tersedia"
+    try:
+        age_rows = session.execute(text("""
+            SELECT a.ID AS ayam_id, ma.TglMsk AS tanggal_masuk
+            FROM ayam a
+            LEFT JOIN ayammini am ON am.ID = a.ID_Mini
+            LEFT JOIN mskanakayam ma ON ma.ID = am.ID_kcl
+        """)).fetchall()
+        for row in age_rows:
+            ayam_id = _row_value(row, "ayam_id")
+            masuk = _to_date(_row_value(row, "tanggal_masuk"))
+            if ayam_id is not None and masuk is not None:
+                age_by_ayam[int(ayam_id)] = masuk
+
+        standard_rows = session.execute(text("""
+            SELECT Day1 AS day1, Day2 AS day2, Pro1 AS pro1
+            FROM standardpro
+            ORDER BY Day1, Day2
+        """)).fetchall()
+        for row in standard_rows:
+            day1 = _integer(_row_value(row, "day1"))
+            day2 = _integer(_row_value(row, "day2"))
+            pro1 = _row_value(row, "pro1")
+            if day2 >= day1 and pro1 is not None:
+                try:
+                    standard_ranges.append((day1, day2, float(pro1)))
+                except (TypeError, ValueError):
+                    continue
+        if not age_by_ayam or not standard_ranges:
+            standard_status = "data_umur_atau_standar_belum_lengkap"
+    except Exception as exc:
+        session.rollback()
+        standard_status = f"tidak_tersedia: {str(exc)[:250]}"
+
+    mortality_by_house: dict[str, dict[date, dict[str, float]]] = defaultdict(
+        lambda: defaultdict(lambda: {"mati": 0.0, "sakit": 0.0, "jual": 0.0})
+    )
+    for row in mortality_result:
+        ayam_id = _row_value(row, "ayam_id")
+        house = id_to_house.get(int(ayam_id)) if ayam_id is not None else None
+        day = _to_date(_row_value(row, "tanggal"))
+        if not house or not day or day < start or day > end:
+            continue
+        bucket = mortality_by_house[house][day]
+        for field in ("mati", "sakit", "jual"):
+            bucket[field] += _integer(_row_value(row, field))
+
+    eggs_by_house: dict[str, dict[date, dict[str, Any]]] = defaultdict(
+        lambda: defaultdict(lambda: {"jumlah": 0.0, "persen_values": [], "standard_values": [], "age_values": [], "rows": 0})
+    )
+    for row in egg_result:
+        ayam_id = _row_value(row, "ayam_id")
+        house = id_to_house.get(int(ayam_id)) if ayam_id is not None else None
+        day = _to_date(_row_value(row, "tanggal"))
+        if not house or not day or day < start or day > end:
+            continue
+        bucket = eggs_by_house[house][day]
+        bucket["jumlah"] += _decimal(_row_value(row, "jumlah"))
+        persen = _row_value(row, "persen")
+        if persen is not None:
+            try:
+                bucket["persen_values"].append(float(persen))
+            except (TypeError, ValueError):
+                pass
+        masuk = age_by_ayam.get(int(ayam_id)) if ayam_id is not None else None
+        if masuk is not None:
+            age_days = (day - masuk).days
+            if age_days >= 0:
+                bucket["age_values"].append(age_days)
+                matched = next((pro1 for day1, day2, pro1 in standard_ranges if day1 <= age_days <= day2), None)
+                if matched is not None:
+                    bucket["standard_values"].append(matched)
+        bucket["rows"] += 1
+
+    all_houses = sorted(set(id_to_house.values()), key=lambda value: value.casefold())
+    summaries: list[dict[str, Any]] = []
+    alerts_by_house: dict[str, dict[str, bool]] = defaultdict(lambda: {"mortality": False, "production": False})
+
+    for house in all_houses:
+        death_days = sorted(mortality_by_house.get(house, {}).keys())
+        egg_days = sorted(eggs_by_house.get(house, {}).keys())
+        house_alerts: list[str] = []
+        mortality_detail: dict[str, Any] = {"status": "data_pembanding_belum_cukup"}
+        production_detail: dict[str, Any] = {"status": "data_pembanding_belum_cukup"}
+
+        # Bandingkan 7 tanggal tercatat terakhir dengan 7 tanggal tercatat sebelumnya.
+        # Hari tanpa baris tidak diasumsikan bernilai nol.
+        if len(death_days) >= HOUSE_COMPARISON_DAYS * 2:
+            previous_days = death_days[-(HOUSE_COMPARISON_DAYS * 2):-HOUSE_COMPARISON_DAYS]
+            recent_days = death_days[-HOUSE_COMPARISON_DAYS:]
+            previous_deaths = sum(mortality_by_house[house][d]["mati"] for d in previous_days)
+            recent_deaths = sum(mortality_by_house[house][d]["mati"] for d in recent_days)
+            previous_sick = sum(mortality_by_house[house][d]["sakit"] for d in previous_days)
+            recent_sick = sum(mortality_by_house[house][d]["sakit"] for d in recent_days)
+            delta = recent_deaths - previous_deaths
+            increase_pct = _change_percent(recent_deaths, previous_deaths)
+            mortality_detail = {
+                "status": "diperiksa",
+                "hari_pembanding_sebelumnya": len(previous_days),
+                "hari_pembanding_terbaru": len(recent_days),
+                "kematian_sebelumnya": int(previous_deaths),
+                "kematian_terbaru": int(recent_deaths),
+                "perubahan_kematian_persen": increase_pct,
+                "ayam_sakit_sebelumnya": int(previous_sick),
+                "ayam_sakit_terbaru": int(recent_sick),
+                "tanggal_terbaru": recent_days[-1].isoformat(),
+            }
+            mortality_anomaly = (
+                recent_deaths >= previous_deaths * BIRD_MEDIUM_MULTIPLIER
+                and delta >= HOUSE_MORTALITY_MIN_INCREASE
+            ) or (previous_deaths == 0 and recent_deaths >= HOUSE_MORTALITY_MIN_INCREASE)
+            if mortality_anomaly:
+                alerts_by_house[house]["mortality"] = True
+                house_alerts.append("kematian_meningkat")
+                risk = "tinggi" if (
+                    recent_deaths >= max(previous_deaths * BIRD_HIGH_MULTIPLIER, previous_deaths + 10)
+                ) else "sedang"
+                pct_text = f"naik {increase_pct:.1f}%" if increase_pct is not None else "meningkat dari periode sebelumnya yang tercatat 0 ekor"
+                warnings.append({
+                    "id": f"kematian-{house}-{recent_days[-1].isoformat()}",
+                    "type": "kematian_per_kandang",
+                    "title": f"Kematian ayam meningkat di kandang {house}",
+                    "kandang": house,
+                    "tanggal": recent_days[-1].isoformat(),
+                    "actual": int(recent_deaths),
+                    "average": round(previous_deaths, 1),
+                    "unit": "ekor / 7 hari tercatat",
+                    "change_percent": increase_pct,
+                    "risk": risk,
+                    "direction": "naik",
+                    "baseline_days": len(previous_days),
+                    "description": f"Kandang {house}: kematian pada 7 tanggal pencatatan terbaru {int(recent_deaths)} ekor, dibandingkan {int(previous_deaths)} ekor pada 7 tanggal pencatatan sebelumnya ({pct_text}). Ayam sakit: {int(recent_sick)} ekor pada periode terbaru, sebelumnya {int(previous_sick)}.",
+                    "analysis": "Peningkatan kematian merupakan sinyal kejanggalan operasional, bukan diagnosis penyakit. Periksa penyebab kematian, gejala, pakan, air, ventilasi, suhu, dan perubahan populasi kandang.",
+                    "recommendations": ["Periksa dan dokumentasikan ayam mati serta gejala sebelum mati.", "Periksa ayam sakit, konsumsi pakan dan air, suhu, serta ventilasi.", "Periksa catatan populasi kandang dan validasi jumlah kematian.", "Hubungi dokter hewan atau petugas kesehatan hewan jika kematian berlanjut atau terjadi mendadak."],
+                    "scope": "Per kandang; relasi Ayamklr.ID = Ayam.ID = Ayam.Kandang.",
+                })
+
+        if len(egg_days) >= HOUSE_COMPARISON_DAYS * 2:
+            previous_days = egg_days[-(HOUSE_COMPARISON_DAYS * 2):-HOUSE_COMPARISON_DAYS]
+            recent_days = egg_days[-HOUSE_COMPARISON_DAYS:]
+            previous_values = [eggs_by_house[house][d]["jumlah"] for d in previous_days]
+            recent_values = [eggs_by_house[house][d]["jumlah"] for d in recent_days]
+            previous_avg = _mean(previous_values)
+            recent_avg = _mean(recent_values)
+            drop_pct = ((previous_avg - recent_avg) / previous_avg * 100) if previous_avg > 0 else None
+            previous_persen = [v for d in previous_days for v in eggs_by_house[house][d]["persen_values"]]
+            recent_persen = [v for d in recent_days for v in eggs_by_house[house][d]["persen_values"]]
+            prev_persen_avg = _mean(previous_persen) if previous_persen else None
+            recent_persen_avg = _mean(recent_persen) if recent_persen else None
+            previous_standard = [v for d in previous_days for v in eggs_by_house[house][d]["standard_values"]]
+            recent_standard = [v for d in recent_days for v in eggs_by_house[house][d]["standard_values"]]
+            previous_standard_avg = _mean(previous_standard) if previous_standard else None
+            recent_standard_avg = _mean(recent_standard) if recent_standard else None
+            actual_vs_standard_pp = (
+                recent_persen_avg - recent_standard_avg
+                if recent_persen_avg is not None and recent_standard_avg is not None
+                else None
+            )
+            recent_ages = [v for d in recent_days for v in eggs_by_house[house][d]["age_values"]]
+            persen_change = (
+                ((recent_persen_avg - prev_persen_avg) / prev_persen_avg * 100)
+                if prev_persen_avg is not None and prev_persen_avg > 0 and recent_persen_avg is not None
+                else None
+            )
+            production_detail = {
+                "status": "diperiksa",
+                "hari_pembanding_sebelumnya": len(previous_days),
+                "hari_pembanding_terbaru": len(recent_days),
+                "rata_rata_butir_sebelumnya_per_hari_tercatat": round(previous_avg, 2),
+                "rata_rata_butir_terbaru_per_hari_tercatat": round(recent_avg, 2),
+                "penurunan_produksi_persen": round(drop_pct, 1) if drop_pct is not None else None,
+                "rata_rata_persen_telurpro_sebelumnya": round(prev_persen_avg, 2) if prev_persen_avg is not None else None,
+                "rata_rata_persen_telurpro_terbaru": round(recent_persen_avg, 2) if recent_persen_avg is not None else None,
+                "perubahan_persen_telurpro": round(persen_change, 1) if persen_change is not None else None,
+                "umur_ayam_hari_rata_rata_periode_terbaru": round(_mean(recent_ages), 1) if recent_ages else None,
+                "standar_pro1_rata_rata_periode_terbaru": round(recent_standard_avg, 2) if recent_standard_avg is not None else None,
+                "selisih_persen_aktual_dengan_standar_pp": round(actual_vs_standard_pp, 2) if actual_vs_standard_pp is not None else None,
+                "status_standartpro": standard_status,
+                "tanggal_terbaru": recent_days[-1].isoformat(),
+            }
+            if drop_pct is not None and drop_pct >= HOUSE_EGG_DROP_MEDIUM:
+                alerts_by_house[house]["production"] = True
+                house_alerts.append("produksi_menurun")
+                risk = "tinggi" if drop_pct >= HOUSE_EGG_DROP_HIGH else "sedang"
+                warnings.append({
+                    "id": f"produksi-{house}-{recent_days[-1].isoformat()}",
+                    "type": "produksi_telur_per_kandang",
+                    "title": f"Produksi telur turun di kandang {house}",
+                    "kandang": house,
+                    "tanggal": recent_days[-1].isoformat(),
+                    "actual": round(recent_avg, 2),
+                    "average": round(previous_avg, 2),
+                    "unit": "butir per hari tercatat",
+                    "change_percent": round(-drop_pct, 1),
+                    "risk": risk,
+                    "direction": "turun",
+                    "baseline_days": len(previous_days),
+                    "description": f"Kandang {house}: rata-rata produksi turun dari {previous_avg:.2f} menjadi {recent_avg:.2f} butir per hari pencatatan, turun {drop_pct:.1f}% dibandingkan 7 tanggal pencatatan sebelumnya. Rata-rata Telurpro.Persen berubah dari {prev_persen_avg:.2f}% menjadi {recent_persen_avg:.2f}%{f' (turun {abs(persen_change):.1f}%)' if persen_change is not None and persen_change < 0 else ''}.",
+                    "analysis": "Penurunan dihitung dari jumlah butir Telurpro per kandang. Persen Telurpro ditampilkan sebagai metrik pendukung. Pemeriksaan terhadap standar umur StandartPro perlu dilakukan terpisah agar perbandingan antarflok dengan umur berbeda tidak menyesatkan.",
+                    "recommendations": ["Pastikan seluruh produksi pada tanggal pembanding sudah diinput.", "Periksa populasi aktif dan perubahan ayam di kandang.", "Periksa pakan, air minum, pencahayaan, suhu, ventilasi, dan kondisi kesehatan ayam.", "Bandingkan umur flock dan standar produksi sebelum menyimpulkan performa di bawah standar."],
+                    "scope": "Per kandang; relasi Telurpro.ID = Ayam.ID = Ayam.Kandang.",
+                })
+
+        summaries.append({
+            "kandang": house,
+            "kematian": mortality_detail,
+            "produksi_telur": production_detail,
+            "kejanggalan": house_alerts,
+            "indikasi_gabungan": bool(alerts_by_house[house]["mortality"] and alerts_by_house[house]["production"]),
+        })
+
+        if alerts_by_house[house]["mortality"] and alerts_by_house[house]["production"]:
+            warnings.append({
+                "id": f"gabungan-{house}-{end.isoformat()}",
+                "type": "risiko_gabungan_per_kandang",
+                "title": f"Kematian meningkat dan produksi turun di kandang {house}",
+                "kandang": house,
+                "tanggal": end.isoformat(),
+                "actual": None,
+                "average": None,
+                "unit": "indikasi gabungan",
+                "change_percent": None,
+                "risk": "tinggi",
+                "direction": "gabungan",
+                "baseline_days": HOUSE_COMPARISON_DAYS,
+                "description": f"Kandang {house} menunjukkan dua sinyal bersamaan: kematian ayam meningkat dan produksi telur menurun dibandingkan periode pencatatan sebelumnya. Ini perlu diprioritaskan untuk pemeriksaan langsung.",
+                "analysis": "Kedua perubahan dapat berkaitan, tetapi hubungan sebab-akibat belum dapat dipastikan dari data agregat. Periksa apakah keduanya terjadi pada flock/kelompok ayam yang sama, validasi data, dan lakukan pemeriksaan kesehatan.",
+                "recommendations": ["Prioritaskan pemeriksaan kandang ini.", "Cocokkan tanggal kematian dengan tanggal penurunan produksi.", "Periksa populasi aktif dan umur flock.", "Periksa gejala klinis dan konsultasikan dengan petugas kesehatan hewan."],
+                "scope": "Indikasi gabungan per kandang; bukan diagnosis sebab-akibat.",
+            })
+
+    return warnings, {
+        "status": "berhasil",
+        "periode_mulai": start.isoformat(),
+        "periode_sampai": end.isoformat(),
+        "jumlah_kandang": len(all_houses),
+        "jumlah_kandang_dengan_anomali": sum(bool(x["kejanggalan"]) for x in summaries),
+        "jumlah_kandang_data_pembanding_cukup": sum(
+            x["kematian"].get("status") == "diperiksa" or x["produksi_telur"].get("status") == "diperiksa"
+            for x in summaries
+        ),
+        "metode_perbandingan": "7 tanggal pencatatan terbaru dibandingkan 7 tanggal pencatatan sebelumnya per kandang; tanggal tanpa catatan tidak dianggap nol.",
+        "kandang": summaries,
+        "catatan": [
+            "Kematian dihubungkan melalui Ayamklr.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
+            "Produksi dihubungkan melalui Telurpro.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
+            "Penurunan butir dihitung per hari pencatatan; Telurpro.Persen ditampilkan sebagai pendukung.",
+            "Umur dihitung dari Mskanakayam.TglMsk sampai Telurpro.Tgl melalui Ayam.ID -> Ayammini.ID -> Mskanakayam.ID; rentang Day1-Day2 memakai Pro1. Ini ditampilkan sebagai pembanding, bukan diagnosis.",
+            f"Status data umur/StandartPro: {standard_status}.",
+            "Hari tanpa baris tidak dianggap nol; jika kurang dari 14 tanggal pencatatan, hasil diberi status data pembanding belum cukup.",
+        ],
+    }
+
 # ============================================================
 # ENDPOINT UTAMA
 # ============================================================
@@ -597,8 +924,7 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
     start_iso = start.isoformat()
 
     warnings: list[dict[str, Any]] = []
-    bird_warnings, bird_meta = _detect_bird_events(session, start)
-    egg_warnings, egg_meta = _detect_egg_production(session, start_iso)
+    house_warnings, house_meta = _detect_house_anomalies(session, start, today)
     feed_warnings, feed_meta = _detect_feed_consumption(session, start_iso)
     mortality_context = _mortality_population_context(session, today)
     external_comparison = build_external_comparison(
@@ -607,8 +933,7 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         population_date=mortality_context["population_date"],
     )
 
-    warnings.extend(bird_warnings)
-    warnings.extend(egg_warnings)
+    warnings.extend(house_warnings)
     warnings.extend(feed_warnings)
     warnings.sort(key=lambda item: (
         item["risk"] != "tinggi",
@@ -621,8 +946,9 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         "meta": {
             "periode_pemantauan_hari": MONITORING_DAYS,
             "baseline": (
-                "7 hari kalender untuk kematian dan sakit; "
-                "hingga 7 hari pencatatan sebelumnya untuk produksi telur dan pakan."
+                "Pemantauan histori 180 hari; per kandang membandingkan 7 tanggal "
+                "pencatatan terbaru dengan 7 tanggal pencatatan sebelumnya. "
+                "Hari tanpa catatan tidak dianggap nol."
             ),
             "metode": (
                 "Aturan statistik konservatif; bukan diagnosis AI "
@@ -631,16 +957,14 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
             "total_anomali": len(warnings),
             "perbandingan_eksternal": external_comparison,
             "kategori": {
-                "ayam": bird_meta,
-                "produksi_telur": egg_meta,
+                "analisis_per_kandang": house_meta,
                 "pemakaian_pakan": feed_meta,
             },
             "catatan": (
-                "Anomali internal dibandingkan dengan histori database Farm. "
-                "Referensi eksternal disertakan sebagai pembanding; ambang numerik "
-                "hanya boleh diterapkan jika jenis ayam, umur flock, dan sistem "
-                "produksi cocok. Analisis kematian saat ini masih tingkat peternakan, "
-                "belum dipisahkan per kandang."
+                "Anomali kematian dan produksi dibandingkan per kandang menggunakan "
+                "relasi Ayamklr.ID/Telurpro.ID ke Ayam.ID lalu Ayam.Kandang. "
+                "Hasil gabungan adalah indikasi untuk pemeriksaan, bukan diagnosis "
+                "atau bukti sebab-akibat. Hari tanpa catatan tidak dianggap nol."
             ),
         },
     }

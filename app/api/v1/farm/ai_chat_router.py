@@ -521,33 +521,64 @@ def review_feedback(feedback_id: int, request: ReviewRequest, session: SessionDB
 
 @router.post("/warnings/scan")
 def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_farm)):
-    """Pemindaian hanya berjalan saat Tingkat 1/2 menekan tombol Scan Sekarang."""
+    """Pemindaian manual; hasil normal, anomali, dan status data semuanya disimpan."""
     _require_farm_ai_level(current_user)
     from datetime import date, datetime, timedelta
     from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
     import json
+
     result = analyze_farm_anomalies(session)
     warnings = result.get("data", [])
-    if not warnings:
-        return {"success": True, "status": "normal", "data": [],
-                "meta": {"total_anomali": 0, "message": "Tidak ditemukan kejanggalan pada data yang diperiksa."}}
+    analysis_meta = result.get("meta", {})
+    period_days = int(analysis_meta.get("periode_pemantauan_hari", 180) or 180)
+    period_start = date.today() - timedelta(days=period_days)
     now = datetime.now()
     user_key = _user_key(current_user)
-    # ID unik per hasil scan agar acknowledgement scan lama tidak menyembunyikan hasil scan baru.
+
+    # ID unik per hasil scan agar acknowledgement scan lama tidak menyembunyikan hasil baru.
     for warning in warnings:
         warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
+
+    # Simpan juga hasil normal / data belum cukup agar histori scan lengkap.
     row = FarmAIManualScan(
-        UserKey=user_key, ScannedAt=now, WarningCount=len(warnings),
+        UserKey=user_key,
+        ScannedAt=now,
+        WarningCount=len(warnings),
         WarningsJson=json.dumps(warnings, ensure_ascii=False, default=str),
-        PeriodStart=(date.today()-timedelta(days=30)).isoformat(),
+        PeriodStart=period_start.isoformat(),
         PeriodEnd=date.today().isoformat(),
     )
     session.add(row)
     session.commit()
     session.refresh(row)
-    return {"success": True, "status": "anomali", "scan_id": row.ID,
-            "data": warnings, "meta": {"total_anomali": len(warnings),
-            "message": "Ditemukan kejanggalan yang perlu diperiksa."}}
+
+    house_meta = (analysis_meta.get("kategori") or {}).get("analisis_per_kandang") or {}
+    if house_meta.get("status") == "error":
+        status = "data_error"
+        message = "Scan tersimpan, tetapi query analisis per kandang gagal. Periksa detail meta; data tidak dianggap normal atau nol."
+    elif warnings:
+        status = "anomali"
+        message = "Ditemukan kejanggalan yang perlu diperiksa."
+    elif int(house_meta.get("jumlah_kandang_data_pembanding_cukup", 0) or 0) == 0:
+        status = "data_belum_cukup"
+        message = "Belum cukup histori bertanggal untuk membandingkan kematian dan produksi per kandang. Hasil ini tidak berarti semua kandang normal."
+    else:
+        status = "normal"
+        message = "Tidak ditemukan anomali pada kandang yang memiliki data pembanding cukup. Periksa kandang berstatus data belum cukup secara terpisah."
+
+    return {
+        "success": True,
+        "status": status,
+        "scan_id": row.ID,
+        "data": warnings,
+        "meta": {
+            **analysis_meta,
+            "total_anomali": len(warnings),
+            "message": message,
+            "periode_mulai": period_start.isoformat(),
+            "periode_sampai": date.today().isoformat(),
+        },
+    }
 
 
 @router.get("/warnings/latest")
