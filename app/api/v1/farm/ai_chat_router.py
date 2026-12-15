@@ -528,7 +528,11 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     import json
 
     result = analyze_farm_anomalies(session)
-    warnings = result.get("data", [])
+    # Kartu Flutter hanya menerima temuan yang benar-benar terikat ke kandang.
+    warnings = [
+        item for item in (result.get("data", []) or [])
+        if isinstance(item, dict) and str(item.get("kandang") or "").strip()
+    ]
     analysis_meta = result.get("meta", {})
     period_days = int(analysis_meta.get("periode_pemantauan_hari", 180) or 180)
     period_start = date.today() - timedelta(days=period_days)
@@ -583,18 +587,59 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
 
 @router.get("/warnings/latest")
 def latest_warnings(session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    """Ambil warning dari scan TERBARU akun ini saja; jangan gabungkan scan lama."""
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
-    rows = session.exec(select(FarmAIManualScan).order_by(FarmAIManualScan.ScannedAt.desc()).limit(20)).all()
-    ack_rows = session.exec(select(FarmAIWarningAck).where(FarmAIWarningAck.UserKey == user_key)).all()
-    acknowledged = {x.WarningID for x in ack_rows}
-    data = []
-    for row in rows:
-        try: items = json.loads(row.WarningsJson or "[]")
-        except (TypeError, ValueError): items = []
-        data.extend(x for x in items if str(x.get("id")) not in acknowledged)
-    return {"data": data, "meta": {"total_anomali": len(data),
-            "message": "Belum ada kejanggalan yang tersimpan." if not data else "Ada kejanggalan yang perlu diperiksa."}}
+
+    latest_scan = session.exec(
+        select(FarmAIManualScan)
+        .where(FarmAIManualScan.UserKey == user_key)
+        .order_by(FarmAIManualScan.ScannedAt.desc())
+        .limit(1)
+    ).first()
+
+    if latest_scan is None:
+        return {
+            "data": [],
+            "meta": {
+                "total_anomali": 0,
+                "message": "Belum ada hasil scan.",
+            },
+        }
+
+    try:
+        items = json.loads(latest_scan.WarningsJson or "[]")
+    except (TypeError, ValueError):
+        items = []
+
+    ack_rows = session.exec(
+        select(FarmAIWarningAck).where(
+            FarmAIWarningAck.UserKey == user_key
+        )
+    ).all()
+    acknowledged = {str(item.WarningID) for item in ack_rows}
+
+    # Hanya warning kandang yang benar-benar abnormal pada scan terakhir.
+    data = [
+        item for item in items
+        if isinstance(item, dict)
+        and str(item.get("kandang") or "").strip()
+        and str(item.get("id") or "") not in acknowledged
+    ]
+
+    return {
+        "data": data,
+        "meta": {
+            "scan_id": latest_scan.ID,
+            "scanned_at": latest_scan.ScannedAt.isoformat(),
+            "total_anomali": len(data),
+            "message": (
+                "Tidak ditemukan kandang yang janggal pada scan terbaru."
+                if not data
+                else f"Ditemukan {len(data)} temuan pada kandang yang perlu diperiksa."
+            ),
+        },
+    }
 
 
 @router.get("/warnings/history")

@@ -3,111 +3,67 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlmodel import Session, select
+from sqlmodel import Session
 
-from app.model.farm.ayamklr import Ayamklr
-from app.model.farm.telurpro import Telurpro
-from app.model.farm.TempLangsirMkn import TempLangsirMkn
 from app.services.farm.farm_query_engine import build_question_context
 
 
-def _date(value: Any):
+def _iso(value: Any) -> str | None:
     if value is None:
         return None
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    raw = str(value).strip()
-    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
-        try:
-            return datetime.strptime(raw[:19], fmt).date()
-        except ValueError:
-            continue
-    return None
-
-
-def _records(rows, date_field, fields):
-    output = []
-    for row in rows:
-        parsed = _date(getattr(row, date_field, None))
-        item = {"tanggal": parsed.isoformat() if parsed else None}
-        for field in fields:
-            item[field] = getattr(row, field, None)
-        output.append(item)
-    return output
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
 
 
 def build_farm_snapshot(session: Session, days: int = 30) -> dict[str, Any]:
-    """Snapshot dashboard dengan data historis lama dan konteks operasional live."""
+    """Bangun snapshot dashboard hanya dari 13 tabel resmi Farm AI."""
     if days < 1 or days > 365:
         raise ValueError("days harus antara 1 sampai 365.")
 
     end = date.today()
     start = end - timedelta(days=days - 1)
-    start_iso = start.isoformat()
-
-    bird_rows = session.exec(
-        select(Ayamklr)
-        .where(Ayamklr.Tgl >= start)
-        .order_by(Ayamklr.Tgl)
-        .limit(2000)
-    ).all()
-    egg_rows = session.exec(
-        select(Telurpro)
-        .where(Telurpro.Tgl >= start_iso)
-        .order_by(Telurpro.Tgl)
-        .limit(5000)
-    ).all()
-    feed_rows = session.exec(
-        select(TempLangsirMkn)
-        .where(TempLangsirMkn.Tgl >= start_iso)
-        .order_by(TempLangsirMkn.Tgl)
-        .limit(5000)
-    ).all()
-
-    bird_data = _records(bird_rows, "Tgl", ["ID", "mati", "sakit", "jual", "ket"])
-    egg_data = _records(egg_rows, "Tgl", ["ID", "Jmlh", "Persen", "Minggu", "bulan"])
-    feed_data = _records(feed_rows, "Tgl", ["Dist", "Kandang", "JenisMkn", "Goni", "Kg"])
-
-    # Ambil struktur kandang, kapasitas, relasi mini/anak ayam, vaksin,
-    # jumlah ayam terkini, langsir, dan pickup telur setiap kali snapshot dibuat.
-    live_context = build_question_context(
+    context = build_question_context(
         session=session,
-        question=(
-            "Ringkasan seluruh Farm: kandang, populasi ayam, ayam mini, anak ayam masuk, "
-            "ayam keluar, vaksin, perubahan ayam, produksi telur, telur gudang, dan langsir pakan"
-        ),
+        question="Ringkasan seluruh Farm: ayam, populasi, vaksin, perubahan ayam, produksi telur, pakan, harga, standar produksi, dan kapasitas kandang",
         days=days,
     )
+    data = context.get("data", {})
 
-    result = {
+    bird_data = [
+        {"tanggal": _iso(row.get("Tgl")), "ID": row.get("ID"), "mati": row.get("mati"), "sakit": row.get("sakit"), "jual": row.get("jual"), "ket": row.get("ket")}
+        for row in data.get("ayam_keluar", [])
+    ]
+    egg_data = [
+        {"tanggal": _iso(row.get("Tgl")), "ID": row.get("ID_ayam"), "Jmlh": row.get("Jmlh_butir"), "Persen": row.get("Persen"), "Minggu": None, "bulan": None}
+        for row in data.get("produksi_telur", [])
+    ]
+    feed_data = []
+    for row in data.get("pakan_ayammini", []):
+        feed_data.append({"tanggal": _iso(row.get("Tgl")), "ID": row.get("ID"), "Kg": row.get("JmlhMkn"), "kelompok": "ayammini", "JmlhKlr": row.get("JmlhKlr"), "JmlhJual": row.get("JmlhJual")})
+    for row in data.get("pakan_anak_ayam", []):
+        feed_data.append({"tanggal": _iso(row.get("Tgl")), "ID": row.get("ID"), "Kg": row.get("Makanan"), "kelompok": "anak_ayam", "Mati": row.get("Mati")})
+    def _kg(value: Any) -> float:
+        import re
+        match = re.search(r"-?\d+(?:[.,]\d+)?", str(value or ""))
+        return float(match.group().replace(",", ".")) if match else 0.0
+
+    from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
+    anomaly_result = analyze_farm_anomalies(session, today=end)
+    return {
         "available": True,
-        "period": {
-            "start": start_iso,
-            "end": end.isoformat(),
-            "days": days,
-        },
+        "period": {"start": start.isoformat(), "end": end.isoformat(), "days": days},
         "ayam_keluar": bird_data,
         "produksi_telur": egg_data,
         "pemakaian_pakan": feed_data,
-        "operasional_live": live_context,
+        "operasional_live": context,
         "summary": {
-            "total_mati": sum(int(row.get("mati") or 0) for row in bird_data),
-            "total_sakit": sum(int(row.get("sakit") or 0) for row in bird_data),
-            "total_jual": sum(int(row.get("jual") or 0) for row in bird_data),
-            "total_telur": sum(int(row.get("Jmlh") or 0) for row in egg_data),
-            "total_pakan_kg": round(
-                sum(float(row.get("Kg") or 0) for row in feed_data), 2
-            ),
+            "total_mati_ayam_besar": sum(float(x.get("mati") or 0) for x in bird_data),
+            "total_sakit_ayam_besar": sum(float(x.get("sakit") or 0) for x in bird_data),
+            "total_jual_ayam_besar": sum(float(x.get("jual") or 0) for x in bird_data),
+            "total_telur_butir": sum(float(x.get("Jmlh") or 0) for x in egg_data),
+            "total_pakan_kg": round(sum(_kg(x.get("Kg")) for x in feed_data), 2),
         },
+        "anomalies": anomaly_result.get("data", []),
+        "scope_tabel": data.get("scope_tabel", []),
     }
-
-    # Satu mesin deteksi dipakai API dashboard dan pemindaian manual.
-    from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
-    result["anomalies"] = analyze_farm_anomalies(
-        session,
-        today=end,
-    ).get("data", [])
-
-    return result

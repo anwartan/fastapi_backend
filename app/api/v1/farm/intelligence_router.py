@@ -933,8 +933,10 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         population_date=mortality_context["population_date"],
     )
 
+    # Warning card hanya berisi anomali yang memiliki kandang teridentifikasi.
+    # Pemakaian pakan tetap dihitung sebagai metadata peternakan karena relasi
+    # TempLangsirMkn.Kandang ke Ayam.Kandang belum terverifikasi.
     warnings.extend(house_warnings)
-    warnings.extend(feed_warnings)
     warnings.sort(key=lambda item: (
         item["risk"] != "tinggi",
         item["tanggal"],
