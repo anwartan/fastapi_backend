@@ -58,7 +58,7 @@ def _knowledge_for_question(session: Session, question: str) -> list[str]:
         if score:
             scored.append((score, row))
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [f"{row.Title}: {row.Content}" for _, row in scored[:5]]
+    return [f"{row.Title}: {row.Content[:1200]}" for _, row in scored[:3]]
 
 
 
@@ -201,7 +201,7 @@ def chat(
     # Salin history menjadi plain dict sebelum commit karena commit dapat expire ORM objects.
     history_payload = [
         {"role": item.Role, "content": item.Content}
-        for item in history[-10:]
+        for item in history[-6:]
         if item.Role in ("user", "assistant") and item.Content
     ]
 
@@ -215,8 +215,20 @@ def chat(
 
     # Riset eksternal hanya dijalankan untuk pertanyaan yang membutuhkan pengetahuan
     # umum/ilmiah/veteriner. Pertanyaan operasional murni tetap mengutamakan DB Farm.
-    external_research = research_farm_question(request.message)
-    research_context = format_research_context(external_research)
+    # Riset eksternal menghabiskan waktu dan token. Jalankan hanya untuk pertanyaan
+    # yang jelas meminta pengetahuan umum/ilmiah/veteriner, bukan hitung data DB.
+    research_terms = (
+        "penyakit", "gejala", "virus", "bakteri", "vaksin apa", "rekomendasi vaksin",
+        "jurnal", "penelitian", "referensi", "standar internasional", "usda", "aviagen",
+        "cara mengobati", "pengobatan", "diagnosis", "ilmiah", "literatur",
+    )
+    needs_external_research = any(term in request.message.lower() for term in research_terms)
+    if needs_external_research:
+        external_research = research_farm_question(request.message)
+        research_context = format_research_context(external_research)
+    else:
+        external_research = {"status": "not_needed", "sources": []}
+        research_context = "Tidak diperlukan untuk pertanyaan operasional ini."
 
     system_prompt = f"""
 Kamu adalah Ternak AI Intelligence, analis operasional peternakan ayam.
@@ -272,9 +284,7 @@ ATURAN KERJA WAJIB:
 FORMAT JAWABAN WAJIB (Markdown yang rapi dan mudah dibaca):
 - Mulai dengan ringkasan jawaban langsung dalam 1-3 kalimat, jangan membuka dengan
   pengulangan pertanyaan pengguna.
-- Sesuaikan kedalaman jawaban dengan pertanyaan: pertanyaan sederhana dijawab ringkas;
-  permintaan analisis dibuat seperti laporan dengan ringkasan, indikator, tabel, analisis,
-  kesimpulan, dan tindakan lanjutan yang relevan.
+- Sesuaikan panjang jawaban: pertanyaan sederhana maksimal 3-5 kalimat; analisis kompleks gunakan tabel dan saran tindakan.
 - Jangan menampilkan semua data mentah. Pilih indikator yang benar-benar menjawab pertanyaan.
 - Jika ada 2 atau lebih angka/indikator yang dibandingkan, WAJIB buat tabel Markdown.
   Gunakan header tabel yang jelas, satuan pada nama kolom, dan angka yang konsisten.

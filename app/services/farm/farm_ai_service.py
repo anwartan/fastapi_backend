@@ -23,7 +23,7 @@ def ask_farm_ai(messages: list[dict]):
         raise RuntimeError("FARM_OPENAI_MODEL belum diatur di environment backend.")
 
     try:
-        max_tokens = int(os.getenv("FARM_OPENAI_MAX_COMPLETION_TOKENS", "3500"))
+        max_tokens = int(os.getenv("FARM_OPENAI_MAX_COMPLETION_TOKENS", "1200"))
         timeout_connect = float(os.getenv("FARM_OPENAI_CONNECT_TIMEOUT", "10"))
         timeout_read = float(os.getenv("FARM_OPENAI_READ_TIMEOUT", "75"))
     except ValueError as exc:
