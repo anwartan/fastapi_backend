@@ -24,7 +24,7 @@ router = APIRouter()
 # KONFIGURASI
 # ============================================================
 
-MONITORING_DAYS = 180
+MONITORING_DAYS = 30
 BASELINE_DAYS = 7
 
 BIRD_MEDIUM_MULTIPLIER = 2
@@ -168,6 +168,9 @@ def _make_warning(
     }
 
 
+
+def get_scan_start_date():
+    return date.today() - timedelta(days=MONITORING_DAYS)
 def _previous_recorded_average(
     daily: dict[date, float],
     latest: date,

@@ -12,6 +12,7 @@ from sqlmodel import Session, select
 from app.model.farm.ayam import Ayam
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.ayamklr import Ayamklr
+from app.model.farm.ayammkn import AyamMkn
 from app.model.farm.ayamvaksin import Ayamvaksin
 from app.model.farm.datakandang import Datakandang
 from app.model.farm.harga import Harga
@@ -20,11 +21,43 @@ from app.model.farm.inputhariananakayam import InpHarAnakAyam
 from app.model.farm.ketayammkn import KetAyamMkn
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
+from app.model.farm.standart import Standart
 from app.model.farm.standartpro import StandartPro
 from app.model.farm.telurpro import Telurpro
 
-CONTEXT_DAYS = 180
+CONTEXT_DAYS = 90
 MAX_ROWS = 5000
+
+# Benchmark eksternal ISA Brown (pullet/rearing), gram pakan per ekor per hari.
+# Diambil dari ISA Product Guide - alternative housing, tabel rearing 0-126 hari.
+# Ini pembanding eksternal, bukan pengganti standar internal tabel `standard`.
+ISA_BROWN_FEED_BENCHMARK = [
+    {"week": 1, "day1": 0, "day2": 7, "min_g": 9, "max_g": 11},
+    {"week": 2, "day1": 8, "day2": 14, "min_g": 17, "max_g": 19},
+    {"week": 3, "day1": 15, "day2": 21, "min_g": 24, "max_g": 26},
+    {"week": 4, "day1": 22, "day2": 28, "min_g": 30, "max_g": 32},
+    {"week": 5, "day1": 29, "day2": 35, "min_g": 36, "max_g": 38},
+    {"week": 6, "day1": 36, "day2": 42, "min_g": 41, "max_g": 43},
+    {"week": 7, "day1": 43, "day2": 49, "min_g": 46, "max_g": 48},
+    {"week": 8, "day1": 50, "day2": 56, "min_g": 50, "max_g": 52},
+    {"week": 9, "day1": 57, "day2": 63, "min_g": 53, "max_g": 55},
+    {"week": 10, "day1": 64, "day2": 70, "min_g": 57, "max_g": 59},
+    {"week": 11, "day1": 71, "day2": 77, "min_g": 60, "max_g": 62},
+    {"week": 12, "day1": 78, "day2": 84, "min_g": 63, "max_g": 65},
+    {"week": 13, "day1": 85, "day2": 91, "min_g": 66, "max_g": 68},
+    {"week": 14, "day1": 92, "day2": 98, "min_g": 69, "max_g": 71},
+    {"week": 15, "day1": 99, "day2": 105, "min_g": 73, "max_g": 75},
+    {"week": 16, "day1": 106, "day2": 112, "min_g": 78, "max_g": 80},
+    {"week": 17, "day1": 113, "day2": 119, "min_g": 84, "max_g": 86},
+    {"week": 18, "day1": 120, "day2": 126, "min_g": 93, "max_g": 95},
+]
+ISA_BROWN_SOURCE = {
+    "title": "ISA Product Guide - alternative housing, Rearing table",
+    "url": "https://www.congopoultry.com/web/content/3506?download=true&unique=092e592eb814d3dd9d08fc36ae97490b95eee69a",
+    "source_type": "external_product_guide",
+    "note": "Panduan pembanding, bukan jaminan performa. Berlaku untuk fase rearing 0-126 hari pada panduan tersebut.",
+}
+
 
 
 def _json_value(value: Any) -> Any:
@@ -151,6 +184,8 @@ def _build_dataset(session: Session, start: date, end: date) -> tuple[dict[str, 
         ("inpayamini", InpAyammini, select(InpAyammini.__table__).order_by(InpAyammini.Tgl.desc()).limit(MAX_ROWS)),
         ("inpharanakayam", InpHarAnakAyam, select(InpHarAnakAyam.__table__).order_by(InpHarAnakAyam.Tgl.desc()).limit(MAX_ROWS)),
         ("ketayammkn", KetAyamMkn, select(KetAyamMkn.__table__).order_by(KetAyamMkn.Tgl.desc()).limit(MAX_ROWS)),
+        ("ayammkn", AyamMkn, select(AyamMkn.__table__).order_by(AyamMkn.Tgl.desc()).limit(MAX_ROWS)),
+        ("standard", Standart, select(Standart.__table__).order_by(Standart.Day1.asc()).limit(500)),
         ("standardpro", StandartPro, select(StandartPro.__table__).limit(500)),
         ("harga", Harga, select(Harga.__table__).order_by(Harga.Tgl.desc()).limit(1000)),
         ("datakandang", Datakandang, select(Datakandang.__table__).limit(1000)),
@@ -167,7 +202,7 @@ def _build_dataset(session: Session, start: date, end: date) -> tuple[dict[str, 
                 rows = [r for r in rows if _in_period(r.Tgl, start, end)]
             elif name == "ayamvaksin":
                 rows = [r for r in rows if _in_period(r.Tgl, start, end)]
-            elif name == "ketayammkn":
+            elif name in {"ketayammkn", "ayammkn"}:
                 rows = [r for r in rows if _in_period(r.Tgl, start, end)]
         data[name] = rows
         state["rows_in_period"] = len(rows)
@@ -200,13 +235,23 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
     feed_mini = [x for x in data["inpayamini"] if x.ID in mini_ids]
     feed_chick = [x for x in data["inpharanakayam"] if x.ID in house_batch_ids]
     food_notes = [x for x in data["ketayammkn"] if x.ID_ayam in ayam_ids]
+    adult_feed = [x for x in data["ayammkn"] if str(x.ID).strip() in {str(v) for v in ayam_ids}]
 
     # Population: latest JmlhSkrg per Ayam.ID, never sum snapshots from multiple dates.
     latest_change = _latest_by_id(changes, "ID", "Tgl")
     population = sum(float(x.JmlhSkrg or 0) for x in latest_change.values())
     population_date = max((_to_date(x.Tgl) for x in latest_change.values() if _to_date(x.Tgl)), default=None)
 
-    standard_rows = sorted(data["standardpro"], key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)))
+    # Standart (tabel `standard`) khusus standar makanan berdasarkan umur ayam.
+    # StandartPro tetap dibaca sebagai tabel terpisah dan tidak dipakai untuk pakan.
+    food_standard_rows = sorted(
+        data["standard"],
+        key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
+    )
+    standard_pro_rows = sorted(
+        data["standardpro"],
+        key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
+    )
     egg_rows = []
     for egg in eggs:
         ayam = ayam_by_id.get(int(egg.ID))
@@ -215,15 +260,54 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
         masuk = _to_date(batch.TglMsk) if batch else None
         egg_date = _to_date(egg.Tgl)
         age_days = (egg_date - masuk).days if egg_date and masuk else None
-        standard = next((s for s in standard_rows if age_days is not None and s.Day1 is not None and s.Day2 is not None and int(s.Day1) <= age_days <= int(s.Day2)), None)
         butir = float(egg.Jmlh or 0)
         egg_rows.append({
             "ID_ayam": egg.ID, "Kandang": ayam.Kandang if ayam else None,
             "Indexing": ayam.Indexing if ayam else None, "Tgl": _json_value(egg.Tgl),
             "Jmlh_butir": butir, "Jmlh_papan": round(butir / 30, 3),
             "Jmlh_ikat": round(butir / 300, 3), "Persen": egg.Persen,
-            "umur_ayam_hari": age_days, "standar_pro1_persen": standard.Pro1 if standard else None,
-            "selisih_persen_dari_standar": (float(egg.Persen) - float(standard.Pro1)) if standard and egg.Persen is not None and standard.Pro1 is not None else None,
+            "umur_ayam_hari": age_days,
+            "catatan": "Standar makanan tidak digunakan untuk menilai persentase produksi telur.",
+        })
+
+    # Data konsumsi pakan ayam dewasa: AyamMkn.ID -> Ayam.ID.
+    # Jmlh/Jmlh1 adalah kg; Jns1/Jmlh1 hanya diisi sebagai pakan kedua jika tersedia.
+    adult_feed_rows = []
+    for row in adult_feed:
+        ayam = ayam_by_id.get(int(row.ID)) if str(row.ID).isdigit() else None
+        mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam and ayam.ID_Mini is not None else None
+        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
+        feed_date = _to_date(row.Tgl)
+        masuk = _to_date(batch.TglMsk) if batch else None
+        age_days = (feed_date - masuk).days if feed_date and masuk else None
+        standard = next((
+            item for item in food_standard_rows
+            if age_days is not None and item.Day1 is not None and item.Day2 is not None
+            and int(item.Day1) <= age_days <= int(item.Day2)
+        ), None)
+        breed = str(ayam.Jenisayam or "").casefold() if ayam else ""
+        isa_reference = next((
+            item for item in ISA_BROWN_FEED_BENCHMARK
+            if age_days is not None and item["day1"] <= age_days <= item["day2"]
+        ), None) if "isa brown" in breed else None
+        adult_feed_rows.append({
+            "ID_ayam": row.ID,
+            "Kandang": ayam.Kandang if ayam else None,
+            "Indexing": ayam.Indexing if ayam else None,
+            "Tgl": _json_value(row.Tgl),
+            "umur_ayam_hari": age_days,
+            "Jmlh_pakan_utama_kg": row.Jmlh,
+            "Jns1_pakan_kedua": row.Jns1,
+            "Jmlh1_pakan_kedua_kg": row.Jmlh1,
+            "standar_makan1_gram_per_ekor_hari": standard.Makan1 if standard else None,
+            "standar_makan2_gram_per_ekor_hari": standard.Makan2 if standard else None,
+            "rentang_standar_hari": (
+                {"day1": standard.Day1, "day2": standard.Day2} if standard else None
+            ),
+            "isa_brown_benchmark_gram_per_ekor_hari": (
+                {"minimum": isa_reference["min_g"], "maksimum": isa_reference["max_g"],
+                 "minggu": isa_reference["week"]} if isa_reference else None
+            ),
         })
 
     return {
@@ -241,7 +325,11 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
         "pakan_ayammini": [_row_dict(x, ("ID", "Tgl", "JmlhMkn", "JmlhKlr", "Ket", "JmlhJual", "Makanan2", "Jmlh2")) for x in feed_mini],
         "pakan_anak_ayam": [_row_dict(x, ("ID", "Tgl", "Mati", "Jenis2", "Ket", "Makanan", "Jmlh2")) for x in feed_chick],
         "catatan_jenis_pakan": [_row_dict(x, ("ID_ayam", "Tgl", "Jenis")) for x in food_notes],
-        "standar_produksi": [_row_dict(x, ("Day1", "Day2", "Pro1", "Pro2", "minggu")) for x in standard_rows],
+        "pakan_ayam_dewasa": adult_feed_rows,
+        "standar_makanan": [_row_dict(x, ("Day1", "Day2", "Makan1", "Makan2")) for x in food_standard_rows],
+        "standar_pro": [_row_dict(x, ("Day1", "Day2", "Pro1", "Pro2", "minggu")) for x in standard_pro_rows],
+        "benchmark_eksternal_isa_brown": ISA_BROWN_FEED_BENCHMARK,
+        "sumber_benchmark_isa_brown": ISA_BROWN_SOURCE,
         "harga": [_row_dict(x, ("Tgl", "Harga", "Ket", "Jenis")) for x in data["harga"]],
         "data_kandang": [_row_dict(x, ("ID", "Kandang", "kapasitas")) for x in data["datakandang"]],
         "konversi_telur": {"30_butir": "1 papan", "300_butir": "1 ikat", "10_papan": "1 ikat", "rumus_papan": "butir / 30", "rumus_ikat": "butir / 300", "catatan": "Konversi hanya untuk penyajian; nilai asli Telurpro.Jmlh tetap dalam butir."},
@@ -252,18 +340,21 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
             "Ayamklr.ID = Ayam.ID; mati, sakit, jual dibaca terpisah.",
             "InpAyammini.ID = Ayammini.ID; JmlhMkn adalah pemakaian kg, JmlhJual jumlah dijual, JmlhKlr jumlah mati dan JmlhJual jumlah dijual.",
             "InpHarAnakAyam.ID = Mskanakayam.ID; Makanan kg dan Mati ekor.",
-            "StandartPro.Day1-Day2 adalah rentang umur hari dari Mskanakayam.TglMsk; standar memakai Pro1 persen.",
+            "AyamMkn.ID = Ayam.ID; Jmlh kg adalah pakan utama; Jns1 dan Jmlh1 kg adalah pakan kedua bila terisi.",
+            "Standart.Day1-Day2 adalah rentang umur hari; Makan1 dan Makan2 adalah standar makanan gram/ekor/hari.",
+            "Standart.Day1-Day2 adalah rentang umur hari dari Mskanakayam.TglMsk; Makan1 dan Makan2 adalah standar pakan gram/ekor/hari. StandartPro adalah tabel terpisah dan tidak dipakai sebagai standar makanan maupun standar persentase telur.", 
+            "AyamMkn.ID dicocokkan dengan Ayam.ID; Jmlh dan Jmlh1 adalah jumlah pakan dalam kg; Jns1/Jmlh1 adalah pakan kedua jika tersedia.",
             "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis jenis pakan.",
         ],
-        "scope_tabel": ["Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini", "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "StandartPro", "KetAyamMkn", "Harga", "Datakandang", "PerubahanDataAyam"],
+        "scope_tabel": ["Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini", "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "Standart", "StandartPro", "AyamMkn", "KetAyamMkn", "Harga", "Datakandang", "PerubahanDataAyam"],
     }
 
 
 def build_question_context(session: Session, question: str, days: int = CONTEXT_DAYS) -> dict[str, Any]:
     if not question or not question.strip():
         raise ValueError("Pertanyaan tidak boleh kosong.")
-    if days < 1 or days > 365:
-        raise ValueError("days harus antara 1 sampai 365.")
+    if days < 1 or days > 90:
+        raise ValueError("Analisis historis Farm AI dibatasi maksimal 90 hari (3 bulan).")
     today = date.today()
     start = today - timedelta(days=days - 1)
     houses, directory_status = _house_directory(session)
@@ -283,10 +374,10 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         "source_status": {"directory": directory_status, **statuses},
         "analysis_guidance": {
             "monthly_analysis_required": days >= 90,
-            "instruction": "Bandingkan histori per bulan bila datanya cukup. Hari tanpa catatan bukan nol. Populasi memakai JmlhSkrg terbaru per Ayam.ID, bukan penjumlahan snapshot. Produksi menggunakan Telurpro.Persen apa adanya; umur dihitung dari Mskanakayam.TglMsk dan standar memakai StandartPro.Pro1.",
+            "instruction": "Bandingkan histori per bulan bila datanya cukup. Hari tanpa catatan bukan nol. Populasi memakai JmlhSkrg terbaru per Ayam.ID, bukan penjumlahan snapshot. Produksi menggunakan Telurpro.Persen apa adanya tanpa membandingkan ke standar makanan. Umur dihitung dari Mskanakayam.TglMsk; standar pakan memakai Standart.Day1-Day2, Makan1 dan Makan2.",
         },
         "data_quality_rules": [
-            "Hanya 13 tabel yang tercantum pada scope_tabel yang digunakan.",
+            "Hanya tabel yang tercantum pada scope_tabel yang digunakan.",
             "Jangan menganggap data gagal dibaca sebagai nol.",
             "Jangan mencampur satuan kg dengan ekor.",
             "Telurpro.Jmlh adalah butir; 30 butir = 1 papan; 300 butir = 1 ikat.",

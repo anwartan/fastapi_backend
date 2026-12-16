@@ -64,7 +64,7 @@ def _knowledge_for_question(session: Session, question: str) -> list[str]:
 
 class ContextPreviewRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
-    days: int = Field(default=180, ge=1, le=365)
+    days: int = Field(default=90, ge=1, le=90)
 
 
 @router.post("/context/preview")
@@ -140,7 +140,7 @@ def chat(
         farm_context = build_question_context(
             session=session,
             question=request.message,
-            days=180,
+            days=90,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -245,13 +245,29 @@ ATURAN KERJA WAJIB:
     telur pecah, retur, dan penyesuaian lainnya belum lengkap. Gunakan catatan Telursisa
     sebagai saldo tercatat dan jelaskan keterbatasannya.
 12. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
-13. Untuk analisis historis default 180 hari, jangan menyimpulkan hanya dari catatan terbaru.
-    Kelompokkan data yang tersedia per bulan, bandingkan jumlah/total/rata-rata sesuai makna kolom,
-    tunjukkan perubahan antarbulan dan tanggal data terakhir. Untuk populasi, gunakan catatan
-    JmlhSkrg terbaru yang valid per periode/kandang; jangan menjumlahkan snapshot populasi.
-    Jika histori kurang dari enam bulan, sebutkan rentang aktual yang tersedia.
+13. Untuk analisis historis, gunakan maksimal 90 hari terakhir (sekitar 3 bulan).
+    Jangan menyimpulkan hanya dari catatan terbaru. Kelompokkan data yang tersedia
+    per bulan, bandingkan jumlah/total/rata-rata sesuai makna kolom, tunjukkan
+    perubahan antarbulan dan tanggal data terakhir.
+
+    Untuk populasi, gunakan catatan JmlhSkrg terbaru yang valid per periode/kandang;
+    jangan menjumlahkan snapshot populasi.
+
+    Jika histori kurang dari 3 bulan, sebutkan rentang aktual yang tersedia.
+    Jangan membuat data atau periode yang tidak tersedia.
 14. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan
     petugas kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
+15. Standar makanan hanya berasal dari tabel `standard` melalui class Python `Standart`.
+    Day1-Day2 adalah rentang umur ayam dalam hari; Makan1 dan Makan2 adalah standar
+    gram pakan per ekor per hari. Jangan memakai tabel `standardpro` atau kolom Pro1/Pro2
+    sebagai standar makanan.
+16. Data pakan ayam dewasa berasal dari `ayammkn`: cocokkan AyamMkn.ID dengan Ayam.ID.
+    Jmlh adalah jumlah pakan utama dalam kg. Jika Jns1 dan Jmlh1 tersedia, baca sebagai
+    jenis pakan kedua dan jumlah pakan kedua dalam kg; jangan gabungkan tanpa menjelaskan.
+17. Benchmark ISA Brown adalah referensi eksternal untuk ayam yang jenisnya memang ISA Brown.
+    Tampilkan terpisah dari standar internal `standard`, sebutkan rentang umur dan sumbernya.
+    Jangan menerapkan benchmark ISA Brown pada strain ayam lain atau menganggapnya sebagai
+    hasil aktual kandang.
 
 FORMAT JAWABAN WAJIB (Markdown yang rapi dan mudah dibaca):
 - Mulai dengan ringkasan jawaban langsung dalam 1-3 kalimat, jangan membuka dengan
@@ -534,7 +550,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
         if isinstance(item, dict) and str(item.get("kandang") or "").strip()
     ]
     analysis_meta = result.get("meta", {})
-    period_days = int(analysis_meta.get("periode_pemantauan_hari", 180) or 180)
+    period_days = 30
     period_start = date.today() - timedelta(days=period_days)
     now = datetime.now()
     user_key = _user_key(current_user)
