@@ -115,18 +115,43 @@ def _in_period(value: Any, start: date, end: date) -> bool:
     return parsed is not None and start <= parsed <= end
 
 
+
 def _domain_selection(question: str) -> set[str]:
     q = question.casefold()
-    result: set[str] = set()
-    if any(x in q for x in ("ayam", "kandang", "populasi", "anak ayam", "mati", "sakit", "jual", "vaksin", "perubahan")):
-        result.add("ayam")
-    if any(x in q for x in ("telur", "produksi", "butir", "papan", "ikat", "persen")):
-        result.add("telur")
-    if any(x in q for x in ("pakan", "makan", "makanan", "kg", "mati anak ayam")):
-        result.add("pakan")
-    if any(x in q for x in ("harga", "standar", "standard", "kapasitas", "kandang")):
-        result.add("referensi")
-    return result or {"ayam", "telur", "pakan", "referensi"}
+
+    domains = set()
+
+    # Populasi, ayam, kandang, kematian, vaksin
+    if any(x in q for x in (
+        "ayam", "kandang", "populasi", "anak ayam",
+        "mati", "kematian", "sakit", "jual",
+        "vaksin", "perubahan", "jumlah ekor",
+    )):
+        domains.add("ayam")
+
+    # Produksi telur
+    if any(x in q for x in (
+        "telur", "produksi", "butir", "papan",
+        "ikat", "persen", "persentase",
+    )):
+        domains.add("telur")
+
+    # Pakan
+    if any(x in q for x in (
+        "pakan", "makan", "makanan", "konsumsi",
+        "kg", "gram", "feed",
+    )):
+        domains.add("pakan")
+
+    # Data referensi
+    if any(x in q for x in (
+        "harga", "standar", "standard", "kapasitas",
+    )):
+        domains.add("referensi")
+
+    # Jangan otomatis mengirim seluruh domain untuk pertanyaan umum.
+    return domains or {"ayam"}
+
 
 
 def _house_directory(session: Session) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -172,41 +197,95 @@ def _latest_by_id(rows: list[Any], id_field: str, date_field: str) -> dict[str, 
     return {k: row for k, (_, row) in latest.items()}
 
 
-def _build_dataset(session: Session, start: date, end: date) -> tuple[dict[str, list[Any]], dict[str, Any]]:
-    specs = [
-        ("ayam", Ayam, select(Ayam.__table__).limit(MAX_ROWS)),
-        ("ayammini", Ayammini, select(Ayammini.__table__).limit(MAX_ROWS)),
-        ("mskanakayam", Mskanakayam, select(Mskanakayam.__table__).limit(MAX_ROWS)),
-        ("ayamklr", Ayamklr, select(Ayamklr.__table__).order_by(Ayamklr.Tgl.desc()).limit(MAX_ROWS)),
-        ("ayamvaksin", Ayamvaksin, select(Ayamvaksin.__table__).order_by(Ayamvaksin.Tgl.desc()).limit(MAX_ROWS)),
-        ("telurpro", Telurpro, select(Telurpro.__table__).order_by(Telurpro.Tgl.desc()).limit(MAX_ROWS)),
-        ("perubahandataayam", PerubahanDataAyam, select(PerubahanDataAyam.__table__).order_by(PerubahanDataAyam.Tgl.desc()).limit(MAX_ROWS)),
-        ("inpayamini", InpAyammini, select(InpAyammini.__table__).order_by(InpAyammini.Tgl.desc()).limit(MAX_ROWS)),
-        ("inpharanakayam", InpHarAnakAyam, select(InpHarAnakAyam.__table__).order_by(InpHarAnakAyam.Tgl.desc()).limit(MAX_ROWS)),
-        ("ketayammkn", KetAyamMkn, select(KetAyamMkn.__table__).order_by(KetAyamMkn.Tgl.desc()).limit(MAX_ROWS)),
-        ("ayammkn", Ayammkn, select(Ayammkn.__table__).order_by(Ayammkn.Tgl.desc()).limit(MAX_ROWS)),
-        ("standard", Standart, select(Standart.__table__).order_by(Standart.Day1.asc()).limit(500)),
-        ("standardpro", StandartPro, select(StandartPro.__table__).limit(500)),
-        ("harga", Harga, select(Harga.__table__).order_by(Harga.Tgl.desc()).limit(1000)),
-        ("datakandang", Datakandang, select(Datakandang.__table__).limit(1000)),
-    ]
-    data: dict[str, list[Any]] = {}
+
+def _build_dataset(
+    session: Session,
+    start: date,
+    end: date,
+    domains: set[str],
+) -> tuple[dict[str, list[Any]], dict[str, Any]]:
+
+    # Selalu sediakan semua key agar _compose_context tetap kompatibel.
+    data: dict[str, list[Any]] = {
+        name: [] for name in (
+            "ayam", "ayammini", "mskanakayam",
+            "ayamklr", "ayamvaksin", "telurpro",
+            "perubahandataayam", "inpayamini",
+            "inpharanakayam", "ketayammkn", "ayammkn",
+            "standard", "standardpro", "harga", "datakandang",
+        )
+    }
     status: dict[str, Any] = {}
-    for name, _model, stmt in specs:
-        rows, state = _safe_query(session, name, stmt)
-        # Batasi data historis berdasarkan tanggal hanya untuk tabel yang memiliki tanggal.
+
+    specs = [
+        ("ayam", select(Ayam.__table__).limit(1000)),
+        ("ayammini", select(Ayammini.__table__).limit(1000)),
+        ("mskanakayam", select(Mskanakayam.__table__).limit(1000)),
+    ]
+
+    if "ayam" in domains:
+        specs += [
+            ("ayamklr", select(Ayamklr.__table__)
+             .order_by(Ayamklr.Tgl.desc()).limit(1000)),
+            ("ayamvaksin", select(Ayamvaksin.__table__)
+             .order_by(Ayamvaksin.Tgl.desc()).limit(1000)),
+            ("perubahandataayam", select(PerubahanDataAyam.__table__)
+             .order_by(PerubahanDataAyam.Tgl.desc()).limit(1000)),
+        ]
+
+    if "telur" in domains:
+        specs += [
+            ("telurpro", select(Telurpro.__table__)
+             .order_by(Telurpro.Tgl.desc()).limit(1000)),
+        ]
+
+    if "pakan" in domains:
+        specs += [
+            ("inpayamini", select(InpAyammini.__table__)
+             .order_by(InpAyammini.Tgl.desc()).limit(1000)),
+            ("inpharanakayam", select(InpHarAnakAyam.__table__)
+             .order_by(InpHarAnakAyam.Tgl.desc()).limit(1000)),
+            ("ketayammkn", select(KetAyamMkn.__table__)
+             .order_by(KetAyamMkn.Tgl.desc()).limit(1000)),
+            ("ayammkn", select(Ayammkn.__table__)
+             .order_by(Ayammkn.Tgl.desc()).limit(1000)),
+        
+        ]
+
+    if "referensi" in domains:
+        specs += [
+            ("harga", select(Harga.__table__)
+             .order_by(Harga.Tgl.desc()).limit(200)),
+            ("datakandang", select(Datakandang.__table__).limit(200)),
+        ]
+
+    # Standar pakan tetap dibaca bila pertanyaan menyangkut pakan.
+    # StandartPro tidak digunakan sebagai standar pakan.
+    if "pakan" in domains or "referensi" in domains:
+        specs += [
+            ("standard", select(Standart.__table__)
+            .order_by(Standart.Day1.asc()).limit(200)),
+        ]
+
+    for name, statement in specs:
+        rows, state = _safe_query(session, name, statement)
+
         if state.get("status") == "ok":
-            if name == "ayamklr":
-                rows = [r for r in rows if _in_period(r.Tgl, start, end)]
-            elif name in {"telurpro", "inpayamini", "inpharanakayam"}:
-                rows = [r for r in rows if _in_period(r.Tgl, start, end)]
-            elif name == "ayamvaksin":
-                rows = [r for r in rows if _in_period(r.Tgl, start, end)]
-            elif name in {"ketayammkn", "ayammkn"}:
-                rows = [r for r in rows if _in_period(r.Tgl, start, end)]
+            if name in {
+                "ayamklr", "ayamvaksin", "telurpro",
+                "inpayamini", "inpharanakayam",
+                "ketayammkn", "ayammkn",
+                "perubahandataayam",
+            }:
+                rows = [
+                    row for row in rows
+                    if _in_period(row.Tgl, start, end)
+                ]
+
         data[name] = rows
         state["rows_in_period"] = len(rows)
         status[name] = state
+
     return data, status
 
 
@@ -360,10 +439,77 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
     houses, directory_status = _house_directory(session)
     selected = _find_house(question, houses)
     domains = _domain_selection(question)
-    if selected:
-        domains = {"ayam", "telur", "pakan", "referensi"}
-    data, statuses = _build_dataset(session, start, today)
-    composed = _compose_context(data, houses, selected, start, today, domains)
+
+    data, statuses = _build_dataset(
+        session=session,
+        start=start,
+        end=today,
+        domains=domains,
+    )    
+
+    composed = _compose_context(
+        data, houses, selected, start, today, domains
+    )
+
+    # Pertahankan hanya bagian yang relevan dengan pertanyaan.
+    allowed_fields = {
+        "ayam": {
+            "daftar_kandang",
+            "data_ayam",
+            "data_ayammini",
+            "data_masukanakayam",
+            "populasi_terkini",
+            "ayam_keluar",
+            "perubahan_data_ayam",
+            "vaksin",
+            "catatan_relasi",
+        },
+        "telur": {
+            "daftar_kandang",
+            "data_ayam",
+            "data_ayammini",
+            "data_masukanakayam",
+            "produksi_telur",
+            "konversi_telur",
+            "catatan_relasi",
+        },
+        "pakan": {
+            "daftar_kandang",
+            "data_ayam",
+            "data_ayammini",
+            "data_masukanakayam",
+            "pakan_ayammini",
+            "pakan_anak_ayam",
+            "catatan_jenis_pakan",
+            "pakan_ayam_dewasa",
+            "standar_makanan",
+            "benchmark_eksternal_isa_brown",
+            "sumber_benchmark_isa_brown",
+            "catatan_relasi",
+        },
+        "referensi": {
+            "daftar_kandang",
+            "data_kandang",
+            "harga",
+            "standar_makanan",
+            "catatan_relasi",
+        },
+    }
+
+    keep = set()
+    for domain in domains:
+        keep.update(allowed_fields.get(domain, set()))
+
+    composed = {
+        key: value
+        for key, value in composed.items()
+        if key in keep
+    }
+
+    # Batasi panjang daftar agar prompt tidak membengkak.
+    for key, value in list(composed.items()):
+        if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
+            composed[key] = value[:120]
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "database_scope": "Farm / SessionDB1",

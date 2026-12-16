@@ -109,6 +109,11 @@ def chat(
     request_start = time.perf_counter()
     logger.info("[FARM AI CHAT] Request dimulai")
     _require_farm_ai_level(current_user)
+    if len(request.message.strip()) > 6000:
+        raise HTTPException(
+            status_code=413,
+            detail="Pertanyaan terlalu panjang. Silakan ringkas pertanyaan Anda.",
+        )
     user_key = _user_key(current_user)
     if not user_key:
         raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
@@ -189,31 +194,47 @@ def chat(
             logger.exception("Gagal membaca warning terkait chat")
             raise HTTPException(status_code=500, detail="Gagal membaca detail warning.")
 
-    history = session.exec(
+  
+    history_rows = session.exec(
         select(FarmAIMessage)
         .where(
             FarmAIMessage.ConversationID == conversation.ID,
             FarmAIMessage.UserKey == user_key,
         )
-        .order_by(FarmAIMessage.CreatedAt.asc())
+        .order_by(FarmAIMessage.CreatedAt.desc())
+        .limit(6)
     ).all()
+
+    # Kembalikan ke urutan kronologis.
+    history = list(reversed(history_rows))
+
     logger.info(
         "[FARM AI CHAT] History selesai: %.2f detik",
         time.perf_counter() - request_start,
     )
     try:
-        knowledge = _knowledge_for_question(session, request.message)
+        knowledge = _knowledge_for_question(
+            session,
+            request.message,
+        )
+        knowledge = knowledge[:3] if isinstance(knowledge, list) else []
     except Exception:
         session.rollback()
         logger.exception("Gagal membaca pengetahuan Farm AI")
         knowledge = []
-
     # Salin history menjadi plain dict sebelum commit karena commit dapat expire ORM objects.
-    history_payload = [
-        {"role": item.Role, "content": item.Content}
-        for item in history[-6:]
-        if item.Role in ("user", "assistant") and item.Content
-    ]
+   
+    history_payload = []
+
+    for item in history:
+        if item.Role not in ("user", "assistant") or not item.Content:
+            continue
+
+        history_payload.append({
+            "role": item.Role,
+            "content": str(item.Content)[:1500],
+        })
+
 
     # Lepaskan koneksi DB sebelum melakukan pencarian eksternal dan memanggil model AI.
     try:
@@ -363,10 +384,23 @@ ATURAN SUMBER EKSTERNAL:
             reply_text += "\n".join(reference_lines)
     except Exception as exc:
         session.rollback()
+
+        error_message = str(exc)
+
         logger.exception("Provider Farm AI gagal")
+
+        if "Konteks Farm AI masih terlalu besar" in error_message:
+            raise HTTPException(
+                status_code=413,
+                detail=error_message,
+            ) from exc
+
         raise HTTPException(
             status_code=502,
-            detail=f"Gagal menghubungi layanan AI Farm: {type(exc).__name__}: {str(exc)[:400]}",
+            detail=(
+                f"Gagal menghubungi layanan AI Farm: "
+                f"{type(exc).__name__}: {error_message[:400]}"
+            ),
         ) from exc
 
     try:
@@ -692,7 +726,14 @@ def latest_warnings(session: SessionDB1, current_user=Depends(get_current_user_f
 @router.get("/warnings/history")
 def warning_history(session: SessionDB1, current_user=Depends(get_current_user_farm)):
     _require_farm_ai_level(current_user)
-    rows = session.exec(select(FarmAIManualScan).order_by(FarmAIManualScan.ScannedAt.desc()).limit(100)).all()
+    user_key = _user_key(current_user)
+
+    rows = session.exec(
+        select(FarmAIManualScan)
+        .where(FarmAIManualScan.UserKey == user_key)
+        .order_by(FarmAIManualScan.ScannedAt.desc())
+        .limit(100)
+    ).all()
     data = []
     for row in rows:
         try: warnings = json.loads(row.WarningsJson or "[]")
@@ -707,9 +748,16 @@ def warning_history(session: SessionDB1, current_user=Depends(get_current_user_f
 def acknowledge_warning(warning_id: str, session: SessionDB1, current_user=Depends(get_current_user_farm)):
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
-    scans = session.exec(select(FarmAIManualScan).order_by(FarmAIManualScan.ScannedAt.desc()).limit(100)).all()
+    user_key = _user_key(current_user)
+
+    rows = session.exec(
+        select(FarmAIManualScan)
+        .where(FarmAIManualScan.UserKey == user_key)
+        .order_by(FarmAIManualScan.ScannedAt.desc())
+        .limit(100)
+    ).all()    
     found = False
-    for scan in scans:
+    for scan in rows:
         try: items = json.loads(scan.WarningsJson or "[]")
         except (TypeError, ValueError): items = []
         if any(str(x.get("id")) == warning_id for x in items): found = True; break
