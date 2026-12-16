@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Literal
 import json
 import re
-
+import time
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -106,6 +106,8 @@ def chat(
     import logging
 
     logger = logging.getLogger("farm_ai.chat")
+    request_start = time.perf_counter()
+    logger.info("[FARM AI CHAT] Request dimulai")
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
     if not user_key:
@@ -142,6 +144,11 @@ def chat(
             question=request.message,
             days=90,
         )
+        logger.info(
+            "[FARM AI CHAT] Context selesai: %.2f detik",
+            time.perf_counter() - request_start,
+        )
+        
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -190,7 +197,10 @@ def chat(
         )
         .order_by(FarmAIMessage.CreatedAt.asc())
     ).all()
-
+    logger.info(
+        "[FARM AI CHAT] History selesai: %.2f detik",
+        time.perf_counter() - request_start,
+    )
     try:
         knowledge = _knowledge_for_question(session, request.message)
     except Exception:
@@ -229,7 +239,10 @@ def chat(
     else:
         external_research = {"status": "not_needed", "sources": []}
         research_context = "Tidak diperlukan untuk pertanyaan operasional ini."
-
+    logger.info(
+        "[FARM AI CHAT] Research selesai: %.2f detik",
+        time.perf_counter() - request_start,
+    )
     system_prompt = f"""
 Kamu adalah Ternak AI Intelligence, analis operasional peternakan ayam.
 Jawab dalam Bahasa Indonesia yang jelas, teliti, profesional, dan mudah dipahami.
@@ -324,6 +337,10 @@ ATURAN SUMBER EKSTERNAL:
 
     try:
         reply, usage, model = ask_farm_ai(messages)
+        logger.info(
+            "[FARM AI CHAT] Provider selesai: %.2f detik",
+            time.perf_counter() - request_start
+        )
         if not reply or not str(reply).strip():
             raise RuntimeError("Model AI mengembalikan jawaban kosong.")
         reply_text = str(reply).strip()
@@ -380,6 +397,10 @@ ATURAN SUMBER EKSTERNAL:
         session.add(conversation)
         session.commit()
         session.refresh(assistant_message)
+        logger.info(
+            "[FARM AI CHAT] Total selesai: %.2f detik",
+            time.perf_counter() - request_start,
+        )
     except Exception as exc:
         session.rollback()
         logger.exception("Gagal menyimpan percakapan Farm AI")
