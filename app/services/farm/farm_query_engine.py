@@ -12,7 +12,7 @@ from sqlmodel import Session, select
 from app.model.farm.ayam import Ayam
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.ayamklr import Ayamklr
-from app.model.farm.ayammkn import AyamMkn
+from app.model.farm.ayammkn import Ayammkn
 from app.model.farm.ayamvaksin import Ayamvaksin
 from app.model.farm.datakandang import Datakandang
 from app.model.farm.harga import Harga
@@ -184,7 +184,7 @@ def _build_dataset(session: Session, start: date, end: date) -> tuple[dict[str, 
         ("inpayamini", InpAyammini, select(InpAyammini.__table__).order_by(InpAyammini.Tgl.desc()).limit(MAX_ROWS)),
         ("inpharanakayam", InpHarAnakAyam, select(InpHarAnakAyam.__table__).order_by(InpHarAnakAyam.Tgl.desc()).limit(MAX_ROWS)),
         ("ketayammkn", KetAyamMkn, select(KetAyamMkn.__table__).order_by(KetAyamMkn.Tgl.desc()).limit(MAX_ROWS)),
-        ("ayammkn", AyamMkn, select(AyamMkn.__table__).order_by(AyamMkn.Tgl.desc()).limit(MAX_ROWS)),
+        ("ayammkn", Ayammkn, select(Ayammkn.__table__).order_by(Ayammkn.Tgl.desc()).limit(MAX_ROWS)),
         ("standard", Standart, select(Standart.__table__).order_by(Standart.Day1.asc()).limit(500)),
         ("standardpro", StandartPro, select(StandartPro.__table__).limit(500)),
         ("harga", Harga, select(Harga.__table__).order_by(Harga.Tgl.desc()).limit(1000)),
