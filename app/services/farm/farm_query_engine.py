@@ -114,6 +114,19 @@ def _in_period(value: Any, start: date, end: date) -> bool:
     return parsed is not None and start <= parsed <= end
 
 
+def _limit_per_house(rows: list[dict[str, Any]], per_house: int = 3) -> list[dict[str, Any]]:
+    """Ambil maksimal N baris terbaru per kandang agar tidak ada kandang yang terpotong."""
+    counts: dict[str, int] = {}
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        k = _normal(row.get("Kandang") or row.get("ID_ayam") or row.get("ID") or "")
+        c = counts.get(k, 0)
+        if c < per_house:
+            result.append(row)
+            counts[k] = c + 1
+    return result
+
+
 def _domain_selection(question: str) -> set[str]:
     q = question.casefold()
 
@@ -331,7 +344,7 @@ def _compose_context(
     adult_feed = [x for x in data["ayammkn"] if str(x.ID).strip() in {str(v) for v in ayam_ids}]
 
     # Population: latest JmlhSkrg per Ayam.ID, lalu kurangi Ayamklr (mati + sakit + jual)
-    # yang tanggalnya SETELAH tanggal catatan PerubahanDataAyam terbaru.
+    # yang tanggalnya SETELAH tanggal catatan PerubahanDataAyam terbaru s.d. tanggal `end`.
     latest_change = _latest_by_id(changes, "ID", "Tgl")
     population = 0.0
     population_date = None
@@ -346,7 +359,7 @@ def _compose_context(
             if str(getattr(ext, "ID", "")) != ayam_id_str:
                 continue
             ext_dt = _to_date(getattr(ext, "Tgl", None))
-            if ext_dt and change_dt and ext_dt > change_dt:
+            if ext_dt and change_dt and change_dt < ext_dt <= end:
                 exits_after += (
                     float(getattr(ext, "mati", 0) or 0)
                     + float(getattr(ext, "sakit", 0) or 0)
@@ -461,7 +474,7 @@ def _compose_context(
             "tanggal_data_terbaru": population_date.isoformat() if population_date else None,
             "metode": (
                 "JmlhSkrg terbaru dari PerubahanDataAyam per Ayam.ID dikurangi total "
-                "Ayamklr (mati + sakit + jual) yang tanggalnya setelah tanggal perubahan tersebut."
+                "Ayamklr (mati + sakit + jual) yang tanggalnya setelah tanggal perubahan tersebut sampai tanggal akhir periode."
             ),
         },
         "data_ayam": [_row_dict(x, ("ID", "ID_Mini", "Kandang", "Indexing", "Jenisayam")) for x in selected_ayam],
@@ -600,16 +613,18 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         if key in keep
     }
 
-    # Batasi panjang daftar secara proporsional agar total token tetap di bawah limit provider (50.000),
-    # tetapi histori utama (produksi_telur & pakan_ayam_dewasa) tetap cukup panjang untuk analisis beberapa hari terakhir.
+    # Batasi panjang daftar secara proporsional agar total token tetap di bawah limit provider (50.000).
+    # Untuk produksi_telur & pakan_ayam_dewasa saat banyak domain aktif, ambil N hari terbaru PER KANDANG.
     default_limit = 30 if len(domains) >= 3 else 60
-    priority_limit = 80 if len(domains) >= 3 else 120
     for key, value in list(composed.items()):
         if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
             if key == "umur_semua_kandang":
                 composed[key] = value[:300]
             elif key in {"produksi_telur", "pakan_ayam_dewasa"}:
-                composed[key] = value[:priority_limit]
+                if len(domains) >= 3:
+                    composed[key] = _limit_per_house(value, per_house=3)
+                else:
+                    composed[key] = value[:120]
             else:
                 composed[key] = value[:default_limit]
 
@@ -626,7 +641,7 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
             "instruction": (
                 "Bandingkan histori per bulan bila datanya cukup. Hari tanpa catatan bukan nol. "
                 "Populasi memakai JmlhSkrg terbaru per Ayam.ID dikurangi total Ayamklr (mati + sakit + jual) "
-                "yang tanggalnya setelah tanggal perubahan tersebut. "
+                "yang tanggalnya setelah tanggal perubahan tersebut sampai tanggal akhir periode. "
                 "Produksi menggunakan Telurpro.Persen apa adanya tanpa membandingkan ke standar makanan. "
                 "Umur dihitung dari Mskanakayam.TglMsk; standar pakan memakai Standart.Day1-Day2, Makan1 dan Makan2. "
                 "Untuk pertanyaan kandang seumuran, selalu gunakan umur_semua_kandang."
