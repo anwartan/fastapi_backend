@@ -19,6 +19,7 @@ from app.services.farm.intelligence import build_farm_snapshot
 from app.services.farm.prediction import build_predictions
 from app.services.farm.scan_explanasion import add_ai_explanations
 from app.services.farm.learning import CHAT_RULES, apply_notes, load_notes
+from app.services.farm.global_learning import contribute_global_learning, global_knowledge_for_question
 
 router = APIRouter()
 
@@ -50,8 +51,11 @@ def _is_admin(user: dict) -> bool:
     return str(user.get("User") or "").strip().lower() == "admin" or str(user.get("Tingkat") or "").strip().lower() in {"admin", "spv"}
 
 
-def _knowledge_for_question(session: Session, question: str) -> list[str]:
-    rows = session.exec(select(FarmAIKnowledge).where(FarmAIKnowledge.Status == "active").order_by(FarmAIKnowledge.UpdatedAt.desc()).limit(100)).all()
+def _knowledge_for_question(session: Session, question: str, user_key: str) -> list[str]:
+    # Knowledge lama hanya boleh dibaca pemiliknya; data legacy tanpa pemilik tidak diekspos.
+    rows = session.exec(select(FarmAIKnowledge).where(
+        FarmAIKnowledge.Status == "active", FarmAIKnowledge.CreatedBy == user_key
+    ).order_by(FarmAIKnowledge.UpdatedAt.desc()).limit(100)).all()
     words = {w for w in re.findall(r"[a-zA-Z0-9_]+", question.lower()) if len(w) >= 4}
     scored = []
     for row in rows:
@@ -60,7 +64,9 @@ def _knowledge_for_question(session: Session, question: str) -> list[str]:
         if score:
             scored.append((score, row))
     scored.sort(key=lambda x: x[0], reverse=True)
-    return [f"{row.Title}: {row.Content[:1200]}" for _, row in scored[:3]]
+    private_items = [f"[Pengetahuan pribadi] {row.Title}: {row.Content[:1000]}" for _, row in scored[:2]]
+    global_items = global_knowledge_for_question(session, question, limit=3)
+    return (global_items + private_items)[:5]
 
 
 
@@ -218,6 +224,7 @@ def chat(
         knowledge = _knowledge_for_question(
             session,
             request.message,
+            user_key,
         )
         knowledge = knowledge[:3] if isinstance(knowledge, list) else []
     except Exception:
@@ -239,7 +246,7 @@ def chat(
 
 
     try:
-        notes = load_notes(session)
+        notes = load_notes(session, user_key)
     except Exception:
         session.rollback()
         logger.exception("Gagal membaca catatan lapangan")
@@ -566,13 +573,31 @@ def feedback(request: FeedbackRequest, session: SessionDB1, current_user=Depends
         existing.IsCorrect = request.is_correct
         existing.Correction = request.correction
         existing.Comment = request.comment
-        existing.Status = "pending"
+        existing.Status = "auto_processed"
         existing.ReviewedBy = None
         session.add(existing)
+        feedback_row = existing
     else:
-        session.add(FarmAIFeedback(MessageID=request.message_id, UserKey=user_key, Rating=request.rating, IsCorrect=request.is_correct, Correction=request.correction, Comment=request.comment))
+        feedback_row = FarmAIFeedback(
+            MessageID=request.message_id, UserKey=user_key, Rating=request.rating,
+            IsCorrect=request.is_correct, Correction=request.correction,
+            Comment=request.comment, Status="auto_processed",
+        )
+        session.add(feedback_row)
+    session.flush()
+    global_result = {"status": "not_eligible"}
+    # Only explicit corrections to an incorrect answer can contribute. The global
+    # service rejects personal/operational details and requires 2 distinct accounts.
+    if not request.is_correct and request.correction and request.correction.strip():
+        global_result = contribute_global_learning(
+            session, user_key=user_key, correction=request.correction, category="operasional"
+        )
     session.commit()
-    return {"message": "Review berhasil disimpan dan menunggu pemeriksaan admin.", "status": "pending"}
+    return {
+        "message": "Feedback diproses otomatis. Pengetahuan global aktif setelah didukung minimal 2 akun berbeda dan lolos validasi.",
+        "status": "auto_processed",
+        "global_learning": global_result,
+    }
 
 
 @router.get("/feedback/pending")
@@ -639,7 +664,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
 
     # AI hanya menjelaskan; dipanggil sekali per scan dan hasilnya ikut disimpan.
     try:
-        notes = load_notes(session)
+        notes = load_notes(session, user_key)
     except Exception:
         session.rollback()
         notes = []

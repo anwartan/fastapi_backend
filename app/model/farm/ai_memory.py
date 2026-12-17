@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Text
+from sqlalchemy import Column, Text, String, Integer, DateTime, UniqueConstraint
 from sqlmodel import SQLModel, Field
 
 
@@ -51,3 +51,25 @@ class FarmAIKnowledge(SQLModel, table=True):
     CreatedBy: str | None = Field(default=None, max_length=100)
     CreatedAt: datetime = Field(default_factory=datetime.now)
     UpdatedAt: datetime = Field(default_factory=datetime.now)
+
+
+class FarmAIGlobalKnowledge(SQLModel, table=True):
+    __tablename__ = "farm_ai_global_knowledge"
+    ID: int | None = Field(default=None, primary_key=True)
+    Fingerprint: str = Field(sa_column=Column(String(64), unique=True, index=True, nullable=False))
+    Title: str = Field(max_length=255)
+    Content: str = Field(sa_column=Column(Text, nullable=False))
+    Category: str | None = Field(default=None, max_length=100)
+    ContributorCount: int = Field(default=0)
+    Status: str = Field(default="candidate", max_length=20, index=True)
+    CreatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
+    UpdatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
+
+
+class FarmAIGlobalContributor(SQLModel, table=True):
+    __tablename__ = "farm_ai_global_contributor"
+    __table_args__ = (UniqueConstraint("Fingerprint", "ContributorHash", name="uq_farm_ai_global_contributor"),)
+    ID: int | None = Field(default=None, primary_key=True)
+    Fingerprint: str = Field(sa_column=Column(String(64), index=True, nullable=False))
+    ContributorHash: str = Field(sa_column=Column(String(64), nullable=False))
+    CreatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))

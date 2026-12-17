@@ -31,10 +31,14 @@ _SAVE = re.compile(r"\[\[CATAT:\s*([^|\]]+)\|([^\]]+)\]\]")
 _DELETE = re.compile(r"\[\[HAPUS:\s*(\d+)\s*\]\]")
 
 
-def load_notes(session: Session, limit: int = 30) -> list[dict[str, Any]]:
+def load_notes(session: Session, user_key: str, limit: int = 30) -> list[dict[str, Any]]:
     rows = session.exec(
         select(FarmAIKnowledge)
-        .where(FarmAIKnowledge.Status == "active", FarmAIKnowledge.Category.startswith(PREFIX))
+        .where(
+            FarmAIKnowledge.Status == "active",
+            FarmAIKnowledge.Category.startswith(PREFIX),
+            FarmAIKnowledge.CreatedBy == user_key,
+        )
         .order_by(FarmAIKnowledge.UpdatedAt.desc())
         .limit(limit)
     ).all()
@@ -60,7 +64,9 @@ def apply_notes(session: Session, reply: str, user_key: str) -> str:
 
     for note_id in _DELETE.findall(reply):
         row = session.get(FarmAIKnowledge, int(note_id))
-        if row and str(row.Category or "").startswith(PREFIX) and row.Status == "active":
+        if (row and row.CreatedBy == user_key
+                and str(row.Category or "").startswith(PREFIX)
+                and row.Status == "active"):
             row.Status = "inactive"
             row.UpdatedAt = datetime.now()
             session.add(row)
