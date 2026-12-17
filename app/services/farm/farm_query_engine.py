@@ -117,9 +117,19 @@ def _in_period(value: Any, start: date, end: date) -> bool:
 def _domain_selection(question: str) -> set[str]:
     q = question.casefold()
 
+    # Jika bertanya perbandingan/performa keseluruhan, ambil semua domain utama
+    # agar data pakan, populasi terkini, dan kesehatan tidak hilang.
+    if any(x in q for x in (
+        "terbaik", "paling baik", "paling bagus", "performa",
+        "evaluasi", "keseluruhan", "banding", "bandingkan",
+        "ranking", "peringkat", "juara", "terburuk", "paling jelek",
+        "bagaimana kondisi", "ringkasan", "rekomendasi",
+    )):
+        return {"ayam", "telur", "pakan", "referensi"}
+
     domains = set()
 
-    # Populasi, ayam, kandang, kematian, vaksin
+    # Populasi, ayam, kandang, kematian, vaksin, umur/seumuran
     if any(x in q for x in (
         "ayam", "kandang", "populasi", "anak ayam",
         "mati", "kematian", "sakit", "jual",
