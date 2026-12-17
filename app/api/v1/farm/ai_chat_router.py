@@ -300,7 +300,9 @@ ATURAN KERJA WAJIB:
 8. Relasi TempLangsirMkn.Kandang ke Ayam.Indexing masih berupa pencocokan nilai/index,
    bukan foreign key yang dideklarasikan. Jelaskan batasan ini jika relevan.
 9. Jika pengguna bertanya tentang satu kandang, fokus pada kandang yang terpilih dan jangan
-   mencampur angka kandang lain.
+   mencampur angka kandang lain. KECUALI untuk pertanyaan perbandingan (seperti mencari
+   kandang yang seumuran): gunakan `data.umur_semua_kandang` dan `data.aturan_seumuran`
+   untuk membandingkan semua kandang.
 10. Jika nama kandang tidak cocok dengan daftar kandang, jangan menebak. Minta nama kandang
     persis atau jelaskan bahwa kandang belum ditemukan.
 11. Jangan menghitung saldo telur gudang dari masuk dikurangi keluar jika komponen pembelian,

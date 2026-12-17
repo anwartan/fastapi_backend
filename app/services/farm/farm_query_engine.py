@@ -59,7 +59,6 @@ ISA_BROWN_SOURCE = {
 }
 
 
-
 def _json_value(value: Any) -> Any:
     if isinstance(value, (date, datetime)):
         return value.isoformat()
@@ -115,7 +114,6 @@ def _in_period(value: Any, start: date, end: date) -> bool:
     return parsed is not None and start <= parsed <= end
 
 
-
 def _domain_selection(question: str) -> set[str]:
     q = question.casefold()
 
@@ -126,6 +124,7 @@ def _domain_selection(question: str) -> set[str]:
         "ayam", "kandang", "populasi", "anak ayam",
         "mati", "kematian", "sakit", "jual",
         "vaksin", "perubahan", "jumlah ekor",
+        "seumuran", "umur", "usia",
     )):
         domains.add("ayam")
 
@@ -151,7 +150,6 @@ def _domain_selection(question: str) -> set[str]:
 
     # Jangan otomatis mengirim seluruh domain untuk pertanyaan umum.
     return domains or {"ayam"}
-
 
 
 def _house_directory(session: Session) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -195,7 +193,6 @@ def _latest_by_id(rows: list[Any], id_field: str, date_field: str) -> dict[str, 
         if old is None or dt > old[0]:
             latest[str(key)] = (dt, row)
     return {k: row for k, (_, row) in latest.items()}
-
 
 
 def _build_dataset(
@@ -249,7 +246,6 @@ def _build_dataset(
              .order_by(KetAyamMkn.Tgl.desc()).limit(1000)),
             ("ayammkn", select(Ayammkn.__table__)
              .order_by(Ayammkn.Tgl.desc()).limit(1000)),
-        
         ]
 
     if "referensi" in domains:
@@ -264,7 +260,7 @@ def _build_dataset(
     if "pakan" in domains or "referensi" in domains:
         specs += [
             ("standard", select(Standart.__table__)
-            .order_by(Standart.Day1.asc()).limit(200)),
+             .order_by(Standart.Day1.asc()).limit(200)),
         ]
 
     for name, statement in specs:
@@ -289,7 +285,14 @@ def _build_dataset(
     return data, status
 
 
-def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], selected: dict[str, Any] | None, start: date, end: date, domains: set[str]) -> dict[str, Any]:
+def _compose_context(
+    data: dict[str, list[Any]],
+    houses: list[dict[str, Any]],
+    selected: dict[str, Any] | None,
+    start: date,
+    end: date,
+    domains: set[str],
+) -> dict[str, Any]:
     ayam_by_id = {int(x.ID): x for x in data["ayam"] if x.ID is not None}
     mini_by_id = {int(x.ID): x for x in data["ayammini"] if x.ID is not None}
     batch_by_id = {int(x.ID): x for x in data["mskanakayam"] if x.ID is not None}
@@ -389,8 +392,8 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
             ),
         })
 
-    # Umur SEMUA kandang (ringkas) agar pertanyaan perbandingan seperti
-    # "kandang yang seumuran" tetap bisa dijawab saat satu kandang terpilih.
+    # Umur SEMUA kandang lengkap dengan relasi ID_Mini & ID_kcl agar perbandingan
+    # "kandang yang seumuran" bisa dijawab untuk kandang mana pun.
     house_ages = []
     for ayam in data["ayam"]:
         mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
@@ -398,6 +401,9 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
         entry = _to_date(batch.TglMsk) if batch else None
         house_ages.append({
             "kandang": ayam.Kandang,
+            "id_ayam": ayam.ID,
+            "id_mini": ayam.ID_Mini,
+            "id_kcl": mini.ID_kcl if mini else None,
             "tgl_masuk": entry.isoformat() if entry else None,
             "umur_hari": (end - entry).days if entry else None,
             "umur_minggu": (end - entry).days // 7 if entry else None,
@@ -405,11 +411,20 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
 
     return {
         "umur_semua_kandang": house_ages,
-        "aturan_seumuran": "Pakai umur_semua_kandang. Seumuran = selisih umur_hari paling banyak 7 hari. Sebutkan umur tiap kandang. Kandang tanpa tgl_masuk disebut belum diketahui.",
+        "aturan_seumuran": (
+            "Gunakan umur_semua_kandang (dihitung dari relasi Ayam.ID_Mini -> Ayammini.ID_kcl -> Mskanakayam.TglMsk). "
+            "Seumuran = selisih umur_hari paling banyak 7 hari. "
+            "Berlaku untuk semua kandang, sebutkan kandang yang dibandingkan beserta tgl_masuk dan umurnya. "
+            "Kandang tanpa tgl_masuk disebut belum diketahui."
+        ),
         "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()},
         "kandang_terpilih": selected,
         "daftar_kandang": houses,
-        "populasi_terkini": {"jumlah_ekor": population if latest_change else None, "tanggal_data_terbaru": population_date.isoformat() if population_date else None, "metode": "Jumlahkan JmlhSkrg dari catatan PerubahanDataAyam terbaru untuk setiap Ayam.ID; tidak menjumlahkan histori."},
+        "populasi_terkini": {
+            "jumlah_ekor": population if latest_change else None,
+            "tanggal_data_terbaru": population_date.isoformat() if population_date else None,
+            "metode": "Jumlahkan JmlhSkrg dari catatan PerubahanDataAyam terbaru untuk setiap Ayam.ID; tidak menjumlahkan histori.",
+        },
         "data_ayam": [_row_dict(x, ("ID", "ID_Mini", "Kandang", "Indexing", "Jenisayam")) for x in selected_ayam],
         "data_ayammini": [_row_dict(x, ("ID", "ID_kcl", "Tgl", "Jenis", "Jmlh", "Ket", "JenisAyam", "Kelas", "PosAyamMini")) for x in mini_rows],
         "data_masukanakayam": [_row_dict(x, ("ID", "TglMsk", "Jmlh", "Bonus", "Jenis", "Ket", "Bibit", "PosAyamKcl", "Kelas", "PosAyamMini", "PosAyamBsr", "JenisAyam")) for x in batch_rows],
@@ -427,7 +442,14 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
         "sumber_benchmark_isa_brown": ISA_BROWN_SOURCE,
         "harga": [_row_dict(x, ("Tgl", "Harga", "Ket", "Jenis")) for x in data["harga"]],
         "data_kandang": [_row_dict(x, ("ID", "Kandang", "kapasitas")) for x in data["datakandang"]],
-        "konversi_telur": {"30_butir": "1 papan", "300_butir": "1 ikat", "10_papan": "1 ikat", "rumus_papan": "butir / 30", "rumus_ikat": "butir / 300", "catatan": "Konversi hanya untuk penyajian; nilai asli Telurpro.Jmlh tetap dalam butir."},
+        "konversi_telur": {
+            "30_butir": "1 papan",
+            "300_butir": "1 ikat",
+            "10_papan": "1 ikat",
+            "rumus_papan": "butir / 30",
+            "rumus_ikat": "butir / 300",
+            "catatan": "Konversi hanya untuk penyajian; nilai asli Telurpro.Jmlh tetap dalam butir.",
+        },
         "catatan_relasi": [
             "Ayammini.ID_kcl = Mskanakayam.ID; Ayam.ID_Mini = Ayammini.ID.",
             "Telurpro.ID = Ayam.ID; Telurpro.Jmlh dalam butir dan Telurpro.Persen adalah persen yang dicatat database.",
@@ -437,11 +459,16 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
             "InpHarAnakAyam.ID = Mskanakayam.ID; Makanan kg dan Mati ekor.",
             "AyamMkn.ID = Ayam.ID; Jmlh kg adalah pakan utama; Jns1 dan Jmlh1 kg adalah pakan kedua bila terisi.",
             "Standart.Day1-Day2 adalah rentang umur hari; Makan1 dan Makan2 adalah standar makanan gram/ekor/hari.",
-            "Standart.Day1-Day2 adalah rentang umur hari dari Mskanakayam.TglMsk; Makan1 dan Makan2 adalah standar pakan gram/ekor/hari. StandartPro adalah tabel terpisah dan tidak dipakai sebagai standar makanan maupun standar persentase telur.", 
+            "Standart.Day1-Day2 adalah rentang umur hari dari Mskanakayam.TglMsk; Makan1 dan Makan2 adalah standar pakan gram/ekor/hari. StandartPro adalah tabel terpisah dan tidak dipakai sebagai standar makanan maupun standar persentase telur.",
             "AyamMkn.ID dicocokkan dengan Ayam.ID; Jmlh dan Jmlh1 adalah jumlah pakan dalam kg; Jns1/Jmlh1 adalah pakan kedua jika tersedia.",
             "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis jenis pakan.",
         ],
-        "scope_tabel": ["Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini", "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "Standart", "StandartPro", "AyamMkn", "KetAyamMkn", "Harga", "Datakandang", "PerubahanDataAyam"],
+        "scope_tabel": [
+            "Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini",
+            "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "Standart",
+            "StandartPro", "AyamMkn", "KetAyamMkn", "Harga",
+            "Datakandang", "PerubahanDataAyam",
+        ],
     }
 
 
@@ -461,7 +488,7 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         start=start,
         end=today,
         domains=domains,
-    )    
+    )
 
     composed = _compose_context(
         data, houses, selected, start, today, domains
@@ -471,6 +498,9 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
     allowed_fields = {
         "ayam": {
             "daftar_kandang",
+            "kandang_terpilih",
+            "umur_semua_kandang",
+            "aturan_seumuran",
             "data_ayam",
             "data_ayammini",
             "data_masukanakayam",
@@ -482,6 +512,9 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         },
         "telur": {
             "daftar_kandang",
+            "kandang_terpilih",
+            "umur_semua_kandang",
+            "aturan_seumuran",
             "data_ayam",
             "data_ayammini",
             "data_masukanakayam",
@@ -491,6 +524,9 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         },
         "pakan": {
             "daftar_kandang",
+            "kandang_terpilih",
+            "umur_semua_kandang",
+            "aturan_seumuran",
             "data_ayam",
             "data_ayammini",
             "data_masukanakayam",
@@ -505,6 +541,9 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         },
         "referensi": {
             "daftar_kandang",
+            "kandang_terpilih",
+            "umur_semua_kandang",
+            "aturan_seumuran",
             "data_kandang",
             "harga",
             "standar_makanan",
@@ -522,10 +561,12 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         if key in keep
     }
 
-    # Batasi panjang daftar agar prompt tidak membengkak.
+    # Batasi panjang daftar agar prompt tidak membengkak,
+    # kecuali umur_semua_kandang agar perbandingan antar semua kandang tidak terpotong.
     for key, value in list(composed.items()):
-        if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
+        if isinstance(value, list) and key not in {"benchmark_eksternal_isa_brown", "umur_semua_kandang"}:
             composed[key] = value[:120]
+
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "database_scope": "Farm / SessionDB1",
@@ -536,7 +577,13 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         "source_status": {"directory": directory_status, **statuses},
         "analysis_guidance": {
             "monthly_analysis_required": days >= 90,
-            "instruction": "Bandingkan histori per bulan bila datanya cukup. Hari tanpa catatan bukan nol. Populasi memakai JmlhSkrg terbaru per Ayam.ID, bukan penjumlahan snapshot. Produksi menggunakan Telurpro.Persen apa adanya tanpa membandingkan ke standar makanan. Umur dihitung dari Mskanakayam.TglMsk; standar pakan memakai Standart.Day1-Day2, Makan1 dan Makan2.",
+            "instruction": (
+                "Bandingkan histori per bulan bila datanya cukup. Hari tanpa catatan bukan nol. "
+                "Populasi memakai JmlhSkrg terbaru per Ayam.ID, bukan penjumlahan snapshot. "
+                "Produksi menggunakan Telurpro.Persen apa adanya tanpa membandingkan ke standar makanan. "
+                "Umur dihitung dari Mskanakayam.TglMsk; standar pakan memakai Standart.Day1-Day2, Makan1 dan Makan2. "
+                "Untuk pertanyaan kandang seumuran, selalu gunakan umur_semua_kandang."
+            ),
         },
         "data_quality_rules": [
             "Hanya tabel yang tercantum pada scope_tabel yang digunakan.",
