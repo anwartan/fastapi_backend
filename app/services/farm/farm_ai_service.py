@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import logging
@@ -32,7 +31,7 @@ def ask_farm_ai(messages: list[dict]):
 
     try:
         max_tokens = int(
-            os.getenv("FARM_OPENAI_MAX_COMPLETION_TOKENS", "1200")
+            os.getenv("FARM_OPENAI_MAX_COMPLETION_TOKENS", "4000")
         )
         timeout_connect = float(
             os.getenv("FARM_OPENAI_CONNECT_TIMEOUT", "10")
@@ -74,8 +73,13 @@ def ask_farm_ai(messages: list[dict]):
     payload = {
         "model": model,
         "messages": messages,
-        "max_completion_tokens": max(256, min(max_tokens, 2000)),
+        "max_completion_tokens": max(256, min(max_tokens, 8000)),
     }
+
+    # Opsional, hanya untuk model reasoning. "low" menghemat token output.
+    reasoning_effort = os.getenv("FARM_OPENAI_REASONING_EFFORT", "").strip()
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
 
     try:
         response = requests.post(
