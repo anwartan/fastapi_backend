@@ -329,10 +329,34 @@ def _compose_context(
     food_notes = [x for x in data["ketayammkn"] if x.ID_ayam in ayam_ids]
     adult_feed = [x for x in data["ayammkn"] if str(x.ID).strip() in {str(v) for v in ayam_ids}]
 
-    # Population: latest JmlhSkrg per Ayam.ID, never sum snapshots from multiple dates.
+    # Population: latest JmlhSkrg per Ayam.ID, lalu kurangi Ayamklr (mati + sakit + jual)
+    # yang tanggalnya SETELAH tanggal catatan PerubahanDataAyam terbaru.
     latest_change = _latest_by_id(changes, "ID", "Tgl")
-    population = sum(float(x.JmlhSkrg or 0) for x in latest_change.values())
-    population_date = max((_to_date(x.Tgl) for x in latest_change.values() if _to_date(x.Tgl)), default=None)
+    population = 0.0
+    population_date = None
+    total_exit_after_change = 0.0
+
+    for ayam_id_str, change_row in latest_change.items():
+        base_pop = float(change_row.JmlhSkrg or 0)
+        change_dt = _to_date(change_row.Tgl)
+
+        exits_after = 0.0
+        for ext in bird_exit:
+            if str(getattr(ext, "ID", "")) != ayam_id_str:
+                continue
+            ext_dt = _to_date(getattr(ext, "Tgl", None))
+            if ext_dt and change_dt and ext_dt > change_dt:
+                exits_after += (
+                    float(getattr(ext, "mati", 0) or 0)
+                    + float(getattr(ext, "sakit", 0) or 0)
+                    + float(getattr(ext, "jual", 0) or 0)
+                )
+
+        population += max(0.0, base_pop - exits_after)
+        total_exit_after_change += exits_after
+
+        if change_dt and (population_date is None or change_dt > population_date):
+            population_date = change_dt
 
     # Standart (tabel `standard`) khusus standar makanan berdasarkan umur ayam.
     # StandartPro tetap dibaca sebagai tabel terpisah dan tidak dipakai untuk pakan.
@@ -432,8 +456,12 @@ def _compose_context(
         "daftar_kandang": houses,
         "populasi_terkini": {
             "jumlah_ekor": population if latest_change else None,
+            "pengurang_ayamklr_setelah_perubahan": total_exit_after_change if latest_change else None,
             "tanggal_data_terbaru": population_date.isoformat() if population_date else None,
-            "metode": "Jumlahkan JmlhSkrg dari catatan PerubahanDataAyam terbaru untuk setiap Ayam.ID; tidak menjumlahkan histori.",
+            "metode": (
+                "JmlhSkrg terbaru dari PerubahanDataAyam per Ayam.ID dikurangi total "
+                "Ayamklr (mati + sakit + jual) yang tanggalnya setelah tanggal perubahan tersebut."
+            ),
         },
         "data_ayam": [_row_dict(x, ("ID", "ID_Mini", "Kandang", "Indexing", "Jenisayam")) for x in selected_ayam],
         "data_ayammini": [_row_dict(x, ("ID", "ID_kcl", "Tgl", "Jenis", "Jmlh", "Ket", "JenisAyam", "Kelas", "PosAyamMini")) for x in mini_rows],
@@ -593,7 +621,8 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
             "monthly_analysis_required": days >= 90,
             "instruction": (
                 "Bandingkan histori per bulan bila datanya cukup. Hari tanpa catatan bukan nol. "
-                "Populasi memakai JmlhSkrg terbaru per Ayam.ID, bukan penjumlahan snapshot. "
+                "Populasi memakai JmlhSkrg terbaru per Ayam.ID dikurangi total Ayamklr (mati + sakit + jual) "
+                "yang tanggalnya setelah tanggal perubahan tersebut. "
                 "Produksi menggunakan Telurpro.Persen apa adanya tanpa membandingkan ke standar makanan. "
                 "Umur dihitung dari Mskanakayam.TglMsk; standar pakan memakai Standart.Day1-Day2, Makan1 dan Makan2. "
                 "Untuk pertanyaan kandang seumuran, selalu gunakan umur_semua_kandang."
