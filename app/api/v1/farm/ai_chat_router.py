@@ -17,6 +17,7 @@ from app.model.farm.ai_manual_scan import FarmAIManualScan
 from app.model.farm.ai_warning_state import FarmAIWarningAck
 from app.services.farm.intelligence import build_farm_snapshot
 from app.services.farm.prediction import build_predictions
+from app.services.farm.scan_explainer import add_ai_explanations
 
 router = APIRouter()
 
@@ -624,6 +625,9 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     for warning in warnings:
         warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
 
+    # AI hanya menjelaskan; dipanggil sekali per scan dan hasilnya ikut disimpan.
+    ai_status = add_ai_explanations(warnings)
+
     # Simpan juga hasil normal / data belum cukup agar histori scan lengkap.
     row = FarmAIManualScan(
         UserKey=user_key,
@@ -660,6 +664,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
             **analysis_meta,
             "total_anomali": len(warnings),
             "message": message,
+            "penjelasan_ai": ai_status,
             "periode_mulai": period_start.isoformat(),
             "periode_sampai": date.today().isoformat(),
         },
