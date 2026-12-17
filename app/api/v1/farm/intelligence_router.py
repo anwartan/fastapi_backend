@@ -966,6 +966,9 @@ def _detect_house_anomalies(
                     recent_deaths >= max(previous_deaths * BIRD_HIGH_MULTIPLIER, previous_deaths + 10)
                 ) else "sedang"
                 pct_text = f"naik {increase_pct:.1f}%" if increase_pct is not None else "meningkat dari periode sebelumnya yang tercatat 0 ekor"
+                previous_text = ""
+                if increase_pct is not None:
+                    previous_text = f" (sebelumnya {int(previous_deaths)} ekor)"
                 warnings.append({
                     "id": f"kematian-{house}-{recent_days[-1].isoformat()}",
                     "type": "kematian_per_kandang",
@@ -981,7 +984,7 @@ def _detect_house_anomalies(
                     "baseline_days": len(previous_days),
                     "description": (
                         f"Kandang {house}: kematian {int(recent_deaths)} ekor pada 7 tanggal "
-                        f"pencatatan terbaru, {pct_text}{f" (sebelumnya {int(previous_deaths)} ekor)" if increase_pct is not None else ""}."
+                        f"pencatatan terbaru, {pct_text}{previous_text}."
                     ),
                     "analysis": "Peningkatan kematian merupakan sinyal kejanggalan operasional, bukan diagnosis penyakit. Periksa penyebab kematian, gejala, pakan, air, ventilasi, suhu, dan perubahan populasi kandang.",
                     "recommendations": ["Periksa dan dokumentasikan ayam mati serta gejala sebelum mati.", "Periksa ayam sakit, konsumsi pakan dan air, suhu, serta ventilasi.", "Periksa catatan populasi kandang dan validasi jumlah kematian.", "Hubungi dokter hewan atau petugas kesehatan hewan jika kematian berlanjut atau terjadi mendadak."],
