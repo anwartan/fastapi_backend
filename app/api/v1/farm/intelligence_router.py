@@ -45,6 +45,9 @@ FEED_INCREASE_HIGH = 2.00
 FEED_DECREASE_MEDIUM = 0.60
 FEED_DECREASE_HIGH = 0.40
 
+# Selisih (%) dari tabel standard yang dianggap tidak sesuai.
+FEED_STANDARD_TOLERANCE_PCT = 20.0
+
 
 # ============================================================
 # UTILITIES
@@ -573,150 +576,239 @@ def _detect_feed_consumption(
 # PEMERIKSAAN PAKAN PER EKOR (AYAM DEWASA)
 # ============================================================
 
+def _load_feed_records(
+    session: Session,
+    start: date,
+    end: date,
+) -> tuple[list[dict[str, Any]], int]:
+    """Pakan per flock per tanggal, lengkap dengan populasi, umur, dan standar.
+
+    Memakai SQL mentah karena primary key model Ayammkn hanya Tgl, sehingga
+    query ORM melipat baris beberapa flock pada tanggal yang sama.
+    Return: (daftar record, jumlah record dengan data tidak lengkap).
+    """
+    feed_rows = session.execute(text("SELECT Tgl, ID, Jmlh, Jns1, Jmlh1 FROM ayammkn")).fetchall()
+    change_rows = session.execute(text("SELECT ID, Tgl, JmlhSkrg FROM perubahandataayam")).fetchall()
+    ayam_by_id = {int(x.ID): x for x in session.exec(select(Ayam)).all() if x.ID is not None}
+    mini_by_id = {int(x.ID): x for x in session.exec(select(Ayammini)).all() if x.ID is not None}
+    batch_by_id = {int(x.ID): x for x in session.exec(select(Mskanakayam)).all() if x.ID is not None}
+    standards = session.exec(select(Standart).order_by(Standart.Day1)).all()
+
+    population_history: dict[int, dict[date, set[int]]] = defaultdict(lambda: defaultdict(set))
+    for row in change_rows:
+        try:
+            flock_id = int(_row_value(row, "ID"))
+        except (TypeError, ValueError):
+            continue
+        row_date = _to_date(_row_value(row, "Tgl"))
+        value = _integer(_row_value(row, "JmlhSkrg"))
+        if row_date and value > 0:
+            population_history[flock_id][row_date].add(value)
+
+    # Beberapa input pada hari yang sama dijumlahkan.
+    daily: dict[tuple[int, date], dict[str, Any]] = {}
+    for row in feed_rows:
+        try:
+            flock_id = int(_row_value(row, "ID"))
+        except (TypeError, ValueError):
+            continue
+        feed_date = _to_date(_row_value(row, "Tgl"))
+        if not feed_date or feed_date < start or feed_date > end:
+            continue
+        item = daily.setdefault((flock_id, feed_date), {"kg": 0.0, "kg2": 0.0, "jns2": None})
+        item["kg"] += _decimal(_row_value(row, "Jmlh"))
+        if _row_value(row, "Jns1") is not None:
+            item["kg2"] += _decimal(_row_value(row, "Jmlh1"))
+            item["jns2"] = _row_value(row, "Jns1")
+
+    records: list[dict[str, Any]] = []
+    insufficient = 0
+    for (flock_id, feed_date), item in sorted(daily.items(), key=lambda x: (x[0][1], x[0][0])):
+        ayam = ayam_by_id.get(flock_id)
+        if not ayam or not str(ayam.Kandang or "").strip():
+            continue
+
+        # Populasi terbaru yang tanggalnya tidak melewati tanggal pakan.
+        # Jika ada nilai berbeda pada tanggal yang sama, jangan menebak.
+        history = population_history.get(flock_id, {})
+        eligible = [d for d in history if d <= feed_date]
+        values = history[max(eligible)] if eligible else set()
+        population = next(iter(values)) if len(values) == 1 else 0
+
+        mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
+        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
+        entry_date = _to_date(batch.TglMsk) if batch else None
+        age_days = (feed_date - entry_date).days if entry_date else None
+        standard = next((
+            x for x in standards
+            if age_days is not None and x.Day1 is not None and x.Day2 is not None
+            and int(x.Day1) <= age_days <= int(x.Day2)
+        ), None)
+
+        if population <= 0 or standard is None or item["kg"] <= 0 or _decimal(standard.Makan1) <= 0:
+            insufficient += 1
+            continue
+
+        records.append({
+            "flock_id": flock_id,
+            "kandang": str(ayam.Kandang).strip(),
+            "tanggal": feed_date,
+            "umur_hari": age_days,
+            "populasi": population,
+            "kg": item["kg"],
+            "kg2": item["kg2"],
+            "jns2": item["jns2"],
+            "standar1": _decimal(standard.Makan1),
+            "standar2": _decimal(standard.Makan2),
+        })
+
+    return records, insufficient
+
+
+def _feed_comparisons(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Bandingkan pakan utama (dan pakan kedua bila ada) dengan standar."""
+    result = []
+    for slot, kg, standard in (
+        (1, record["kg"], record["standar1"]),
+        (2, record["kg2"], record["standar2"]),
+    ):
+        if kg <= 0 or standard <= 0:
+            continue
+        grams = kg * 1000.0 / record["populasi"]
+        deviation = (grams - standard) / standard * 100.0
+        result.append({
+            "slot": slot,
+            "kg": kg,
+            "gram": grams,
+            "standar": standard,
+            "selisih": deviation,
+            "sesuai": abs(deviation) < FEED_STANDARD_TOLERANCE_PCT,
+        })
+    return result
+
+
+def _check_feed_factor(
+    records: list[dict[str, Any]],
+    house: str,
+    start: date,
+    end: date,
+) -> dict[str, Any]:
+    """Dipanggil hanya saat produksi kandang turun: apakah pakan salah satu faktornya?"""
+    checked = [
+        (r, c)
+        for r in records
+        if r["kandang"] == house and start <= r["tanggal"] <= end
+        for c in _feed_comparisons(r)
+    ]
+    period = f"{start:%d-%m-%Y} s.d. {end:%d-%m-%Y}"
+
+    if not checked:
+        return {
+            "status": "data_belum_cukup",
+            "faktor_pakan": None,
+            "kesimpulan": (
+                f"Faktor pakan belum bisa dinilai: data pakan, populasi, umur, atau "
+                f"standar periode {period} belum lengkap."
+            ),
+        }
+
+    bad = [(r, c) for r, c in checked if not c["sesuai"]]
+    base = {
+        "jumlah_diperiksa": len(checked),
+        "jumlah_tidak_sesuai": len(bad),
+        "toleransi_persen": FEED_STANDARD_TOLERANCE_PCT,
+    }
+
+    if not bad:
+        return {
+            **base,
+            "status": "sesuai_standar",
+            "faktor_pakan": False,
+            "kesimpulan": (
+                f"Pakan yang tercatat periode {period} sesuai standar, jadi belum ada "
+                f"indikasi penurunan disebabkan jumlah pakan. Periksa faktor lain."
+            ),
+        }
+
+    below = sum(c["selisih"] < 0 for _, c in bad)
+    above = len(bad) - below
+    parts = []
+    if below:
+        parts.append(f"{below} di bawah standar")
+    if above:
+        parts.append(f"{above} di atas standar")
+    worst_record, worst = max(bad, key=lambda x: abs(x[1]["selisih"]))
+
+    return {
+        **base,
+        "status": "tidak_sesuai_standar",
+        "faktor_pakan": True,
+        "kesimpulan": (
+            f"Pakan salah satu faktor penurunan produksi: {len(bad)} dari {len(checked)} "
+            f"pengecekan pakan periode {period} tidak sesuai standar ({', '.join(parts)}). "
+            f"Selisih terbesar {worst['selisih']:+.1f}% pada {worst_record['tanggal']:%d-%m-%Y} "
+            f"({worst['gram']:.1f} gram/ekor, standar {worst['standar']:.0f})."
+        ),
+    }
+
+
 def _detect_feed_per_bird(
     session: Session,
     start: date,
     end: date,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Bandingkan kg pakan AyamMkn dengan populasi JmlhSkrg dan Standart.
-
-    Hanya menghitung baris yang tanggal, populasi, umur, dan standar pakannya
-    tersedia. Data TempLangsirMkn tidak dipakai untuk pembagian per ekor karena
-    relasi Kandang/Indexing belum merupakan FK yang terverifikasi.
-    """
+    """Bandingkan kg pakan AyamMkn per ekor dengan tabel standard."""
     try:
-        feed_rows = session.exec(select(Ayammkn)).all()
-        ayam_rows = session.exec(select(Ayam)).all()
-        change_rows = session.exec(select(PerubahanDataAyam)).all()
-        mini_rows = session.exec(select(Ayammini)).all()
-        batch_rows = session.exec(select(Mskanakayam)).all()
-        standards = session.exec(select(Standart).order_by(Standart.Day1)).all()
+        records, insufficient = _load_feed_records(session, start, end)
     except Exception as exc:
         session.rollback()
         return [], {"status": "error", "keterangan": f"Data pakan per ekor gagal dibaca: {str(exc)[:250]}"}
 
-    ayam_by_id = {int(x.ID): x for x in ayam_rows if x.ID is not None}
-    mini_by_id = {int(x.ID): x for x in mini_rows if x.ID is not None}
-    batch_by_id = {int(x.ID): x for x in batch_rows if x.ID is not None}
-
-    # Populasi terbaru per ID flock; JmlhAwal tidak dipakai sebagai populasi aktual.
-    latest_population: dict[int, Any] = {}
-    for row in change_rows:
-        try:
-            flock_id = int(row.ID)
-        except (TypeError, ValueError):
-            continue
-        row_date = _to_date(row.Tgl)
-        old = latest_population.get(flock_id)
-        old_date = _to_date(old.Tgl) if old else None
-        if row_date and (old is None or (old_date is None or row_date > old_date)):
-            latest_population[flock_id] = row
-
-    checked = 0
-    insufficient = 0
     alerts: list[dict[str, Any]] = []
-    for row in feed_rows:
-        try:
-            flock_id = int(row.ID)
-        except (TypeError, ValueError):
-            continue
-        ayam = ayam_by_id.get(flock_id)
-        if not ayam or not ayam.Kandang:
-            continue
-        feed_date = _to_date(row.Tgl)
-        if not feed_date or feed_date < start or feed_date > end:
-            continue
-        population_row = latest_population.get(flock_id)
-        population = _integer(population_row.JmlhSkrg) if population_row else 0
-        mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
-        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
-        entry_date = _to_date(batch.TglMsk) if batch else None
-        age_days = (feed_date - entry_date).days if entry_date else None
-        standard = next((s for s in standards if age_days is not None and s.Day1 is not None and s.Day2 is not None and int(s.Day1) <= age_days <= int(s.Day2)), None)
-        kg = _decimal(row.Jmlh)
-        if population <= 0 or age_days is None or standard is None or kg <= 0:
-            insufficient += 1
-            continue
-        grams_per_bird = kg * 1000.0 / population
-        standard_grams = _decimal(standard.Makan1)
-        if standard_grams <= 0:
-            insufficient += 1
-            continue
-        checked += 1
-        deviation = ((grams_per_bird - standard_grams) / standard_grams) * 100.0
-        if abs(deviation) < 20.0:
-            continue
-        direction = "di atas" if deviation > 0 else "di bawah"
-        alerts.append({
-            "id": f"pakan-per-ekor-{ayam.Kandang}-{flock_id}-{feed_date.isoformat()}",
-            "type": "pakan_per_ekor",
-            "title": f"Konsumsi pakan {direction} standar di kandang {ayam.Kandang}",
-            "kandang": str(ayam.Kandang),
-            "tanggal": feed_date.isoformat(),
-            "actual": round(grams_per_bird, 2),
-            "average": round(standard_grams, 2),
-            "unit": "gram/ekor/hari",
-            "change_percent": round(deviation, 1),
-            "risk": "tinggi" if abs(deviation) >= 40.0 else "sedang",
-            "direction": "naik" if deviation > 0 else "turun",
-            "baseline_days": 0,
-            "description": (
-                f"Kandang {ayam.Kandang}: catatan pakan {kg:.2f} kg dibagi "
-                f"populasi terkini {population} ekor = {grams_per_bird:.2f} gram/ekor/hari. "
-                f"Standar internal Makan1 untuk umur {age_days} hari adalah {standard_grams:.2f} gram/ekor/hari."
-            ),
-            "analysis": "Perbedaan terhadap standar merupakan sinyal pemeriksaan, bukan bukti bahwa seluruh pakan benar-benar termakan. Pastikan catatan kg, populasi, sisa pakan, dan pembagian pakan valid.",
-            "recommendations": [
-                "Validasi catatan pakan dalam kg dan tanggal pencatatannya.",
-                "Cocokkan populasi dengan kondisi ayam aktual.",
-                "Periksa sisa pakan, pakan tercecer, dan distribusi pakan.",
-            ],
-            "scope": "AyamMkn.ID = Ayam.ID; populasi memakai PerubahanDataAyam.JmlhSkrg terbaru; standar memakai standard.Makan1.",
-        })
-
-        # Pakan kedua hanya dibandingkan jika jenis dan jumlah keduanya tercatat.
-        second_kg = _decimal(row.Jmlh1)
-        second_standard = _decimal(standard.Makan2)
-        if row.Jns1 is not None and second_kg > 0 and second_standard > 0:
-            second_actual = second_kg * 1000.0 / population
-            second_deviation = ((second_actual - second_standard) / second_standard) * 100.0
-            if abs(second_deviation) >= 20.0:
-                second_direction = "di atas" if second_deviation > 0 else "di bawah"
-                alerts.append({
-                    "id": f"pakan-kedua-per-ekor-{ayam.Kandang}-{flock_id}-{feed_date.isoformat()}",
-                    "type": "pakan_per_ekor",
-                    "title": f"Pakan kedua {second_direction} standar di kandang {ayam.Kandang}",
-                    "kandang": str(ayam.Kandang),
-                    "tanggal": feed_date.isoformat(),
-                    "actual": round(second_actual, 2),
-                    "average": round(second_standard, 2),
-                    "unit": "gram/ekor/hari",
-                    "change_percent": round(second_deviation, 1),
-                    "risk": "tinggi" if abs(second_deviation) >= 40.0 else "sedang",
-                    "direction": "naik" if second_deviation > 0 else "turun",
-                    "baseline_days": 0,
-                    "description": (
-                        f"Kandang {ayam.Kandang}: pakan kedua jenis {row.Jns1}, "
-                        f"{second_kg:.2f} kg dibagi {population} ekor = "
-                        f"{second_actual:.2f} gram/ekor/hari. Standar Makan2 "
-                        f"untuk umur {age_days} hari adalah {second_standard:.2f} gram/ekor/hari."
-                    ),
-                    "analysis": "Perbedaan terhadap standar merupakan sinyal pemeriksaan, bukan bukti bahwa seluruh pakan benar-benar termakan.",
-                    "recommendations": [
-                        "Validasi jenis dan jumlah pakan kedua.",
-                        "Periksa populasi, sisa pakan, dan distribusi pakan.",
-                    ],
-                    "scope": "AyamMkn.ID = Ayam.ID; Jmlh1 dibandingkan dengan standard.Makan2.",
-                })
+    for record in records:
+        house, flock_id, feed_date = record["kandang"], record["flock_id"], record["tanggal"]
+        for c in _feed_comparisons(record):
+            if c["sesuai"]:
+                continue
+            position = "di atas" if c["selisih"] > 0 else "di bawah"
+            second = c["slot"] == 2
+            label = f"Pakan kedua (jenis {record['jns2']})" if second else "Konsumsi pakan"
+            prefix = "pakan-kedua-per-ekor" if second else "pakan-per-ekor"
+            alerts.append({
+                "id": f"{prefix}-{house}-{flock_id}-{feed_date.isoformat()}",
+                "type": "pakan_per_ekor",
+                "title": f"{'Pakan kedua' if second else 'Konsumsi pakan'} {position} standar di kandang {house}",
+                "kandang": house,
+                "tanggal": feed_date.isoformat(),
+                "actual": round(c["gram"], 2),
+                "average": round(c["standar"], 2),
+                "unit": "gram/ekor/hari",
+                "change_percent": round(c["selisih"], 1),
+                "risk": "tinggi" if abs(c["selisih"]) >= 40.0 else "sedang",
+                "direction": "naik" if c["selisih"] > 0 else "turun",
+                "baseline_days": 0,
+                "description": (
+                    f"Kandang {house}: {label} {c['kg']:.2f} kg dibagi {record['populasi']} ekor "
+                    f"= {c['gram']:.2f} gram/ekor/hari. Standar Makan{c['slot']} untuk umur "
+                    f"{record['umur_hari']} hari adalah {c['standar']:.2f} gram/ekor/hari."
+                ),
+                "analysis": "Perbedaan terhadap standar merupakan sinyal pemeriksaan, bukan bukti bahwa seluruh pakan benar-benar termakan. Pastikan catatan kg, populasi, sisa pakan, dan pembagian pakan valid.",
+                "recommendations": [
+                    "Validasi catatan pakan dalam kg dan tanggal pencatatannya.",
+                    "Cocokkan populasi dengan kondisi ayam aktual.",
+                    "Periksa sisa pakan, pakan tercecer, dan distribusi pakan.",
+                ],
+                "scope": f"AyamMkn.ID = Ayam.ID; dibandingkan dengan standard.Makan{c['slot']}.",
+            })
 
     return alerts, {
-        "status": "diperiksa" if checked else "data_belum_cukup",
-        "jumlah_catatan_diperiksa": checked,
+        "status": "diperiksa" if records else "data_belum_cukup",
+        "jumlah_catatan_diperiksa": len(records),
         "jumlah_catatan_data_tidak_lengkap": insufficient,
         "jumlah_anomali": len(alerts),
         "rumus": "Jmlh (kg) x 1.000 / JmlhSkrg (ekor) = gram/ekor/hari",
-        "standar": "Tabel standard: Makan1; rentang umur Day1-Day2.",
-        "catatan": "Hanya AyamMkn yang tanggalnya dapat dibaca dan memiliki populasi serta umur/standar valid yang dihitung. Jmlh dibandingkan dengan Makan1; Jmlh1 dibandingkan dengan Makan2 hanya jika Jns1 dan Jmlh1 tersedia.",
+        "standar": "Tabel standard: Makan1/Makan2; rentang umur Day1-Day2.",
+        "catatan": "Input pada flock dan tanggal yang sama dijumlahkan.",
     }
 
 
@@ -777,8 +869,13 @@ def _detect_house_anomalies(
         egg_result = session.execute(text("""
             SELECT ID AS ayam_id, Tgl AS tanggal, Jmlh AS jumlah, Persen AS persen
             FROM telurpro
+            WHERE Tgl >= :start_date
+            AND Tgl <= :end_date
             ORDER BY Tgl
-        """)).fetchall()
+        """), {
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        }).fetchall()
     except Exception as exc:
         session.rollback()
         return [], {
@@ -818,6 +915,12 @@ def _detect_house_anomalies(
             except (TypeError, ValueError):
                 pass
         bucket["rows"] += 1
+
+    try:
+        feed_records, _ = _load_feed_records(session, start, end)
+    except Exception:
+        session.rollback()
+        feed_records = []
 
     all_houses = sorted(set(id_to_house.values()), key=lambda value: value.casefold())
     summaries: list[dict[str, Any]] = []
@@ -876,7 +979,10 @@ def _detect_house_anomalies(
                     "risk": risk,
                     "direction": "naik",
                     "baseline_days": len(previous_days),
-                    "description": f"Kandang {house}: kematian pada 7 tanggal pencatatan terbaru {int(recent_deaths)} ekor, dibandingkan {int(previous_deaths)} ekor pada 7 tanggal pencatatan sebelumnya ({pct_text}). Ayam sakit: {int(recent_sick)} ekor pada periode terbaru, sebelumnya {int(previous_sick)}.",
+                    "description": (
+                        f"Kandang {house}: kematian {int(recent_deaths)} ekor pada 7 tanggal "
+                        f"pencatatan terbaru, {pct_text}{f" (sebelumnya {int(previous_deaths)} ekor)" if increase_pct is not None else ""}."
+                    ),
                     "analysis": "Peningkatan kematian merupakan sinyal kejanggalan operasional, bukan diagnosis penyakit. Periksa penyebab kematian, gejala, pakan, air, ventilasi, suhu, dan perubahan populasi kandang.",
                     "recommendations": ["Periksa dan dokumentasikan ayam mati serta gejala sebelum mati.", "Periksa ayam sakit, konsumsi pakan dan air, suhu, serta ventilasi.", "Periksa catatan populasi kandang dan validasi jumlah kematian.", "Hubungi dokter hewan atau petugas kesehatan hewan jika kematian berlanjut atau terjadi mendadak."],
                     "scope": "Per kandang; relasi Ayamklr.ID = Ayam.ID = Ayam.Kandang.",
@@ -915,6 +1021,14 @@ def _detect_house_anomalies(
                 alerts_by_house[house]["production"] = True
                 house_alerts.append("produksi_menurun")
                 risk = "tinggi" if drop_pct >= HOUSE_EGG_DROP_HIGH else "sedang"
+                feed_factor = _check_feed_factor(feed_records, house, recent_days[0], recent_days[-1])
+                production_detail["faktor_pakan"] = feed_factor
+                persen_text = ""
+                if prev_persen_avg is not None and recent_persen_avg is not None:
+                    persen_text = (
+                        f" Rata-rata Telurpro.Persen berubah dari {prev_persen_avg:.2f}% "
+                        f"menjadi {recent_persen_avg:.2f}%."
+                    )
                 warnings.append({
                     "id": f"produksi-{house}-{recent_days[-1].isoformat()}",
                     "type": "produksi_telur_per_kandang",
@@ -928,8 +1042,9 @@ def _detect_house_anomalies(
                     "risk": risk,
                     "direction": "turun",
                     "baseline_days": len(previous_days),
-                    "description": f"Kandang {house}: rata-rata produksi turun dari {previous_avg:.2f} menjadi {recent_avg:.2f} butir per hari pencatatan, turun {drop_pct:.1f}% dibandingkan 7 tanggal pencatatan sebelumnya. Rata-rata Telurpro.Persen berubah dari {prev_persen_avg:.2f}% menjadi {recent_persen_avg:.2f}%{f' (turun {abs(persen_change):.1f}%)' if persen_change is not None and persen_change < 0 else ''}.",
-                    "analysis": "Penurunan dihitung dari jumlah butir Telurpro per kandang dan dibandingkan dengan histori kandang itu sendiri. Tidak ada standar produksi telur yang disimpulkan dari tabel standard atau standardpro.",
+                    "description": f"Kandang {house}: rata-rata produksi turun dari {previous_avg:.2f} menjadi {recent_avg:.2f} butir per hari pencatatan, turun {drop_pct:.1f}% dibandingkan 7 tanggal pencatatan sebelumnya.{persen_text} {feed_factor['kesimpulan']}",
+                    "analysis": f"{feed_factor['kesimpulan']} Ini indikasi untuk pemeriksaan, bukan bukti sebab-akibat.",
+                    "faktor_pakan": feed_factor,
                     "recommendations": ["Pastikan seluruh produksi pada tanggal pembanding sudah diinput.", "Periksa populasi aktif dan perubahan ayam di kandang.", "Periksa pakan, air minum, pencahayaan, suhu, ventilasi, dan kondisi kesehatan ayam.", "Bandingkan umur flock dan standar produksi sebelum menyimpulkan performa di bawah standar."],
                     "scope": "Per kandang; relasi Telurpro.ID = Ayam.ID = Ayam.Kandang.",
                 })
