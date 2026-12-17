@@ -8,7 +8,7 @@ import requests
 logger = logging.getLogger("farm_ai.provider")
 
 
-def ask_farm_ai(messages: list[dict]):
+def ask_farm_ai(messages: list[dict], _token_override: int | None = None):
     """OpenAI-compatible provider khusus Farm AI."""
 
     api_key = os.getenv("FARM_OPENAI_API_KEY")
@@ -80,6 +80,14 @@ def ask_farm_ai(messages: list[dict]):
     reasoning_effort = os.getenv("FARM_OPENAI_REASONING_EFFORT", "").strip()
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
+
+    if _token_override:
+        payload["max_completion_tokens"] = _token_override
+
+    logger.info(
+        "[FARM AI PROVIDER] max_completion_tokens=%s",
+        payload["max_completion_tokens"],
+    )
 
     try:
         response = requests.post(
@@ -161,6 +169,11 @@ def ask_farm_ai(messages: list[dict]):
                 raise RuntimeError(
                     f"Provider menolak permintaan: {str(refusal)[:300]}"
                 )
+
+            # Jatah output habis: ulangi satu kali dengan batas tertinggi.
+            if finish_reason == "length" and payload["max_completion_tokens"] < 8000:
+                logger.warning("[FARM AI PROVIDER] Token output habis, mencoba ulang dengan 8000.")
+                return ask_farm_ai(messages, _token_override=8000)
 
             if finish_reason == "length":
                 raise RuntimeError(
