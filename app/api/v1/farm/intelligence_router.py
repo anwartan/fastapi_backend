@@ -752,6 +752,32 @@ def _check_feed_factor(
     }
 
 
+def _group_feed_alerts(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Satu kartu per kandang (pakan utama dan pakan kedua terpisah).
+
+    Kartu memakai catatan terbaru, ditambah jumlah hari yang tidak sesuai.
+    """
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for alert in alerts:
+        groups[(alert["kandang"], alert["scope"])].append(alert)
+
+    result = []
+    for items in groups.values():
+        latest = dict(max(items, key=lambda x: x["tanggal"]))
+        dates = sorted({x["tanggal"] for x in items})
+        if len(items) > 1:
+            first, last = (date.fromisoformat(d) for d in (dates[0], dates[-1]))
+            latest["description"] += (
+                f" Tidak sesuai standar pada {len(dates)} hari pencatatan "
+                f"({first:%d-%m-%Y} s.d. {last:%d-%m-%Y}); angka di atas adalah catatan terbaru."
+            )
+        if any(x["risk"] == "tinggi" for x in items):
+            latest["risk"] = "tinggi"
+        latest["jumlah_hari_tidak_sesuai"] = len(dates)
+        result.append(latest)
+    return result
+
+
 def _detect_feed_per_bird(
     session: Session,
     start: date,
@@ -800,6 +826,8 @@ def _detect_feed_per_bird(
                 ],
                 "scope": f"AyamMkn.ID = Ayam.ID; dibandingkan dengan standard.Makan{c['slot']}.",
             })
+
+    alerts = _group_feed_alerts(alerts)
 
     return alerts, {
         "status": "diperiksa" if records else "data_belum_cukup",
