@@ -277,11 +277,12 @@ def _build_dataset(
         rows, state = _safe_query(session, name, statement)
 
         if state.get("status") == "ok":
+            # perubahandataayam TIDAK difilter 90 hari agar JmlhSkrg terbaru
+            # tetap terbaca walau perubahan terakhir diinput lebih dari 3 bulan lalu.
             if name in {
                 "ayamklr", "ayamvaksin", "telurpro",
                 "inpayamini", "inpharanakayam",
                 "ketayammkn", "ayammkn",
-                "perubahandataayam",
             }:
                 rows = [
                     row for row in rows
@@ -599,15 +600,18 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         if key in keep
     }
 
-    # Batasi panjang daftar agar total token tidak melewati limit provider (50.000).
-    # Saat banyak domain aktif (perbandingan/performa), gunakan batas lebih ketat.
-    row_limit = 35 if len(domains) >= 3 else 80
+    # Batasi panjang daftar secara proporsional agar total token tetap di bawah limit provider (50.000),
+    # tetapi histori utama (produksi_telur & pakan_ayam_dewasa) tetap cukup panjang untuk analisis beberapa hari terakhir.
+    default_limit = 30 if len(domains) >= 3 else 60
+    priority_limit = 80 if len(domains) >= 3 else 120
     for key, value in list(composed.items()):
         if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
             if key == "umur_semua_kandang":
                 composed[key] = value[:300]
+            elif key in {"produksi_telur", "pakan_ayam_dewasa"}:
+                composed[key] = value[:priority_limit]
             else:
-                composed[key] = value[:row_limit]
+                composed[key] = value[:default_limit]
 
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
