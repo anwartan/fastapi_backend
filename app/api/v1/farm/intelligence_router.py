@@ -600,17 +600,23 @@ def _detect_feed_per_bird(
     batch_by_id = {int(x.ID): x for x in batch_rows if x.ID is not None}
 
     # Populasi terbaru per ID flock; JmlhAwal tidak dipakai sebagai populasi aktual.
-    latest_population: dict[int, Any] = {}
+    population_history: dict[int, dict[date, set[int]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+
     for row in change_rows:
         try:
             flock_id = int(row.ID)
         except (TypeError, ValueError):
             continue
+
         row_date = _to_date(row.Tgl)
-        old = latest_population.get(flock_id)
-        old_date = _to_date(old.Tgl) if old else None
-        if row_date and (old is None or (old_date is None or row_date > old_date)):
-            latest_population[flock_id] = row
+        population_value = _integer(row.JmlhSkrg)
+
+        if row_date is None or population_value <= 0:
+            continue
+
+        population_history[flock_id][row_date].add(population_value)
 
     checked = 0
     insufficient = 0
@@ -626,8 +632,26 @@ def _detect_feed_per_bird(
         feed_date = _to_date(row.Tgl)
         if not feed_date or feed_date < start or feed_date > end:
             continue
-        population_row = latest_population.get(flock_id)
-        population = _integer(population_row.JmlhSkrg) if population_row else 0
+        # Gunakan populasi terbaru yang tanggalnya tidak melewati
+        # tanggal catatan pakan.
+        history = population_history.get(flock_id, {})
+
+        eligible_dates = [
+            tanggal
+            for tanggal in history
+            if tanggal <= feed_date
+        ]
+
+        population = 0
+
+        if eligible_dates:
+            latest_date = max(eligible_dates)
+            values = history[latest_date]
+
+            # Jika ada beberapa populasi berbeda pada tanggal yang sama,
+            # jangan menebak mana yang benar.
+            if len(values) == 1:
+                population = next(iter(values))
         mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
         batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
         entry_date = _to_date(batch.TglMsk) if batch else None
@@ -777,8 +801,13 @@ def _detect_house_anomalies(
         egg_result = session.execute(text("""
             SELECT ID AS ayam_id, Tgl AS tanggal, Jmlh AS jumlah, Persen AS persen
             FROM telurpro
+            WHERE Tgl >= :start_date
+            AND Tgl <= :end_date
             ORDER BY Tgl
-        """)).fetchall()
+        """), {
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+        }).fetchall()
     except Exception as exc:
         session.rollback()
         return [], {
@@ -863,6 +892,16 @@ def _detect_house_anomalies(
                     recent_deaths >= max(previous_deaths * BIRD_HIGH_MULTIPLIER, previous_deaths + 10)
                 ) else "sedang"
                 pct_text = f"naik {increase_pct:.1f}%" if increase_pct is not None else "meningkat dari periode sebelumnya yang tercatat 0 ekor"
+                if prev_persen_avg is not None and recent_persen_avg is not None:
+                    persen_description = (
+                        f" Rata-rata Persen berubah dari {prev_persen_avg:.2f}% "
+                        f"menjadi {recent_persen_avg:.2f}%."
+                    )
+                else:
+                    persen_description = (
+                        " Data Persen tidak lengkap sehingga tidak digunakan "
+                        "sebagai pembanding."
+                    )
                 warnings.append({
                     "id": f"kematian-{house}-{recent_days[-1].isoformat()}",
                     "type": "kematian_per_kandang",
@@ -876,7 +915,13 @@ def _detect_house_anomalies(
                     "risk": risk,
                     "direction": "naik",
                     "baseline_days": len(previous_days),
-                    "description": f"Kandang {house}: kematian pada 7 tanggal pencatatan terbaru {int(recent_deaths)} ekor, dibandingkan {int(previous_deaths)} ekor pada 7 tanggal pencatatan sebelumnya ({pct_text}). Ayam sakit: {int(recent_sick)} ekor pada periode terbaru, sebelumnya {int(previous_sick)}.",
+                    "description": (
+                        f"Kandang {house}: rata-rata produksi turun dari "
+                        f"{previous_avg:.2f} menjadi {recent_avg:.2f} butir "
+                        f"per hari pencatatan, turun {drop_pct:.1f}% dibandingkan "
+                        f"7 tanggal pencatatan sebelumnya."
+                        f"{persen_description}"
+                    ),                    
                     "analysis": "Peningkatan kematian merupakan sinyal kejanggalan operasional, bukan diagnosis penyakit. Periksa penyebab kematian, gejala, pakan, air, ventilasi, suhu, dan perubahan populasi kandang.",
                     "recommendations": ["Periksa dan dokumentasikan ayam mati serta gejala sebelum mati.", "Periksa ayam sakit, konsumsi pakan dan air, suhu, serta ventilasi.", "Periksa catatan populasi kandang dan validasi jumlah kematian.", "Hubungi dokter hewan atau petugas kesehatan hewan jika kematian berlanjut atau terjadi mendadak."],
                     "scope": "Per kandang; relasi Ayamklr.ID = Ayam.ID = Ayam.Kandang.",
