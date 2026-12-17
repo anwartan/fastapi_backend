@@ -17,7 +17,7 @@ from app.model.farm.ai_manual_scan import FarmAIManualScan
 from app.model.farm.ai_warning_state import FarmAIWarningAck
 from app.services.farm.intelligence import build_farm_snapshot
 from app.services.farm.prediction import build_predictions
-from app.services.farm.scan_explainer import add_ai_explanations
+from app.services.farm.scan_explanasion import add_ai_explanations
 
 router = APIRouter()
 
