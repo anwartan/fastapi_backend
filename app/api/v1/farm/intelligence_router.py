@@ -918,10 +918,18 @@ def _detect_house_anomalies(
                     "description": (
                         f"Kandang {house}: rata-rata produksi turun dari "
                         f"{previous_avg:.2f} menjadi {recent_avg:.2f} butir "
-                        f"per hari pencatatan, turun {drop_pct:.1f}% dibandingkan "
-                        f"7 tanggal pencatatan sebelumnya."
-                        f"{persen_description}"
-                    ),                    
+                        f"per hari pencatatan, turun {drop_pct:.1f}%."
+                        + (
+                            f" Rata-rata Persen berubah dari "
+                            f"{prev_persen_avg:.2f}% menjadi "
+                            f"{recent_persen_avg:.2f}%."
+                            if prev_persen_avg is not None
+                            and recent_persen_avg is not None
+                            else
+                            " Data Telurpro.Persen tidak lengkap sehingga "
+                            "tidak digunakan sebagai pembanding."
+                        )
+                    ),                  
                     "analysis": "Peningkatan kematian merupakan sinyal kejanggalan operasional, bukan diagnosis penyakit. Periksa penyebab kematian, gejala, pakan, air, ventilasi, suhu, dan perubahan populasi kandang.",
                     "recommendations": ["Periksa dan dokumentasikan ayam mati serta gejala sebelum mati.", "Periksa ayam sakit, konsumsi pakan dan air, suhu, serta ventilasi.", "Periksa catatan populasi kandang dan validasi jumlah kematian.", "Hubungi dokter hewan atau petugas kesehatan hewan jika kematian berlanjut atau terjadi mendadak."],
                     "scope": "Per kandang; relasi Ayamklr.ID = Ayam.ID = Ayam.Kandang.",
