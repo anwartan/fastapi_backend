@@ -18,6 +18,7 @@ from app.model.farm.ai_warning_state import FarmAIWarningAck
 from app.services.farm.intelligence import build_farm_snapshot
 from app.services.farm.prediction import build_predictions
 from app.services.farm.scan_explanasion import add_ai_explanations
+from app.services.farm.learning import CHAT_RULES, apply_notes, load_notes
 
 router = APIRouter()
 
@@ -237,6 +238,13 @@ def chat(
         })
 
 
+    try:
+        notes = load_notes(session)
+    except Exception:
+        session.rollback()
+        logger.exception("Gagal membaca catatan lapangan")
+        notes = []
+
     # Lepaskan koneksi DB sebelum melakukan pencarian eksternal dan memanggil model AI.
     try:
         session.commit()
@@ -340,6 +348,8 @@ WARNING YANG DIPILIH:
 PENGETAHUAN YANG TELAH DISETUJUI:
 {json.dumps(knowledge, ensure_ascii=False, default=str)}
 
+{CHAT_RULES.format(today=datetime.now().strftime("%d-%m-%Y"), notes=json.dumps(notes, ensure_ascii=False))}
+
 HASIL RISET EKSTERNAL (gunakan hanya jika relevan; sumber dan tanggal wajib dipertahankan):
 {research_context}
 
@@ -411,6 +421,8 @@ ATURAN SUMBER EKSTERNAL:
         if not conversation or conversation.UserKey != user_key or conversation.IsArchived:
             raise RuntimeError("Percakapan tidak tersedia saat menyimpan jawaban.")
 
+        reply_text = apply_notes(session, reply_text, user_key)
+
         user_message = FarmAIMessage(
             ConversationID=conversation_id,
             UserKey=user_key,
@@ -457,8 +469,8 @@ ATURAN SUMBER EKSTERNAL:
         "external_research": external_research.get("sources", []),
         "research_status": external_research.get("status", "not_needed"),
         "learning_status": (
-            "Percakapan disimpan. Pengetahuan hanya bertambah setelah feedback "
-            "ditinjau dan disetujui admin."
+            "Fakta lapangan yang Anda tegaskan dicatat otomatis. Koreksi lewat "
+            "feedback tetap menunggu persetujuan admin."
         ),
     }
 
@@ -626,7 +638,12 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
         warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
 
     # AI hanya menjelaskan; dipanggil sekali per scan dan hasilnya ikut disimpan.
-    ai_status = add_ai_explanations(warnings)
+    try:
+        notes = load_notes(session)
+    except Exception:
+        session.rollback()
+        notes = []
+    ai_status = add_ai_explanations(warnings, notes)
 
     # Simpan juga hasil normal / data belum cukup agar histori scan lengkap.
     row = FarmAIManualScan(

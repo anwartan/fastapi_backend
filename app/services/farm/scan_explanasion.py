@@ -18,12 +18,13 @@ SYSTEM_PROMPT = (
     "pemeriksaan, maksimal 60 kata. Gunakan hanya fakta yang diberikan. Jangan "
     "mengubah atau mengarang angka. Jangan mendiagnosis penyakit dan jangan "
     "menyatakan sebab-akibat sebagai pasti. Jika faktor pakan sesuai standar atau "
-    "datanya belum cukup, jangan menyalahkan pakan. Balas HANYA objek JSON: "
+    "datanya belum cukup, jangan menyalahkan pakan. Ikuti catatan_lapangan: "
+    "jangan menyarankan hal yang sudah dikonfirmasi pengguna. Balas HANYA objek JSON: "
     'kunci = nama kandang, nilai = teks penjelasan.'
 )
 
 
-def add_ai_explanations(warnings: list[dict[str, Any]]) -> str:
+def add_ai_explanations(warnings: list[dict[str, Any]], notes: list[dict[str, Any]] | None = None) -> str:
     """Tambahkan penjelasan AI ke satu kartu per kandang (mengubah list di tempat).
 
     Return: "tidak_perlu", "berhasil", atau "gagal". Tidak pernah melempar error.
@@ -38,7 +39,13 @@ def add_ai_explanations(warnings: list[dict[str, Any]]) -> str:
 
     selected = list(houses)[:MAX_HOUSES]
     facts = {
-        house: [w.get("description") for w in houses[house]]
+        house: {
+            "temuan": [w.get("description") for w in houses[house]],
+            "catatan_lapangan": [
+                n["catatan"] for n in notes or []
+                if n["kandang"].casefold() in (house.casefold(), "semua")
+            ][:5],
+        }
         for house in selected
     }
 

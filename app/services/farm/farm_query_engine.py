@@ -389,7 +389,23 @@ def _compose_context(data: dict[str, list[Any]], houses: list[dict[str, Any]], s
             ),
         })
 
+    # Umur SEMUA kandang (ringkas) agar pertanyaan perbandingan seperti
+    # "kandang yang seumuran" tetap bisa dijawab saat satu kandang terpilih.
+    house_ages = []
+    for ayam in data["ayam"]:
+        mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
+        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
+        entry = _to_date(batch.TglMsk) if batch else None
+        house_ages.append({
+            "kandang": ayam.Kandang,
+            "tgl_masuk": entry.isoformat() if entry else None,
+            "umur_hari": (end - entry).days if entry else None,
+            "umur_minggu": (end - entry).days // 7 if entry else None,
+        })
+
     return {
+        "umur_semua_kandang": house_ages,
+        "aturan_seumuran": "Pakai umur_semua_kandang. Seumuran = selisih umur_hari paling banyak 7 hari. Sebutkan umur tiap kandang. Kandang tanpa tgl_masuk disebut belum diketahui.",
         "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()},
         "kandang_terpilih": selected,
         "daftar_kandang": houses,
@@ -530,4 +546,3 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
             "Telurpro.Persen adalah nilai persen dari kolom database, bukan hasil hitung ulang.",
         ],
     }
-    
