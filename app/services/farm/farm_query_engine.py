@@ -571,11 +571,15 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         if key in keep
     }
 
-    # Batasi panjang daftar agar prompt tidak membengkak,
-    # kecuali umur_semua_kandang agar perbandingan antar semua kandang tidak terpotong.
+    # Batasi panjang daftar agar total token tidak melewati limit provider (50.000).
+    # Saat banyak domain aktif (perbandingan/performa), gunakan batas lebih ketat.
+    row_limit = 35 if len(domains) >= 3 else 80
     for key, value in list(composed.items()):
-        if isinstance(value, list) and key not in {"benchmark_eksternal_isa_brown", "umur_semua_kandang"}:
-            composed[key] = value[:120]
+        if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
+            if key == "umur_semua_kandang":
+                composed[key] = value[:300]
+            else:
+                composed[key] = value[:row_limit]
 
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
