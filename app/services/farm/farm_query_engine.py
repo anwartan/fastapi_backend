@@ -5,7 +5,6 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from types import SimpleNamespace
 
-from sqlalchemy import or_
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
@@ -22,15 +21,11 @@ from app.model.farm.ketayammkn import KetAyamMkn
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
 from app.model.farm.standart import Standart
-from app.model.farm.standartpro import StandartPro
 from app.model.farm.telurpro import Telurpro
 
 CONTEXT_DAYS = 14
 MAX_ROWS = 5000
 
-# Benchmark eksternal ISA Brown (pullet/rearing), gram pakan per ekor per hari.
-# Diambil dari ISA Product Guide - alternative housing, tabel rearing 0-126 hari.
-# Ini pembanding eksternal, bukan pengganti standar internal tabel `standard`.
 ISA_BROWN_FEED_BENCHMARK = [
     {"week": 1, "day1": 0, "day2": 7, "min_g": 9, "max_g": 11},
     {"week": 2, "day1": 8, "day2": 14, "min_g": 17, "max_g": 19},
@@ -115,7 +110,6 @@ def _in_period(value: Any, start: date, end: date) -> bool:
 
 
 def _limit_per_house(rows: list[dict[str, Any]], per_house: int = 3) -> list[dict[str, Any]]:
-    """Ambil maksimal N baris terbaru per kandang agar tidak ada kandang yang terpotong."""
     counts: dict[str, int] = {}
     result: list[dict[str, Any]] = []
     for row in rows:
@@ -125,55 +119,6 @@ def _limit_per_house(rows: list[dict[str, Any]], per_house: int = 3) -> list[dic
             result.append(row)
             counts[k] = c + 1
     return result
-
-
-def _domain_selection(question: str) -> set[str]:
-    q = question.casefold()
-
-    # Jika bertanya perbandingan/performa keseluruhan, ambil semua domain utama
-    # agar data pakan, populasi terkini, dan kesehatan tidak hilang.
-    if any(x in q for x in (
-        "terbaik", "paling baik", "paling bagus", "performa",
-        "evaluasi", "keseluruhan", "banding", "bandingkan",
-        "ranking", "peringkat", "juara", "terburuk", "paling jelek",
-        "bagaimana kondisi", "ringkasan", "rekomendasi", "hari ini", "kemarin",
-        "semalam", "14 hari", "dua minggu", "semua data", "seluruh data",
-    )):
-        return {"ayam", "telur", "pakan", "referensi"}
-
-    domains = set()
-
-    # Populasi, ayam, kandang, kematian, vaksin, umur/seumuran
-    if any(x in q for x in (
-        "ayam", "kandang", "populasi", "anak ayam",
-        "mati", "kematian", "sakit", "jual",
-        "vaksin", "obat", "pengobatan", "medis", "perubahan", "jumlah ekor",
-        "seumuran", "umur", "usia",
-    )):
-        domains.add("ayam")
-
-    # Produksi telur
-    if any(x in q for x in (
-        "telur", "produksi", "butir", "papan",
-        "ikat", "persen", "persentase",
-    )):
-        domains.add("telur")
-
-    # Pakan
-    if any(x in q for x in (
-        "pakan", "makan", "makanan", "konsumsi",
-        "kg", "gram", "feed",
-    )):
-        domains.add("pakan")
-
-    # Data referensi
-    if any(x in q for x in (
-        "harga", "standar", "standard", "kapasitas",
-    )):
-        domains.add("referensi")
-
-    # Jangan otomatis mengirim seluruh domain untuk pertanyaan umum.
-    return domains or {"ayam"}
 
 
 def _house_directory(session: Session) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -219,21 +164,106 @@ def _latest_by_id(rows: list[Any], id_field: str, date_field: str) -> dict[str, 
     return {k: row for k, (_, row) in latest.items()}
 
 
+def _build_today_vs_yesterday_summary(
+    data: dict[str, list[Any]],
+    today: date,
+) -> dict[str, Any]:
+    """Ringkas perbandingan Hari Ini vs Kemarin untuk semua kategori."""
+    yesterday = today - timedelta(days=1)
+
+    def _by_day(rows: list[Any], date_field: str, value_fn) -> dict[date, list[Any]]:
+        out: dict[date, list[Any]] = {}
+        for r in rows:
+            dt = _to_date(getattr(r, date_field, None))
+            if dt in (today, yesterday):
+                out.setdefault(dt, []).append(value_fn(r))
+        return out
+
+    klr = _by_day(
+        data.get("ayamklr", []),
+        "Tgl",
+        lambda r: {
+            "mati": float(getattr(r, "mati", 0) or 0),
+            "sakit": float(getattr(r, "sakit", 0) or 0),
+            "jual": float(getattr(r, "jual", 0) or 0),
+        },
+    )
+    telur = _by_day(
+        data.get("telurpro", []),
+        "Tgl",
+        lambda r: float(getattr(r, "Jmlh", 0) or 0),
+    )
+    pakan = _by_day(
+        data.get("ayammkn", []),
+        "Tgl",
+        lambda r: float(getattr(r, "Jmlh", 0) or 0) + float(getattr(r, "Jmlh1", 0) or 0),
+    )
+    jenis_pakan = _by_day(
+        data.get("ketayammkn", []),
+        "Tgl",
+        lambda r: str(getattr(r, "Jenis", "") or "").strip(),
+    )
+    vaksin = _by_day(
+        data.get("ayamvaksin", []),
+        "Tgl",
+        lambda r: {
+            "vaksin": str(getattr(r, "Vaksin", "") or "").strip(),
+            "obat": str(getattr(r, "Obat", "") or "").strip(),
+            "ket": str(getattr(r, "KetUmum", "") or "").strip(),
+        },
+    )
+
+    def _sum_num(day_key: date, bucket: dict[date, list[float]]) -> float | None:
+        return round(sum(bucket[day_key]), 2) if day_key in bucket else None
+
+    return {
+        "tanggal_hari_ini": today.isoformat(),
+        "tanggal_kemarin": yesterday.isoformat(),
+        "kematian_sakit_jual": {
+            "hari_ini": {
+                "mati": sum(x["mati"] for x in klr.get(today, [])) if today in klr else None,
+                "sakit": sum(x["sakit"] for x in klr.get(today, [])) if today in klr else None,
+                "jual": sum(x["jual"] for x in klr.get(today, [])) if today in klr else None,
+            },
+            "kemarin": {
+                "mati": sum(x["mati"] for x in klr.get(yesterday, [])) if yesterday in klr else None,
+                "sakit": sum(x["sakit"] for x in klr.get(yesterday, [])) if yesterday in klr else None,
+                "jual": sum(x["jual"] for x in klr.get(yesterday, [])) if yesterday in klr else None,
+            },
+        },
+        "produksi_telur_butir": {
+            "hari_ini": _sum_num(today, telur),
+            "kemarin": _sum_num(yesterday, telur),
+        },
+        "pakan_ayam_dewasa_kg": {
+            "hari_ini": _sum_num(today, pakan),
+            "kemarin": _sum_num(yesterday, pakan),
+        },
+        "jenis_pakan": {
+            "hari_ini": sorted({x for x in jenis_pakan.get(today, []) if x}) if today in jenis_pakan else None,
+            "kemarin": sorted({x for x in jenis_pakan.get(yesterday, []) if x}) if yesterday in jenis_pakan else None,
+        },
+        "vaksin_dan_obat": {
+            "hari_ini": vaksin.get(today, None),
+            "kemarin": vaksin.get(yesterday, None),
+        },
+        "catatan": "Nilai null berarti TIDAK ADA CATATAN pada tanggal tersebut (jangan dianggap 0).",
+    }
+
+
 def _build_dataset(
     session: Session,
     start: date,
     end: date,
     domains: set[str],
 ) -> tuple[dict[str, list[Any]], dict[str, Any]]:
-
-    # Selalu sediakan semua key agar _compose_context tetap kompatibel.
     data: dict[str, list[Any]] = {
         name: [] for name in (
             "ayam", "ayammini", "mskanakayam",
             "ayamklr", "ayamvaksin", "telurpro",
             "perubahandataayam", "inpayamini",
             "inpharanakayam", "ketayammkn", "ayammkn",
-            "standard", "standardpro", "harga", "datakandang",
+            "standard", "harga", "datakandang",
         )
     }
     status: dict[str, Any] = {}
@@ -246,62 +276,44 @@ def _build_dataset(
 
     if "ayam" in domains:
         specs += [
-            ("ayamklr", select(Ayamklr.__table__)
-             .order_by(Ayamklr.Tgl.desc()).limit(1000)),
-            ("ayamvaksin", select(Ayamvaksin.__table__)
-             .order_by(Ayamvaksin.Tgl.desc()).limit(1000)),
-            ("perubahandataayam", select(PerubahanDataAyam.__table__)
-             .order_by(PerubahanDataAyam.Tgl.desc()).limit(1000)),
+            ("ayamklr", select(Ayamklr.__table__).order_by(Ayamklr.Tgl.desc()).limit(1000)),
+            ("ayamvaksin", select(Ayamvaksin.__table__).order_by(Ayamvaksin.Tgl.desc()).limit(1000)),
+            ("perubahandataayam", select(PerubahanDataAyam.__table__).order_by(PerubahanDataAyam.Tgl.desc()).limit(1000)),
         ]
 
     if "telur" in domains:
         specs += [
-            ("telurpro", select(Telurpro.__table__)
-             .order_by(Telurpro.Tgl.desc()).limit(1000)),
+            ("telurpro", select(Telurpro.__table__).order_by(Telurpro.Tgl.desc()).limit(1000)),
         ]
 
     if "pakan" in domains:
         specs += [
-            ("inpayamini", select(InpAyammini.__table__)
-             .order_by(InpAyammini.Tgl.desc()).limit(1000)),
-            ("inpharanakayam", select(InpHarAnakAyam.__table__)
-             .order_by(InpHarAnakAyam.Tgl.desc()).limit(1000)),
-            ("ketayammkn", select(KetAyamMkn.__table__)
-             .order_by(KetAyamMkn.Tgl.desc()).limit(1000)),
-            ("ayammkn", select(Ayammkn.__table__)
-             .order_by(Ayammkn.Tgl.desc()).limit(1000)),
+            ("inpayamini", select(InpAyammini.__table__).order_by(InpAyammini.Tgl.desc()).limit(1000)),
+            ("inpharanakayam", select(InpHarAnakAyam.__table__).order_by(InpHarAnakAyam.Tgl.desc()).limit(1000)),
+            ("ketayammkn", select(KetAyamMkn.__table__).order_by(KetAyamMkn.Tgl.desc()).limit(1000)),
+            ("ayammkn", select(Ayammkn.__table__).order_by(Ayammkn.Tgl.desc()).limit(1000)),
         ]
 
     if "referensi" in domains:
         specs += [
-            ("harga", select(Harga.__table__)
-             .order_by(Harga.Tgl.desc()).limit(200)),
+            ("harga", select(Harga.__table__).order_by(Harga.Tgl.desc()).limit(200)),
             ("datakandang", select(Datakandang.__table__).limit(200)),
         ]
 
-    # Standar pakan tetap dibaca bila pertanyaan menyangkut pakan.
-    # StandartPro tidak digunakan sebagai standar pakan.
     if "pakan" in domains or "referensi" in domains:
         specs += [
-            ("standard", select(Standart.__table__)
-             .order_by(Standart.Day1.asc()).limit(200)),
+            ("standard", select(Standart.__table__).order_by(Standart.Day1.asc()).limit(200)),
         ]
 
     for name, statement in specs:
         rows, state = _safe_query(session, name, statement)
-
         if state.get("status") == "ok":
-            # perubahandataayam TIDAK difilter 90 hari agar JmlhSkrg terbaru
-            # tetap terbaca walau perubahan terakhir diinput lebih dari 3 bulan lalu.
             if name in {
                 "ayamklr", "ayamvaksin", "telurpro",
                 "inpayamini", "inpharanakayam",
                 "ketayammkn", "ayammkn",
             }:
-                rows = [
-                    row for row in rows
-                    if _in_period(row.Tgl, start, end)
-                ]
+                rows = [row for row in rows if _in_period(row.Tgl, start, end)]
 
         data[name] = rows
         state["rows_in_period"] = len(rows)
@@ -316,7 +328,6 @@ def _compose_context(
     selected: dict[str, Any] | None,
     start: date,
     end: date,
-    domains: set[str],
 ) -> dict[str, Any]:
     ayam_by_id = {int(x.ID): x for x in data["ayam"] if x.ID is not None}
     mini_by_id = {int(x.ID): x for x in data["ayammini"] if x.ID is not None}
@@ -328,7 +339,6 @@ def _compose_context(
     mini_rows = [x for x in data["ayammini"] if int(x.ID or -1) in mini_ids]
     batch_ids = {int(x.ID_kcl) for x in mini_rows if x.ID_kcl is not None}
     batch_rows = [x for x in data["mskanakayam"] if int(x.ID or -1) in batch_ids]
-    house_batch_ids = batch_ids
 
     def in_scope_ayam(row: Any) -> bool:
         return getattr(row, "ID", None) in ayam_ids
@@ -337,15 +347,13 @@ def _compose_context(
     changes = [x for x in data["perubahandataayam"] if in_scope_ayam(x)]
     eggs = [x for x in data["telurpro"] if in_scope_ayam(x)]
     vaccines = [x for x in data["ayamvaksin"] if (
-        x.ID_Bsr in ayam_ids or x.ID_Mini in mini_ids or x.ID_Kcl in house_batch_ids
+        x.ID_Bsr in ayam_ids or x.ID_Mini in mini_ids or x.ID_Kcl in batch_ids
     )]
     feed_mini = [x for x in data["inpayamini"] if x.ID in mini_ids]
-    feed_chick = [x for x in data["inpharanakayam"] if x.ID in house_batch_ids]
+    feed_chick = [x for x in data["inpharanakayam"] if x.ID in batch_ids]
     food_notes = [x for x in data["ketayammkn"] if x.ID_ayam in ayam_ids]
     adult_feed = [x for x in data["ayammkn"] if str(x.ID).strip() in {str(v) for v in ayam_ids}]
 
-    # Population: latest JmlhSkrg per Ayam.ID, lalu kurangi Ayamklr (mati + sakit + jual)
-    # yang tanggalnya SETELAH tanggal catatan PerubahanDataAyam terbaru s.d. tanggal `end`.
     latest_change = _latest_by_id(changes, "ID", "Tgl")
     population = 0.0
     population_date = None
@@ -369,20 +377,14 @@ def _compose_context(
 
         population += max(0.0, base_pop - exits_after)
         total_exit_after_change += exits_after
-
         if change_dt and (population_date is None or change_dt > population_date):
             population_date = change_dt
 
-    # Standart (tabel `standard`) khusus standar makanan berdasarkan umur ayam.
-    # StandartPro tetap dibaca sebagai tabel terpisah dan tidak dipakai untuk pakan.
     food_standard_rows = sorted(
         data["standard"],
         key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
     )
-    standard_pro_rows = sorted(
-        data["standardpro"],
-        key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
-    )
+
     egg_rows = []
     for egg in eggs:
         ayam = ayam_by_id.get(int(egg.ID))
@@ -393,16 +395,17 @@ def _compose_context(
         age_days = (egg_date - masuk).days if egg_date and masuk else None
         butir = float(egg.Jmlh or 0)
         egg_rows.append({
-            "ID_ayam": egg.ID, "Kandang": ayam.Kandang if ayam else None,
-            "Indexing": ayam.Indexing if ayam else None, "Tgl": _json_value(egg.Tgl),
-            "Jmlh_butir": butir, "Jmlh_papan": round(butir / 30, 3),
-            "Jmlh_ikat": round(butir / 300, 3), "Persen": egg.Persen,
+            "ID_ayam": egg.ID,
+            "Kandang": ayam.Kandang if ayam else None,
+            "Indexing": ayam.Indexing if ayam else None,
+            "Tgl": _json_value(egg.Tgl),
+            "Jmlh_butir": butir,
+            "Jmlh_papan": round(butir / 30, 3),
+            "Jmlh_ikat": round(butir / 300, 3),
+            "Persen": egg.Persen,
             "umur_ayam_hari": age_days,
-            "catatan": "Standar makanan tidak digunakan untuk menilai persentase produksi telur.",
         })
 
-    # Data konsumsi pakan ayam dewasa: AyamMkn.ID -> Ayam.ID.
-    # Jmlh/Jmlh1 adalah kg; Jns1/Jmlh1 hanya diisi sebagai pakan kedua jika tersedia.
     adult_feed_rows = []
     for row in adult_feed:
         ayam = ayam_by_id.get(int(row.ID)) if str(row.ID).isdigit() else None
@@ -441,8 +444,6 @@ def _compose_context(
             ),
         })
 
-    # Umur SEMUA kandang lengkap dengan relasi ID_Mini & ID_kcl agar perbandingan
-    # "kandang yang seumuran" bisa dijawab untuk kandang mana pun.
     house_ages = []
     for ayam in data["ayam"]:
         mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
@@ -462,9 +463,7 @@ def _compose_context(
         "umur_semua_kandang": house_ages,
         "aturan_seumuran": (
             "Gunakan umur_semua_kandang (dihitung dari relasi Ayam.ID_Mini -> Ayammini.ID_kcl -> Mskanakayam.TglMsk). "
-            "Seumuran = selisih umur_hari paling banyak 7 hari. "
-            "Berlaku untuk semua kandang, sebutkan kandang yang dibandingkan beserta tgl_masuk dan umurnya. "
-            "Kandang tanpa tgl_masuk disebut belum diketahui."
+            "Seumuran = selisih umur_hari paling banyak 7 hari."
         ),
         "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()},
         "kandang_terpilih": selected,
@@ -475,7 +474,7 @@ def _compose_context(
             "tanggal_data_terbaru": population_date.isoformat() if population_date else None,
             "metode": (
                 "JmlhSkrg terbaru dari PerubahanDataAyam per Ayam.ID dikurangi total "
-                "Ayamklr (mati + sakit + jual) yang tanggalnya setelah tanggal perubahan tersebut sampai tanggal akhir periode."
+                "Ayamklr (mati + sakit + jual) yang tanggalnya setelah tanggal perubahan tersebut."
             ),
         },
         "data_ayam": [_row_dict(x, ("ID", "ID_Mini", "Kandang", "Indexing", "Jenisayam")) for x in selected_ayam],
@@ -490,7 +489,6 @@ def _compose_context(
         "catatan_jenis_pakan": [_row_dict(x, ("ID_ayam", "Tgl", "Jenis")) for x in food_notes],
         "pakan_ayam_dewasa": adult_feed_rows,
         "standar_makanan": [_row_dict(x, ("Day1", "Day2", "Makan1", "Makan2")) for x in food_standard_rows],
-        "standar_pro": [_row_dict(x, ("Day1", "Day2", "Pro1", "Pro2", "minggu")) for x in standard_pro_rows],
         "benchmark_eksternal_isa_brown": ISA_BROWN_FEED_BENCHMARK,
         "sumber_benchmark_isa_brown": ISA_BROWN_SOURCE,
         "harga": [_row_dict(x, ("Tgl", "Harga", "Ket", "Jenis")) for x in data["harga"]],
@@ -499,28 +497,20 @@ def _compose_context(
             "30_butir": "1 papan",
             "300_butir": "1 ikat",
             "10_papan": "1 ikat",
-            "rumus_papan": "butir / 30",
-            "rumus_ikat": "butir / 300",
-            "catatan": "Konversi hanya untuk penyajian; nilai asli Telurpro.Jmlh tetap dalam butir.",
         },
         "catatan_relasi": [
             "Ayammini.ID_kcl = Mskanakayam.ID; Ayam.ID_Mini = Ayammini.ID.",
-            "Telurpro.ID = Ayam.ID; Telurpro.Jmlh dalam butir dan Telurpro.Persen adalah persen yang dicatat database.",
+            "Telurpro.ID = Ayam.ID; Telurpro.Jmlh dalam butir dan Telurpro.Persen adalah persen database.",
             "Ayamvaksin.ID_Kcl = Mskanakayam.ID; Ayamvaksin.ID_Mini = Ayammini.ID; Ayamvaksin.ID_Bsr = Ayam.ID.",
             "Ayamklr.ID = Ayam.ID; mati, sakit, jual dibaca terpisah.",
-            "InpAyammini.ID = Ayammini.ID; JmlhMkn adalah pemakaian kg, JmlhJual jumlah dijual, JmlhKlr jumlah mati dan JmlhJual jumlah dijual.",
-            "InpHarAnakAyam.ID = Mskanakayam.ID; Makanan kg dan Mati ekor.",
             "AyamMkn.ID = Ayam.ID; Jmlh kg adalah pakan utama; Jns1 dan Jmlh1 kg adalah pakan kedua bila terisi.",
             "Standart.Day1-Day2 adalah rentang umur hari; Makan1 dan Makan2 adalah standar makanan gram/ekor/hari.",
-            "Standart.Day1-Day2 adalah rentang umur hari dari Mskanakayam.TglMsk; Makan1 dan Makan2 adalah standar pakan gram/ekor/hari. StandartPro adalah tabel terpisah dan tidak dipakai sebagai standar makanan maupun standar persentase telur.",
-            "AyamMkn.ID dicocokkan dengan Ayam.ID; Jmlh dan Jmlh1 adalah jumlah pakan dalam kg; Jns1/Jmlh1 adalah pakan kedua jika tersedia.",
             "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis jenis pakan.",
         ],
         "scope_tabel": [
             "Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini",
             "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "Standart",
-            "StandartPro", "AyamMkn", "KetAyamMkn", "Harga",
-            "Datakandang", "PerubahanDataAyam",
+            "AyamMkn", "KetAyamMkn", "Harga", "Datakandang", "PerubahanDataAyam",
         ],
     }
 
@@ -534,7 +524,9 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
     start = today - timedelta(days=days - 1)
     houses, directory_status = _house_directory(session)
     selected = _find_house(question, houses)
-    domains = _domain_selection(question)
+
+    # Selalu ambil semua domain agar pakan, vaksin, obat, telur, dan kematian tidak pernah terlewat
+    domains = {"ayam", "telur", "pakan", "referensi"}
 
     data, statuses = _build_dataset(
         session=session,
@@ -543,89 +535,16 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         domains=domains,
     )
 
-    composed = _compose_context(
-        data, houses, selected, start, today, domains
-    )
+    composed = _compose_context(data, houses, selected, start, today)
 
-    # Pertahankan hanya bagian yang relevan dengan pertanyaan.
-    allowed_fields = {
-        "ayam": {
-            "daftar_kandang",
-            "kandang_terpilih",
-            "umur_semua_kandang",
-            "aturan_seumuran",
-            "data_ayam",
-            "data_ayammini",
-            "data_masukanakayam",
-            "populasi_terkini",
-            "ayam_keluar",
-            "perubahan_data_ayam",
-            "vaksin",
-            "catatan_relasi",
-        },
-        "telur": {
-            "daftar_kandang",
-            "kandang_terpilih",
-            "umur_semua_kandang",
-            "aturan_seumuran",
-            "data_ayam",
-            "data_ayammini",
-            "data_masukanakayam",
-            "produksi_telur",
-            "konversi_telur",
-            "catatan_relasi",
-        },
-        "pakan": {
-            "daftar_kandang",
-            "kandang_terpilih",
-            "umur_semua_kandang",
-            "aturan_seumuran",
-            "data_ayam",
-            "data_ayammini",
-            "data_masukanakayam",
-            "pakan_ayammini",
-            "pakan_anak_ayam",
-            "catatan_jenis_pakan",
-            "pakan_ayam_dewasa",
-            "standar_makanan",
-            "benchmark_eksternal_isa_brown",
-            "sumber_benchmark_isa_brown",
-            "catatan_relasi",
-        },
-        "referensi": {
-            "daftar_kandang",
-            "kandang_terpilih",
-            "umur_semua_kandang",
-            "aturan_seumuran",
-            "data_kandang",
-            "harga",
-            "standar_makanan",
-            "catatan_relasi",
-        },
-    }
-
-    keep = set()
-    for domain in domains:
-        keep.update(allowed_fields.get(domain, set()))
-
-    composed = {
-        key: value
-        for key, value in composed.items()
-        if key in keep
-    }
-
-    # Batasi panjang daftar secara proporsional agar total token tetap di bawah limit provider (50.000).
-    # Untuk produksi_telur & pakan_ayam_dewasa saat banyak domain aktif, ambil N hari terbaru PER KANDANG.
-    default_limit = 30 if len(domains) >= 3 else 60
+    # Batasi panjang list agar tetap aman di bawah token limit provider
+    default_limit = 30
     for key, value in list(composed.items()):
         if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
             if key == "umur_semua_kandang":
                 composed[key] = value[:300]
             elif key in {"produksi_telur", "pakan_ayam_dewasa"}:
-                if len(domains) >= 3:
-                    composed[key] = _limit_per_house(value, per_house=3)
-                else:
-                    composed[key] = value[:120]
+                composed[key] = _limit_per_house(value, per_house=3)
             else:
                 composed[key] = value[:default_limit]
 
@@ -635,25 +554,16 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         "question": question.strip(),
         "period": {"start": start.isoformat(), "end": today.isoformat(), "days": days},
         "selected_domains": sorted(domains),
+        "selected_kandang": selected,
+        "perbandingan_hari_ini_vs_kemarin": _build_today_vs_yesterday_summary(data, today),
         "data": composed,
         "source_status": {"directory": directory_status, **statuses},
         "analysis_guidance": {
             "fourteen_day_context": days == 14,
             "instruction": (
-                "Gunakan histori 14 hari sebagai konteks tren. Setelah itu bandingkan tanggal hari ini dengan tanggal kemarin per kategori secara terpisah. "
-                "Jangan mengganti tanggal yang tidak memiliki catatan dengan nol; tandai tidak tercatat. "
-                "Populasi memakai JmlhSkrg terbaru per Ayam.ID dikurangi total Ayamklr (mati + sakit + jual) "
-                "yang tanggalnya setelah tanggal perubahan tersebut sampai tanggal akhir periode. "
-                "Produksi menggunakan Telurpro.Persen apa adanya tanpa membandingkan ke standar makanan. "
-                "Umur dihitung dari Mskanakayam.TglMsk; standar pakan memakai Standart.Day1-Day2, Makan1 dan Makan2. "
-                "Untuk pertanyaan kandang seumuran, selalu gunakan umur_semua_kandang."
+                "Gunakan histori 14 hari sebagai konteks tren, lalu bandingkan Hari Ini vs Kemarin "
+                "dari `perbandingan_hari_ini_vs_kemarin` untuk semua kategori (produksi, kematian, sakit, "
+                "pakan, jenis pakan, vaksin, dan obat). Jangan menganggap nilai null sebagai nol."
             ),
         },
-        "data_quality_rules": [
-            "Hanya tabel yang tercantum pada scope_tabel yang digunakan.",
-            "Jangan menganggap data gagal dibaca sebagai nol.",
-            "Jangan mencampur satuan kg dengan ekor.",
-            "Telurpro.Jmlh adalah butir; 30 butir = 1 papan; 300 butir = 1 ikat.",
-            "Telurpro.Persen adalah nilai persen dari kolom database, bukan hasil hitung ulang.",
-        ],
     }

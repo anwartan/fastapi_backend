@@ -43,19 +43,29 @@ class ReviewRequest(BaseModel):
     category: str = Field(default="operasional", max_length=100)
 
 
+class ContextPreviewRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    days: int = Field(default=14, ge=1, le=90)
+
+
 def _user_key(user: dict) -> str:
     return str(user.get("Username") or user.get("IDMember") or user.get("User") or "")
 
 
 def _is_admin(user: dict) -> bool:
-    return str(user.get("User") or "").strip().lower() == "admin" or str(user.get("Tingkat") or "").strip().lower() in {"admin", "spv"}
+    return (
+        str(user.get("User") or "").strip().lower() == "admin"
+        or str(user.get("Tingkat") or "").strip().lower() in {"admin", "spv"}
+    )
 
 
 def _knowledge_for_question(session: Session, question: str, user_key: str) -> list[str]:
-    # Knowledge lama hanya boleh dibaca pemiliknya; data legacy tanpa pemilik tidak diekspos.
-    rows = session.exec(select(FarmAIKnowledge).where(
-        FarmAIKnowledge.Status == "active", FarmAIKnowledge.CreatedBy == user_key
-    ).order_by(FarmAIKnowledge.UpdatedAt.desc()).limit(100)).all()
+    rows = session.exec(
+        select(FarmAIKnowledge)
+        .where(FarmAIKnowledge.Status == "active", FarmAIKnowledge.CreatedBy == user_key)
+        .order_by(FarmAIKnowledge.UpdatedAt.desc())
+        .limit(100)
+    ).all()
     words = {w for w in re.findall(r"[a-zA-Z0-9_]+", question.lower()) if len(w) >= 4}
     scored = []
     for row in rows:
@@ -67,12 +77,6 @@ def _knowledge_for_question(session: Session, question: str, user_key: str) -> l
     private_items = [f"[Pengetahuan pribadi] {row.Title}: {row.Content[:1000]}" for _, row in scored[:2]]
     global_items = global_knowledge_for_question(session, question, limit=3)
     return (global_items + private_items)[:5]
-
-
-
-class ContextPreviewRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=4000)
-    days: int = Field(default=14, ge=1, le=90)
 
 
 @router.post("/context/preview")
@@ -117,11 +121,7 @@ def chat(
     request_start = time.perf_counter()
     logger.info("[FARM AI CHAT] Request dimulai")
     _require_farm_ai_level(current_user)
-    if len(request.message.strip()) > 6000:
-        raise HTTPException(
-            status_code=413,
-            detail="Pertanyaan terlalu panjang. Silakan ringkas pertanyaan Anda.",
-        )
+
     user_key = _user_key(current_user)
     if not user_key:
         raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
@@ -147,8 +147,6 @@ def chat(
 
     conversation_id = int(conversation.ID)
 
-    # Ambil ulang konteks langsung dari DB setiap pesan. Riwayat chat tidak dipakai
-    # sebagai sumber angka operasional.
     try:
         from app.services.farm.farm_query_engine import build_question_context
 
@@ -161,7 +159,6 @@ def chat(
             "[FARM AI CHAT] Context selesai: %.2f detik",
             time.perf_counter() - request_start,
         )
-        
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -177,6 +174,7 @@ def chat(
         try:
             weekly_rows = session.exec(
                 select(FarmAIManualScan)
+                .where(FarmAIManualScan.UserKey == user_key)
                 .order_by(FarmAIManualScan.ScannedAt.desc())
                 .limit(20)
             ).all()
@@ -202,7 +200,6 @@ def chat(
             logger.exception("Gagal membaca warning terkait chat")
             raise HTTPException(status_code=500, detail="Gagal membaca detail warning.")
 
-  
     history_rows = session.exec(
         select(FarmAIMessage)
         .where(
@@ -212,8 +209,6 @@ def chat(
         .order_by(FarmAIMessage.CreatedAt.desc())
         .limit(6)
     ).all()
-
-    # Kembalikan ke urutan kronologis.
     history = list(reversed(history_rows))
 
     logger.info(
@@ -221,29 +216,21 @@ def chat(
         time.perf_counter() - request_start,
     )
     try:
-        knowledge = _knowledge_for_question(
-            session,
-            request.message,
-            user_key,
-        )
+        knowledge = _knowledge_for_question(session, request.message, user_key)
         knowledge = knowledge[:3] if isinstance(knowledge, list) else []
     except Exception:
         session.rollback()
         logger.exception("Gagal membaca pengetahuan Farm AI")
         knowledge = []
-    # Salin history menjadi plain dict sebelum commit karena commit dapat expire ORM objects.
-   
-    history_payload = []
 
+    history_payload = []
     for item in history:
         if item.Role not in ("user", "assistant") or not item.Content:
             continue
-
         history_payload.append({
             "role": item.Role,
             "content": str(item.Content)[:1500],
         })
-
 
     try:
         notes = load_notes(session, user_key)
@@ -252,7 +239,6 @@ def chat(
         logger.exception("Gagal membaca catatan lapangan")
         notes = []
 
-    # Lepaskan koneksi DB sebelum melakukan pencarian eksternal dan memanggil model AI.
     try:
         session.commit()
     except Exception:
@@ -260,10 +246,6 @@ def chat(
         logger.exception("Gagal menutup transaksi sebelum riset eksternal")
         raise HTTPException(status_code=503, detail="Koneksi database Farm bermasalah. Silakan coba kembali.")
 
-    # Riset eksternal hanya dijalankan untuk pertanyaan yang membutuhkan pengetahuan
-    # umum/ilmiah/veteriner. Pertanyaan operasional murni tetap mengutamakan DB Farm.
-    # Riset eksternal menghabiskan waktu dan token. Jalankan hanya untuk pertanyaan
-    # yang jelas meminta pengetahuan umum/ilmiah/veteriner, bukan hitung data DB.
     research_terms = (
         "penyakit", "gejala", "virus", "bakteri", "vaksin apa", "rekomendasi vaksin",
         "jurnal", "penelitian", "referensi", "standar internasional", "usda", "aviagen",
@@ -276,10 +258,12 @@ def chat(
     else:
         external_research = {"status": "not_needed", "sources": []}
         research_context = "Tidak diperlukan untuk pertanyaan operasional ini."
+
     logger.info(
         "[FARM AI CHAT] Research selesai: %.2f detik",
         time.perf_counter() - request_start,
     )
+
     system_prompt = f"""
 Kamu adalah Ternak AI Intelligence, analis operasional peternakan ayam.
 Jawab dalam Bahasa Indonesia yang jelas, teliti, profesional, dan mudah dipahami.
@@ -293,62 +277,47 @@ ATURAN KERJA WAJIB:
 5. Bedakan FAKTA DATABASE, PERHITUNGAN, INDIKASI, HIPOTESIS, dan REKOMENDASI.
 6. Sebutkan tanggal/periode data. Untuk data populasi dari PerubahanDataAyam, WAJIB
    gunakan JmlhSkrg sebagai jumlah setelah perubahan/jumlah terkini pada catatan tersebut;
-   JANGAN memakai JmlhAwal sebagai populasi terkini. JmlhAwal hanya dipakai sebagai
-   pembanding sebelum perubahan. Selisih perubahan = JmlhSkrg - JmlhAwal. Pilih catatan
-   terbaru yang valid dan jangan menjumlahkan riwayat tanggal yang berbeda.
+   JANGAN memakai JmlhAwal sebagai populasi terkini. Selisih perubahan = JmlhSkrg - JmlhAwal.
+   Pilih catatan terbaru yang valid dan jangan menjumlahkan riwayat tanggal yang berbeda.
 7. Jangan menganggap data telur gudang sebagai data satu kandang. Ikuti catatan scope sumber.
 8. Relasi TempLangsirMkn.Kandang ke Ayam.Indexing masih berupa pencocokan nilai/index,
    bukan foreign key yang dideklarasikan. Jelaskan batasan ini jika relevan.
 9. Jika pengguna bertanya tentang satu kandang, fokus pada kandang yang terpilih dan jangan
    mencampur angka kandang lain. KECUALI untuk pertanyaan perbandingan (seperti mencari
-   kandang yang seumuran): gunakan `data.umur_semua_kandang` dan `data.aturan_seumuran`
-   untuk membandingkan semua kandang.
+   kandang yang seumuran): gunakan `data.umur_semua_kandang` dan `data.aturan_seumuran`.
 10. Jika nama kandang tidak cocok dengan daftar kandang, jangan menebak. Minta nama kandang
     persis atau jelaskan bahwa kandang belum ditemukan.
-11. Jangan menghitung saldo telur gudang dari masuk dikurangi keluar jika komponen pembelian,
-    telur pecah, retur, dan penyesuaian lainnya belum lengkap. Gunakan catatan Telursisa
-    sebagai saldo tercatat dan jelaskan keterbatasannya.
-12. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
-13. Gunakan histori 14 hari sebagai konteks tren, lalu bandingkan data hari ini dengan kemarin secara terpisah untuk pakan, pengobatan, vaksin, jenis makanan, produksi, kematian, dan indikator lain yang tersedia.
-14. Jangan menganggap tanggal tanpa pencatatan sebagai nol atau menyimpulkan aktivitas tidak dilakukan hanya karena tidak ada catatan.
-15. Pisahkan fakta database, hasil hitung, indikasi, hipotesis, dan rekomendasi. Jangan menyatakan sebab-akibat tanpa bukti.
-    Jangan menyimpulkan hanya dari catatan terbaru. Kelompokkan data yang tersedia
-    per bulan, bandingkan jumlah/total/rata-rata sesuai makna kolom, tunjukkan
-    perubahan antarbulan dan tanggal data terakhir.
-
-    Untuk populasi, gunakan catatan JmlhSkrg terbaru yang valid per periode/kandang;
-    jangan menjumlahkan snapshot populasi.
-
-    Jika histori kurang dari 3 bulan, sebutkan rentang aktual yang tersedia.
-    Jangan membuat data atau periode yang tidak tersedia.
-14. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan
-    petugas kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
+11. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
+12. Gunakan histori 14 hari sebagai konteks tren, lalu bandingkan data hari ini dengan kemarin secara terpisah untuk pakan, pengobatan, vaksin, jenis makanan, produksi, kematian, dan indikator lain yang tersedia.
+13. Jangan menganggap tanggal tanpa pencatatan sebagai nol atau menyimpulkan aktivitas tidak dilakukan hanya karena tidak ada catatan.
+14. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan petugas kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
 15. Standar makanan hanya berasal dari tabel `standard` melalui class Python `Standart`.
-    Day1-Day2 adalah rentang umur ayam dalam hari; Makan1 dan Makan2 adalah standar
-    gram pakan per ekor per hari. Jangan memakai tabel `standardpro` atau kolom Pro1/Pro2
-    sebagai standar makanan.
+    Day1-Day2 adalah rentang umur ayam dalam hari; Makan1 dan Makan2 adalah standar gram pakan per ekor per hari. Jangan memakai tabel `standardpro` atau kolom Pro1/Pro2 sebagai standar makanan.
 16. Data pakan ayam dewasa berasal dari `ayammkn`: cocokkan AyamMkn.ID dengan Ayam.ID.
-    Jmlh adalah jumlah pakan utama dalam kg. Jika Jns1 dan Jmlh1 tersedia, baca sebagai
-    jenis pakan kedua dan jumlah pakan kedua dalam kg; jangan gabungkan tanpa menjelaskan.
+    Jmlh adalah jumlah pakan utama dalam kg. Jika Jns1 dan Jmlh1 tersedia, baca sebagai jenis pakan kedua dan jumlah pakan kedua dalam kg; jangan gabungkan tanpa menjelaskan.
 17. Benchmark ISA Brown adalah referensi eksternal untuk ayam yang jenisnya memang ISA Brown.
     Tampilkan terpisah dari standar internal `standard`, sebutkan rentang umur dan sumbernya.
-    Jangan menerapkan benchmark ISA Brown pada strain ayam lain atau menganggapnya sebagai
-    hasil aktual kandang.
 
-FORMAT JAWABAN WAJIB (Markdown yang rapi dan mudah dibaca):
-- Mulai dengan ringkasan jawaban langsung dalam 1-3 kalimat, jangan membuka dengan
-  pengulangan pertanyaan pengguna.
-- Sesuaikan panjang jawaban: pertanyaan sederhana maksimal 3-5 kalimat; analisis kompleks gunakan tabel dan saran tindakan.
-- Jangan menampilkan semua data mentah. Pilih indikator yang benar-benar menjawab pertanyaan.
-- Jika ada 2 atau lebih angka/indikator yang dibandingkan, WAJIB buat tabel Markdown.
-  Gunakan header tabel yang jelas, satuan pada nama kolom, dan angka yang konsisten.
-- Untuk analisis kandang, gunakan tabel ringkasan: Indikator | Nilai | Tanggal/Periode | Sumber/Status.
-- Untuk tren, gunakan tabel: Periode | Nilai | Perubahan | Catatan. Jangan membuat baris tanggal yang tidak ada di sumber.
-- Setelah tabel, berikan bagian **Analisis**, **Kesimpulan**, dan **Saran pemeriksaan** bila relevan.
-- Bila sumber data tidak lengkap, tampilkan statusnya (mis. data belum tersedia / belum cukup), jangan mengisi dengan nol.
-- Tampilkan angka beserta satuan dan tanggal. Jelaskan rumus jika menghitung persentase/rata-rata.
-- Gunakan tabel sederhana, maksimal 5 kolom. Hindari tabel jika hanya ada satu fakta sederhana.
-- Jangan menampilkan dump JSON mentah, kode, atau karakter Markdown yang tidak ter-render.
+FORMAT JAWABAN WAJIB (Markdown yang rapi dan langsung ke inti):
+- Buka dengan 1-2 kalimat kesimpulan utama (apakah kondisi secara umum membaik, stabil, atau ada penurunan/anomali yang perlu dicek).
+- Jika pertanyaan menyangkut kondisi kandang/operasional/evaluasi, WAJIB tampilkan 2 bagian ini secara berurutan:
+
+  ### 1. Perbandingan Hari Ini vs Kemarin
+  Gunakan `perbandingan_hari_ini_vs_kemarin` dari konteks database. Buat tabel Markdown dengan kolom:
+  | Kategori | Kemarin (Tgl) | Hari Ini (Tgl) | Perubahan / Status |
+  Wajib mencakup semua kategori berikut (jangan ada yang dilewati):
+  - Produksi telur (butir & %)
+  - Kematian & ayam sakit (ekor)
+  - Pakan ayam dewasa (kg)
+  - Jenis pakan yang diberikan
+  - Vaksin & obat yang dicatat
+  Jika nilainya `null`, tulis **Tidak tercatat** (JANGAN ditulis 0).
+
+  ### 2. Konteks Tren 2 Minggu (14 Hari)
+  Ringkas tren 14 hari terakhir sebagai pembanding (apakah hari ini sedang membaik setelah semalam turun, atau memang sedang tren turun/naik terus).
+
+- Tutup dengan **Kesimpulan & Saran Tindakan** dalam 2-4 poin singkat yang praktis dan langsung bisa dilakukan di kandang.
+- Jangan menampilkan dump JSON mentah. Jangan menulis ulang pertanyaan pengguna.
 
 KONTEKS DATABASE FARM (LIVE):
 {json.dumps(farm_context, ensure_ascii=False, default=str)}
@@ -366,10 +335,9 @@ HASIL RISET EKSTERNAL (gunakan hanya jika relevan; sumber dan tanggal wajib dipe
 
 ATURAN SUMBER EKSTERNAL:
 - Bedakan sumber ilmiah peer-reviewed, lembaga resmi, manual veteriner, dan situs umum.
-- Jangan menyatakan sumber sebagai jurnal peer-reviewed jika bukan jurnal.
 - Cantumkan sitasi [S1], [S2], dan seterusnya pada klaim yang didukung.
 - Jangan membuat judul, penulis, tanggal, DOI, hasil penelitian, atau URL yang tidak tersedia.
-- Jika hasil riset tidak tersedia, katakan pencarian eksternal gagal/tidak menemukan sumber; jangan berpura-pura telah menelusuri.
+- Jika hasil riset tidak tersedia, katakan pencarian eksternal gagal/tidak menemukan sumber.
 - Untuk penyakit hewan, jangan mendiagnosis; jelaskan diagnosis banding dan perlunya dokter hewan/lab.
 """.strip()
 
@@ -382,13 +350,11 @@ ATURAN SUMBER EKSTERNAL:
         reply, usage, model = ask_farm_ai(messages)
         logger.info(
             "[FARM AI CHAT] Provider selesai: %.2f detik",
-            time.perf_counter() - request_start
+            time.perf_counter() - request_start,
         )
         if not reply or not str(reply).strip():
             raise RuntimeError("Model AI mengembalikan jawaban kosong.")
         reply_text = str(reply).strip()
-        # Simpan referensi juga di isi pesan agar sumber tetap terlihat saat
-        # percakapan dibuka kembali dari riwayat (bukan hanya pada respons live).
         research_sources = external_research.get("sources", [])
         if research_sources and "Referensi yang digunakan" not in reply_text:
             reference_lines = ["\n\n### Referensi yang digunakan"]
@@ -406,28 +372,18 @@ ATURAN SUMBER EKSTERNAL:
             reply_text += "\n".join(reference_lines)
     except Exception as exc:
         session.rollback()
-
         error_message = str(exc)
-
         logger.exception("Provider Farm AI gagal")
 
         if "Konteks Farm AI masih terlalu besar" in error_message:
-            raise HTTPException(
-                status_code=413,
-                detail=error_message,
-            ) from exc
+            raise HTTPException(status_code=413, detail=error_message) from exc
 
         raise HTTPException(
             status_code=502,
-            detail=(
-                f"Gagal menghubungi layanan AI Farm: "
-                f"{type(exc).__name__}: {error_message[:400]}"
-            ),
+            detail=f"Gagal menghubungi layanan AI Farm: {type(exc).__name__}: {error_message[:400]}",
         ) from exc
 
     try:
-        # Ambil ulang conversation setelah transaksi baca ditutup; jangan memakai
-        # objek ORM lama yang mungkin sudah expired.
         conversation = session.get(FarmAIConversation, conversation_id)
         if not conversation or conversation.UserKey != user_key or conversation.IsArchived:
             raise RuntimeError("Percakapan tidak tersedia saat menyimpan jawaban.")
@@ -476,6 +432,7 @@ ATURAN SUMBER EKSTERNAL:
         "usage": usage or {},
         "context_generated_at": farm_context.get("generated_at"),
         "selected_kandang": farm_context.get("selected_kandang"),
+        "perbandingan_hari_ini_vs_kemarin": farm_context.get("perbandingan_hari_ini_vs_kemarin"),
         "sources_checked": source_status,
         "external_research": external_research.get("sources", []),
         "research_status": external_research.get("status", "not_needed"),
@@ -484,7 +441,6 @@ ATURAN SUMBER EKSTERNAL:
             "feedback tetap menunggu persetujuan admin."
         ),
     }
-
 
 
 @router.delete("/conversations")
@@ -549,29 +505,62 @@ def delete_conversation(
 def conversations(session: SessionDB1, current_user=Depends(get_current_user_farm)):
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
-    rows = session.exec(select(FarmAIConversation).where(FarmAIConversation.UserKey == user_key, FarmAIConversation.IsArchived == False).order_by(FarmAIConversation.UpdatedAt.desc()).limit(100)).all()
+    rows = session.exec(
+        select(FarmAIConversation)
+        .where(FarmAIConversation.UserKey == user_key, FarmAIConversation.IsArchived == False)
+        .order_by(FarmAIConversation.UpdatedAt.desc())
+        .limit(100)
+    ).all()
     return {"total": len(rows), "data": rows}
 
 
 @router.get("/conversations/{conversation_id}/messages")
-def conversation_messages(conversation_id: int, session: SessionDB1, current_user=Depends(get_current_user_farm)):
+def conversation_messages(
+    conversation_id: int,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
-    conversation = session.exec(select(FarmAIConversation).where(FarmAIConversation.ID == conversation_id, FarmAIConversation.UserKey == user_key)).first()
+    conversation = session.exec(
+        select(FarmAIConversation).where(
+            FarmAIConversation.ID == conversation_id,
+            FarmAIConversation.UserKey == user_key,
+        )
+    ).first()
     if not conversation:
         raise HTTPException(404, "Percakapan tidak ditemukan.")
-    rows = session.exec(select(FarmAIMessage).where(FarmAIMessage.ConversationID == conversation_id, FarmAIMessage.UserKey == user_key).order_by(FarmAIMessage.CreatedAt.asc())).all()
+    rows = session.exec(
+        select(FarmAIMessage)
+        .where(FarmAIMessage.ConversationID == conversation_id, FarmAIMessage.UserKey == user_key)
+        .order_by(FarmAIMessage.CreatedAt.asc())
+    ).all()
     return {"conversation_id": conversation_id, "data": rows}
 
 
 @router.post("/feedback")
-def feedback(request: FeedbackRequest, session: SessionDB1, current_user=Depends(get_current_user_farm)):
+def feedback(
+    request: FeedbackRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
-    message = session.exec(select(FarmAIMessage).where(FarmAIMessage.ID == request.message_id, FarmAIMessage.UserKey == user_key, FarmAIMessage.Role == "assistant")).first()
+    message = session.exec(
+        select(FarmAIMessage).where(
+            FarmAIMessage.ID == request.message_id,
+            FarmAIMessage.UserKey == user_key,
+            FarmAIMessage.Role == "assistant",
+        )
+    ).first()
     if not message:
         raise HTTPException(404, "Jawaban AI tidak ditemukan.")
-    existing = session.exec(select(FarmAIFeedback).where(FarmAIFeedback.MessageID == request.message_id, FarmAIFeedback.UserKey == user_key)).first()
+    existing = session.exec(
+        select(FarmAIFeedback).where(
+            FarmAIFeedback.MessageID == request.message_id,
+            FarmAIFeedback.UserKey == user_key,
+        )
+    ).first()
     if existing:
         existing.Rating = request.rating
         existing.IsCorrect = request.is_correct
@@ -580,18 +569,19 @@ def feedback(request: FeedbackRequest, session: SessionDB1, current_user=Depends
         existing.Status = "auto_processed"
         existing.ReviewedBy = None
         session.add(existing)
-        feedback_row = existing
     else:
         feedback_row = FarmAIFeedback(
-            MessageID=request.message_id, UserKey=user_key, Rating=request.rating,
-            IsCorrect=request.is_correct, Correction=request.correction,
-            Comment=request.comment, Status="auto_processed",
+            MessageID=request.message_id,
+            UserKey=user_key,
+            Rating=request.rating,
+            IsCorrect=request.is_correct,
+            Correction=request.correction,
+            Comment=request.comment,
+            Status="auto_processed",
         )
         session.add(feedback_row)
     session.flush()
     global_result = {"status": "not_eligible"}
-    # Only explicit corrections to an incorrect answer can contribute. The global
-    # service rejects personal/operational details and requires 2 distinct accounts.
     if not request.is_correct and request.correction and request.correction.strip():
         global_result = contribute_global_learning(
             session, user_key=user_key, correction=request.correction, category="operasional"
@@ -609,7 +599,12 @@ def pending_feedback(session: SessionDB1, current_user=Depends(get_current_user_
     _require_farm_ai_level(current_user)
     if not _is_admin(current_user) and str(current_user.get("Tingkat")) != "1":
         raise HTTPException(403, "Hanya admin yang dapat melihat review.")
-    rows = session.exec(select(FarmAIFeedback).where(FarmAIFeedback.Status == "pending").order_by(FarmAIFeedback.CreatedAt.desc()).limit(200)).all()
+    rows = session.exec(
+        select(FarmAIFeedback)
+        .where(FarmAIFeedback.Status == "pending")
+        .order_by(FarmAIFeedback.CreatedAt.desc())
+        .limit(200)
+    ).all()
     result = []
     for row in rows:
         message = session.get(FarmAIMessage, row.MessageID)
@@ -618,7 +613,12 @@ def pending_feedback(session: SessionDB1, current_user=Depends(get_current_user_
 
 
 @router.post("/feedback/{feedback_id}/review")
-def review_feedback(feedback_id: int, request: ReviewRequest, session: SessionDB1, current_user=Depends(get_current_user_farm)):
+def review_feedback(
+    feedback_id: int,
+    request: ReviewRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
     _require_farm_ai_level(current_user)
     if not _is_admin(current_user) and str(current_user.get("Tingkat")) != "1":
         raise HTTPException(403, "Hanya admin yang dapat menyetujui pengetahuan AI.")
@@ -635,7 +635,8 @@ def review_feedback(feedback_id: int, request: ReviewRequest, session: SessionDB
         session.add(FarmAIKnowledge(
             SourceFeedbackID=row.ID,
             Title=f"Koreksi terverifikasi: {(source.Content[:90] if source else 'Analisis AI')}",
-            Content=row.Correction.strip(), Category=request.category,
+            Content=row.Correction.strip(),
+            Category=request.category,
             CreatedBy=_user_key(current_user),
         ))
     session.commit()
@@ -644,14 +645,12 @@ def review_feedback(feedback_id: int, request: ReviewRequest, session: SessionDB
 
 @router.post("/warnings/scan")
 def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_farm)):
-    """Pemindaian manual; hasil normal, anomali, dan status data semuanya disimpan."""
+    """Pemindaian manual (hanya jalan saat tombol scan dipencet)."""
     _require_farm_ai_level(current_user)
-    from datetime import date, datetime, timedelta
+    from datetime import date, timedelta
     from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
-    import json
 
     result = analyze_farm_anomalies(session)
-    # Kartu Flutter hanya menerima temuan yang benar-benar terikat ke kandang.
     warnings = [
         item for item in (result.get("data", []) or [])
         if isinstance(item, dict) and str(item.get("kandang") or "").strip()
@@ -662,11 +661,9 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     now = datetime.now()
     user_key = _user_key(current_user)
 
-    # ID unik per hasil scan agar acknowledgement scan lama tidak menyembunyikan hasil baru.
     for warning in warnings:
         warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
 
-    # AI hanya menjelaskan; dipanggil sekali per scan dan hasilnya ikut disimpan.
     try:
         notes = load_notes(session, user_key)
     except Exception:
@@ -674,7 +671,6 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
         notes = []
     ai_status = add_ai_explanations(warnings, notes)
 
-    # Simpan juga hasil normal / data belum cukup agar histori scan lengkap.
     row = FarmAIManualScan(
         UserKey=user_key,
         ScannedAt=now,
@@ -745,13 +741,10 @@ def latest_warnings(session: SessionDB1, current_user=Depends(get_current_user_f
         items = []
 
     ack_rows = session.exec(
-        select(FarmAIWarningAck).where(
-            FarmAIWarningAck.UserKey == user_key
-        )
+        select(FarmAIWarningAck).where(FarmAIWarningAck.UserKey == user_key)
     ).all()
     acknowledged = {str(item.WarningID) for item in ack_rows}
 
-    # Hanya warning kandang yang benar-benar abnormal pada scan terakhir.
     data = [
         item for item in items
         if isinstance(item, dict)
@@ -787,18 +780,28 @@ def warning_history(session: SessionDB1, current_user=Depends(get_current_user_f
     ).all()
     data = []
     for row in rows:
-        try: warnings = json.loads(row.WarningsJson or "[]")
-        except (TypeError, ValueError): warnings = []
-        data.append({"scan_id": row.ID, "scanned_at": row.ScannedAt.isoformat(),
-                     "period_start": row.PeriodStart, "period_end": row.PeriodEnd,
-                     "warning_count": row.WarningCount, "warnings": warnings})
+        try:
+            warnings = json.loads(row.WarningsJson or "[]")
+        except (TypeError, ValueError):
+            warnings = []
+        data.append({
+            "scan_id": row.ID,
+            "scanned_at": row.ScannedAt.isoformat(),
+            "period_start": row.PeriodStart,
+            "period_end": row.PeriodEnd,
+            "warning_count": row.WarningCount,
+            "warnings": warnings,
+        })
     return {"total": len(data), "data": data}
 
 
 @router.post("/warnings/{warning_id}/acknowledge")
-def acknowledge_warning(warning_id: str, session: SessionDB1, current_user=Depends(get_current_user_farm)):
+def acknowledge_warning(
+    warning_id: str,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
     _require_farm_ai_level(current_user)
-    user_key = _user_key(current_user)
     user_key = _user_key(current_user)
 
     rows = session.exec(
@@ -806,14 +809,25 @@ def acknowledge_warning(warning_id: str, session: SessionDB1, current_user=Depen
         .where(FarmAIManualScan.UserKey == user_key)
         .order_by(FarmAIManualScan.ScannedAt.desc())
         .limit(100)
-    ).all()    
+    ).all()
     found = False
     for scan in rows:
-        try: items = json.loads(scan.WarningsJson or "[]")
-        except (TypeError, ValueError): items = []
-        if any(str(x.get("id")) == warning_id for x in items): found = True; break
-    if not found: raise HTTPException(404, "Warning tidak ditemukan.")
-    existing = session.exec(select(FarmAIWarningAck).where(FarmAIWarningAck.WarningID == warning_id, FarmAIWarningAck.UserKey == user_key)).first()
+        try:
+            items = json.loads(scan.WarningsJson or "[]")
+        except (TypeError, ValueError):
+            items = []
+        if any(str(x.get("id")) == warning_id for x in items):
+            found = True
+            break
+    if not found:
+        raise HTTPException(404, "Warning tidak ditemukan.")
+    existing = session.exec(
+        select(FarmAIWarningAck).where(
+            FarmAIWarningAck.WarningID == warning_id,
+            FarmAIWarningAck.UserKey == user_key,
+        )
+    ).first()
     if not existing:
-        session.add(FarmAIWarningAck(WarningID=warning_id, UserKey=user_key)); session.commit()
+        session.add(FarmAIWarningAck(WarningID=warning_id, UserKey=user_key))
+        session.commit()
     return {"success": True, "message": "Warning disembunyikan untuk akun ini."}
