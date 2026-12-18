@@ -1,5 +1,5 @@
-# from sqlmodel import SQLModel, Field
-# from sqlalchemy import Column, Integer
+from sqlmodel import SQLModel, Field
+from sqlalchemy import Column, Integer
 
 # class Ayamvaksin(SQLModel, table=True):
 #     __tablename__ = "ayamvaksin"
