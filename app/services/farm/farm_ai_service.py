@@ -40,7 +40,7 @@ def ask_farm_ai(messages: list[dict], _token_override: int | None = None):
             os.getenv("FARM_OPENAI_READ_TIMEOUT", "60")
         )
         max_input_tokens = int(
-            os.getenv("FARM_MAX_INPUT_TOKENS", "50000")
+            os.getenv("FARM_MAX_INPUT_TOKENS", "70000")
         )
     except ValueError as exc:
         raise RuntimeError(
