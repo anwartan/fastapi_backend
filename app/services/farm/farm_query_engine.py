@@ -25,7 +25,7 @@ from app.model.farm.standart import Standart
 from app.model.farm.standartpro import StandartPro
 from app.model.farm.telurpro import Telurpro
 
-CONTEXT_DAYS = 90
+CONTEXT_DAYS = 14
 MAX_ROWS = 5000
 
 # Benchmark eksternal ISA Brown (pullet/rearing), gram pakan per ekor per hari.
@@ -136,7 +136,8 @@ def _domain_selection(question: str) -> set[str]:
         "terbaik", "paling baik", "paling bagus", "performa",
         "evaluasi", "keseluruhan", "banding", "bandingkan",
         "ranking", "peringkat", "juara", "terburuk", "paling jelek",
-        "bagaimana kondisi", "ringkasan", "rekomendasi",
+        "bagaimana kondisi", "ringkasan", "rekomendasi", "hari ini", "kemarin",
+        "semalam", "14 hari", "dua minggu", "semua data", "seluruh data",
     )):
         return {"ayam", "telur", "pakan", "referensi"}
 
@@ -146,7 +147,7 @@ def _domain_selection(question: str) -> set[str]:
     if any(x in q for x in (
         "ayam", "kandang", "populasi", "anak ayam",
         "mati", "kematian", "sakit", "jual",
-        "vaksin", "perubahan", "jumlah ekor",
+        "vaksin", "obat", "pengobatan", "medis", "perubahan", "jumlah ekor",
         "seumuran", "umur", "usia",
     )):
         domains.add("ayam")
@@ -528,7 +529,7 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
     if not question or not question.strip():
         raise ValueError("Pertanyaan tidak boleh kosong.")
     if days < 1 or days > 90:
-        raise ValueError("Analisis historis Farm AI dibatasi maksimal 90 hari (3 bulan).")
+        raise ValueError("Analisis historis Farm AI dibatasi maksimal 90 hari (3 bulan); periode default adalah 14 hari.")
     today = date.today()
     start = today - timedelta(days=days - 1)
     houses, directory_status = _house_directory(session)
@@ -637,9 +638,10 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         "data": composed,
         "source_status": {"directory": directory_status, **statuses},
         "analysis_guidance": {
-            "monthly_analysis_required": days >= 90,
+            "fourteen_day_context": days == 14,
             "instruction": (
-                "Bandingkan histori per bulan bila datanya cukup. Hari tanpa catatan bukan nol. "
+                "Gunakan histori 14 hari sebagai konteks tren. Setelah itu bandingkan tanggal hari ini dengan tanggal kemarin per kategori secara terpisah. "
+                "Jangan mengganti tanggal yang tidak memiliki catatan dengan nol; tandai tidak tercatat. "
                 "Populasi memakai JmlhSkrg terbaru per Ayam.ID dikurangi total Ayamklr (mati + sakit + jual) "
                 "yang tanggalnya setelah tanggal perubahan tersebut sampai tanggal akhir periode. "
                 "Produksi menggunakan Telurpro.Persen apa adanya tanpa membandingkan ke standar makanan. "

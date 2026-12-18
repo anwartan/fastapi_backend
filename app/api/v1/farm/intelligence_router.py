@@ -30,7 +30,7 @@ router = APIRouter()
 # KONFIGURASI
 # ============================================================
 
-MONITORING_DAYS = 30
+MONITORING_DAYS = 14
 BASELINE_DAYS = 7
 
 BIRD_MEDIUM_MULTIPLIER = 2
@@ -184,7 +184,7 @@ def _make_warning(
 
 
 def get_scan_start_date():
-    return date.today() - timedelta(days=MONITORING_DAYS)
+    return date.today() - timedelta(days=MONITORING_DAYS - 1)
 def _previous_recorded_average(
     daily: dict[date, float],
     latest: date,
@@ -1118,7 +1118,7 @@ def _detect_house_anomalies(
             x["kematian"].get("status") == "diperiksa" or x["produksi_telur"].get("status") == "diperiksa"
             for x in summaries
         ),
-        "metode_perbandingan": "7 tanggal pencatatan terbaru dibandingkan 7 tanggal pencatatan sebelumnya per kandang; tanggal tanpa catatan tidak dianggap nol.",
+        "metode_perbandingan": "Histori pemantauan 14 hari; perbandingan tren memakai hingga 7 tanggal tercatat terbaru versus 7 tanggal tercatat sebelumnya. Data harian hari ini dan kemarin harus diperiksa terpisah; tanggal tanpa catatan tidak dianggap nol.",
         "kandang": summaries,
         "catatan": [
             "Kematian dihubungkan melalui Ayamklr.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
@@ -1231,9 +1231,9 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         "meta": {
             "periode_pemantauan_hari": MONITORING_DAYS,
             "baseline": (
-                "Pemantauan 30 hari; per kandang membandingkan 7 tanggal "
-                "pencatatan terbaru dengan 7 tanggal pencatatan sebelumnya. "
-                "Hari tanpa catatan tidak dianggap nol."
+                "Pemantauan histori 14 hari sebagai konteks tren; per kandang membandingkan "
+                "7 tanggal pencatatan terbaru dengan 7 tanggal pencatatan sebelumnya "
+                "bila tersedia. Hari tanpa catatan tidak dianggap nol."
             ),
             "metode": (
                 "Aturan statistik konservatif; bukan diagnosis AI "

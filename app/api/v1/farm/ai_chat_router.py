@@ -72,7 +72,7 @@ def _knowledge_for_question(session: Session, question: str, user_key: str) -> l
 
 class ContextPreviewRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
-    days: int = Field(default=90, ge=1, le=90)
+    days: int = Field(default=14, ge=1, le=90)
 
 
 @router.post("/context/preview")
@@ -155,7 +155,7 @@ def chat(
         farm_context = build_question_context(
             session=session,
             question=request.message,
-            days=90,
+            days=14,
         )
         logger.info(
             "[FARM AI CHAT] Context selesai: %.2f detik",
@@ -309,7 +309,9 @@ ATURAN KERJA WAJIB:
     telur pecah, retur, dan penyesuaian lainnya belum lengkap. Gunakan catatan Telursisa
     sebagai saldo tercatat dan jelaskan keterbatasannya.
 12. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
-13. Untuk analisis historis, gunakan maksimal 90 hari terakhir (sekitar 3 bulan).
+13. Gunakan histori 14 hari sebagai konteks tren, lalu bandingkan data hari ini dengan kemarin secara terpisah untuk pakan, pengobatan, vaksin, jenis makanan, produksi, kematian, dan indikator lain yang tersedia.
+14. Jangan menganggap tanggal tanpa pencatatan sebagai nol atau menyimpulkan aktivitas tidak dilakukan hanya karena tidak ada catatan.
+15. Pisahkan fakta database, hasil hitung, indikasi, hipotesis, dan rekomendasi. Jangan menyatakan sebab-akibat tanpa bukti.
     Jangan menyimpulkan hanya dari catatan terbaru. Kelompokkan data yang tersedia
     per bulan, bandingkan jumlah/total/rata-rata sesuai makna kolom, tunjukkan
     perubahan antarbulan dan tanggal data terakhir.
@@ -655,8 +657,8 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
         if isinstance(item, dict) and str(item.get("kandang") or "").strip()
     ]
     analysis_meta = result.get("meta", {})
-    period_days = 30
-    period_start = date.today() - timedelta(days=period_days)
+    period_days = 14
+    period_start = date.today() - timedelta(days=period_days - 1)
     now = datetime.now()
     user_key = _user_key(current_user)
 
