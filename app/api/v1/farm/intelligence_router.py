@@ -1,5 +1,6 @@
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+import json
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -22,6 +23,7 @@ from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.ayamvaksin import Ayamvaksin
 from app.model.farm.ketayammkn import KetAyamMkn
 from app.services.farm.external_benchmarks import build_external_comparison
+from app.services.farm.farm_ai_service import ask_farm_ai
 
 
 router = APIRouter()
@@ -194,7 +196,7 @@ def _mean(values: list[float]) -> float:
 
 
 # ============================================================
-# DETEKSI KEMATIAN, SAKIT, PRODUKSI & PAKAN TOTAL
+# DETEKSI PAKAN TOTAL & PER EKOR
 # ============================================================
 
 def _detect_feed_consumption(
@@ -292,10 +294,6 @@ def _detect_feed_consumption(
         "status": "anomali",
     }
 
-
-# ============================================================
-# PEMERIKSAAN PAKAN PER EKOR (AYAM DEWASA)
-# ============================================================
 
 def _load_feed_records(
     session: Session,
@@ -637,7 +635,6 @@ def _detect_house_anomalies(
         mortality_detail: dict[str, Any] = {"status": "data_pembanding_belum_cukup"}
         production_detail: dict[str, Any] = {"status": "data_pembanding_belum_cukup"}
 
-        # 1. KEMATIAN
         if len(death_days) >= HOUSE_COMPARISON_DAYS * 2:
             previous_days = death_days[-(HOUSE_COMPARISON_DAYS * 2):-HOUSE_COMPARISON_DAYS]
             recent_days = death_days[-HOUSE_COMPARISON_DAYS:]
@@ -724,7 +721,6 @@ def _detect_house_anomalies(
                     "scope": "Per kandang; relasi Ayamklr.ID = Ayam.ID = Ayam.Kandang.",
                 })
 
-        # 2. PRODUKSI TELUR
         if len(egg_days) >= HOUSE_COMPARISON_DAYS * 2:
             previous_days = egg_days[-(HOUSE_COMPARISON_DAYS * 2):-HOUSE_COMPARISON_DAYS]
             recent_days = egg_days[-HOUSE_COMPARISON_DAYS:]
@@ -867,33 +863,32 @@ def _detect_house_anomalies(
         ),
         "metode_perbandingan": "Histori pemantauan 14 hari; perbandingan tren memakai hingga 7 tanggal tercatat terbaru versus 7 tanggal tercatat sebelumnya, disertai pengecekan pemulihan 2 hari pencatatan terakhir.",
         "kandang": summaries,
-        "catatan": [
-            "Kematian dihubungkan melalui Ayamklr.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
-            "Produksi dihubungkan melalui Telurpro.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
-            "Jika catatan hari terakhir sudah kembali normal dibandingkan rata-rata 7 hari sebelumnya, warning tidak dimunculkan.",
-            "Jika catatan hari terakhir mulai membaik dibanding hari sebelumnya tetapi masih di bawah rata-rata, risk diturunkan menjadi 'rendah'.",
-        ],
     }
 
 
 def _vaccine_scan_summary(session: Session, start: date, end: date) -> dict[str, Any]:
     try:
-        rows = session.exec(select(Ayamvaksin)).all()
+        rows = session.execute(
+            text("SELECT ID_Kcl, ID_Mini, ID_Bsr, Tgl, Vaksin, Obat, KetUmum FROM ayamvaksin")
+        ).fetchall()
     except Exception as exc:
         session.rollback()
         return {"status": "error", "keterangan": str(exc)[:250], "jumlah_catatan": None}
     records = []
     for row in rows:
-        vaccine_date = _to_date(row.Tgl)
-        if vaccine_date and start <= vaccine_date <= end and (row.Vaksin or row.Obat):
+        vaccine_date = _to_date(_row_value(row, "Tgl"))
+        vaksin = str(_row_value(row, "Vaksin") or "").strip()
+        obat = str(_row_value(row, "Obat") or "").strip()
+        ket = str(_row_value(row, "KetUmum") or "").strip()
+        if vaccine_date and start <= vaccine_date <= end and (vaksin or obat or ket):
             records.append({
                 "tanggal": vaccine_date.isoformat(),
-                "vaksin": row.Vaksin,
-                "obat": row.Obat,
-                "id_kecil": row.ID_Kcl,
-                "id_mini": row.ID_Mini,
-                "id_besar": row.ID_Bsr,
-                "keterangan": row.KetUmum,
+                "vaksin": vaksin,
+                "obat": obat,
+                "id_kecil": _row_value(row, "ID_Kcl"),
+                "id_mini": _row_value(row, "ID_Mini"),
+                "id_besar": _row_value(row, "ID_Bsr"),
+                "keterangan": ket,
             })
     return {
         "status": "ada_catatan" if records else "belum_ada_catatan_pada_periode",
@@ -906,8 +901,9 @@ def _vaccine_scan_summary(session: Session, start: date, end: date) -> dict[str,
 
 
 def _build_daily_comparison(session: Session, today: date) -> dict[str, Any]:
-    """Perbandingan Hari Ini vs Kemarin untuk semua kategori di Scan."""
+    """Perbandingan Hari Ini vs Kemarin untuk semua kategori di Scan (aman terhadap NULL & tipe int)."""
     yesterday = today - timedelta(days=1)
+    start_14 = today - timedelta(days=MONITORING_DAYS - 1)
 
     klr_rows = session.exec(
         select(Ayamklr).where(Ayamklr.Tgl >= yesterday).where(Ayamklr.Tgl <= today)
@@ -949,34 +945,36 @@ def _build_daily_comparison(session: Session, today: date) -> dict[str, Any]:
         if _to_date(r.Tgl) == yesterday and r.Jenis is not None
     })
 
+    # Pakai raw SQL agar aman dari bug mapper / composite PK mengandung NULL di Ayamvaksin
     vaksin_rows = session.execute(
         text("SELECT Tgl, Vaksin, Obat, KetUmum FROM ayamvaksin")
     ).fetchall()
 
-    def _has_vaksin_or_obat(row) -> bool:
-        v = str(_row_value(row, "Vaksin") or "").strip()
-        o = str(_row_value(row, "Obat") or "").strip()
-        k = str(_row_value(row, "KetUmum") or "").strip()
-        return bool(v or o or k)
+    def _vaksin_entry(r: Any) -> dict[str, str]:
+        return {
+            "vaksin": str(_row_value(r, "Vaksin") or "").strip(),
+            "obat": str(_row_value(r, "Obat") or "").strip(),
+            "keterangan": str(_row_value(r, "KetUmum") or "").strip(),
+        }
+
+    def _has_vaksin(r: Any) -> bool:
+        e = _vaksin_entry(r)
+        return bool(e["vaksin"] or e["obat"] or e["keterangan"])
 
     vaksin_today = [
-        {
-            "vaksin": str(_row_value(r, "Vaksin") or "").strip(),
-            "obat": str(_row_value(r, "Obat") or "").strip(),
-            "keterangan": str(_row_value(r, "KetUmum") or "").strip(),
-        }
-        for r in vaksin_rows
-        if _to_date(_row_value(r, "Tgl")) == today and _has_vaksin_or_obat(r)
+        _vaksin_entry(r) for r in vaksin_rows
+        if _to_date(_row_value(r, "Tgl")) == today and _has_vaksin(r)
     ]
     vaksin_yest = [
-        {
-            "vaksin": str(_row_value(r, "Vaksin") or "").strip(),
-            "obat": str(_row_value(r, "Obat") or "").strip(),
-            "keterangan": str(_row_value(r, "KetUmum") or "").strip(),
-        }
-        for r in vaksin_rows
-        if _to_date(_row_value(r, "Tgl")) == yesterday and _has_vaksin_or_obat(r)
+        _vaksin_entry(r) for r in vaksin_rows
+        if _to_date(_row_value(r, "Tgl")) == yesterday and _has_vaksin(r)
     ]
+    vaksin_14d = []
+    for r in vaksin_rows:
+        dt = _to_date(_row_value(r, "Tgl"))
+        if dt and start_14 <= dt <= today and _has_vaksin(r):
+            vaksin_14d.append({"tanggal": dt.isoformat(), **_vaksin_entry(r)})
+    vaksin_14d.sort(key=lambda x: x["tanggal"], reverse=True)
 
     return {
         "tanggal_hari_ini": today.isoformat(),
@@ -1004,9 +1002,97 @@ def _build_daily_comparison(session: Session, today: date) -> dict[str, Any]:
         "vaksin_dan_obat": {
             "hari_ini": vaksin_today if vaksin_today else None,
             "kemarin": vaksin_yest if vaksin_yest else None,
+            "terakhir_dalam_14_hari": vaksin_14d[0] if vaksin_14d else None,
         },
         "catatan": "Nilai null berarti tidak ada catatan pada tanggal tersebut (jangan dianggap 0).",
     }
+
+
+def _run_hemat_ai_scan(
+    *,
+    candidates: list[dict[str, Any]],
+    daily_comparison: dict[str, Any],
+    today: date,
+) -> tuple[list[dict[str, Any]], str]:
+    """
+    AI Scan Hemat (1 API call saja per klik tombol Scan).
+    Hanya mengirim ringkasan kandidat anomali + perbandingan harian kompak ke AI.
+    """
+    if not candidates:
+        return [], "skipped_no_candidates"
+
+    compact_candidates = [
+        {
+            "id": w.get("id"),
+            "kandang": w.get("kandang"),
+            "type": w.get("type"),
+            "title": w.get("title"),
+            "risk": w.get("risk"),
+            "tanggal": w.get("tanggal"),
+            "actual": w.get("actual"),
+            "average": w.get("average"),
+            "unit": w.get("unit"),
+            "change_percent": w.get("change_percent"),
+            "is_recovering": w.get("is_recovering"),
+            "description": str(w.get("description") or "")[:300],
+        }
+        for w in candidates[:12]
+    ]
+
+    prompt = (
+        "Kamu adalah analis peternakan ayam. Evaluasi kandidat anomali dari pemindaian 14 hari "
+        "dan perbandingan Hari Ini vs Kemarin berikut. "
+        "Abaikan anomali yang sudah pulih normal atau tidak signifikan. "
+        "Pilih MAKSIMAL 5 temuan paling penting yang benar-benar butuh perhatian.\n"
+        "Balas HANYA JSON array valid tanpa teks tambahan:\n"
+        '[{"id":"...","kandang":"...","title":"...","risk":"tinggi|sedang|rendah",'
+        '"description":"...","analysis":"...","recommendations":["..."]}]\n'
+        "Jika tidak ada yang perlu ditindaklanjuti, balas: []"
+    )
+    payload = {
+        "tanggal": today.isoformat(),
+        "perbandingan_hari_ini_vs_kemarin": daily_comparison,
+        "kandidat": compact_candidates,
+    }
+    try:
+        raw, _, _ = ask_farm_ai([
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False, default=str)},
+        ])
+        text_out = str(raw or "").strip()
+        if text_out.startswith("```"):
+            text_out = text_out.strip("`").removeprefix("json").strip()
+        parsed = json.loads(text_out)
+        if not isinstance(parsed, list):
+            return candidates[:5], "fallback_invalid_json"
+
+        by_id = {str(w.get("id")): w for w in candidates}
+        merged: list[dict[str, Any]] = []
+        for item in parsed[:5]:
+            if not isinstance(item, dict):
+                continue
+            base = dict(by_id.get(str(item.get("id") or ""), {}))
+            merged.append({
+                "id": item.get("id") or base.get("id") or f"ai-{today.isoformat()}-{len(merged)}",
+                "type": base.get("type") or "ai_scan",
+                "kandang": item.get("kandang") or base.get("kandang") or "",
+                "title": item.get("title") or base.get("title") or "Perlu pemeriksaan",
+                "tanggal": base.get("tanggal") or today.isoformat(),
+                "actual": base.get("actual", 0),
+                "average": base.get("average", 0),
+                "unit": base.get("unit", ""),
+                "change_percent": base.get("change_percent"),
+                "risk": str(item.get("risk") or base.get("risk") or "sedang").lower(),
+                "direction": base.get("direction", "pantau"),
+                "baseline_days": base.get("baseline_days", 7),
+                "description": item.get("description") or base.get("description") or "",
+                "analysis": item.get("analysis") or base.get("analysis") or "",
+                "recommendations": item.get("recommendations") or base.get("recommendations") or [],
+                "scope": base.get("scope") or "AI Scan hemat (1 panggilan).",
+            })
+        return merged, "ok_ai_hemat"
+    except Exception:
+        return candidates[:5], "fallback_rule_based"
 
 
 def _mortality_population_context(session: Session, today: date) -> dict[str, Any]:
@@ -1037,7 +1123,12 @@ def _mortality_population_context(session: Session, today: date) -> dict[str, An
         return {"mortality_7d": mortality_7d, "population": None, "population_date": None}
 
 
-def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[str, Any]:
+def analyze_farm_anomalies(
+    session: Session,
+    today: date | None = None,
+    *,
+    use_ai_scan: bool = False,
+) -> dict[str, Any]:
     today = today or date.today()
     start = today - timedelta(days=MONITORING_DAYS - 1)
     start_iso = start.isoformat()
@@ -1064,16 +1155,25 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         item["type"],
     ))
 
+    ai_scan_status = "disabled"
+    if use_ai_scan:
+        warnings, ai_scan_status = _run_hemat_ai_scan(
+            candidates=warnings,
+            daily_comparison=daily_comparison,
+            today=today,
+        )
+
     return {
         "data": warnings,
         "meta": {
             "periode_pemantauan_hari": MONITORING_DAYS,
+            "ai_scan_status": ai_scan_status,
             "baseline": (
                 "Pemantauan histori 14 hari sebagai konteks tren; per kandang membandingkan "
                 "7 tanggal pencatatan terbaru dengan 7 tanggal pencatatan sebelumnya "
                 "dan mengecek pemulihan 2 hari terakhir. Hari tanpa catatan tidak dianggap nol."
             ),
-            "metode": "Aturan statistik konservatif; bukan diagnosis AI atau diagnosis kesehatan hewan.",
+            "metode": "Hybrid filter Python + verifikasi AI hemat (maksimal 1 panggilan AI & 5 temuan).",
             "total_anomali": len(warnings),
             "perbandingan_hari_ini_vs_kemarin": daily_comparison,
             "perbandingan_eksternal": external_comparison,
@@ -1108,4 +1208,4 @@ def get_anomalies(
     current_user=Depends(get_current_user_farm),
 ):
     _require_farm_ai_level(current_user)
-    return analyze_farm_anomalies(session)
+    return analyze_farm_anomalies(session, use_ai_scan=False)

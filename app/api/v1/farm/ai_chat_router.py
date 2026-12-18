@@ -12,11 +12,9 @@ from app.database import SessionDB1
 from app.model.farm.ai_memory import FarmAIConversation, FarmAIMessage, FarmAIFeedback, FarmAIKnowledge
 from app.services.farm.farm_ai_service import ask_farm_ai
 from app.services.farm.external_research import research_farm_question, format_research_context
-from app.api.v1.farm.intelligence_router import get_anomalies, _require_farm_ai_level
+from app.api.v1.farm.intelligence_router import _require_farm_ai_level
 from app.model.farm.ai_manual_scan import FarmAIManualScan
 from app.model.farm.ai_warning_state import FarmAIWarningAck
-from app.services.farm.intelligence import build_farm_snapshot
-from app.services.farm.prediction import build_predictions
 from app.services.farm.scan_explanasion import add_ai_explanations
 from app.services.farm.learning import CHAT_RULES, apply_notes, load_notes
 from app.services.farm.global_learning import contribute_global_learning, global_knowledge_for_question
@@ -283,24 +281,31 @@ ATURAN KERJA WAJIB:
 8. Relasi TempLangsirMkn.Kandang ke Ayam.Indexing masih berupa pencocokan nilai/index,
    bukan foreign key yang dideklarasikan. Jelaskan batasan ini jika relevan.
 9. Jika pengguna bertanya tentang satu kandang, fokus pada kandang yang terpilih dan jangan
-   mencampur angka kandang lain. KECUALI untuk pertanyaan perbandingan (seperti mencari
-   kandang yang seumuran): gunakan `data.umur_semua_kandang` dan `data.aturan_seumuran`.
+   mencampur angka kandang lain. KECUALI untuk pertanyaan perbandingan (seperti mencari atau
+   membandingkan kandang seumuran): gunakan `data.umur_semua_kandang`, `data.aturan_seumuran`,
+   dan bandingkan data performa masing-masing kandang yang sudah disertakan di konteks.
 10. Jika nama kandang tidak cocok dengan daftar kandang, jangan menebak. Minta nama kandang
     persis atau jelaskan bahwa kandang belum ditemukan.
 11. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
-12. Gunakan histori 14 hari sebagai konteks tren, lalu bandingkan data hari ini dengan kemarin secara terpisah untuk pakan, pengobatan, vaksin, jenis makanan, produksi, kematian, dan indikator lain yang tersedia.
-13. Jangan menganggap tanggal tanpa pencatatan sebagai nol atau menyimpulkan aktivitas tidak dilakukan hanya karena tidak ada catatan.
-14. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan petugas kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
+12. Gunakan `ringkasan_tren_14_hari` sebagai konteks tren 2 minggu (14 hari penuh), lalu bandingkan
+    data hari ini dengan kemarin secara terpisah menggunakan `perbandingan_hari_ini_vs_kemarin`.
+13. Jangan menganggap tanggal tanpa pencatatan sebagai nol atau menyimpulkan aktivitas tidak dilakukan
+    hanya karena tidak ada catatan. Jika vaksin/obat hari ini & kemarin null, sebutkan catatan
+    `terakhir_dalam_14_hari` jika tersedia.
+14. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan petugas
+    kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
 15. Standar makanan hanya berasal dari tabel `standard` melalui class Python `Standart`.
-    Day1-Day2 adalah rentang umur ayam dalam hari; Makan1 dan Makan2 adalah standar gram pakan per ekor per hari. Jangan memakai tabel `standardpro` atau kolom Pro1/Pro2 sebagai standar makanan.
+    Day1-Day2 adalah rentang umur ayam dalam hari; Makan1 dan Makan2 adalah standar gram pakan per
+    ekor per hari. Jangan memakai tabel `standardpro` atau kolom Pro1/Pro2 sebagai standar makanan.
 16. Data pakan ayam dewasa berasal dari `ayammkn`: cocokkan AyamMkn.ID dengan Ayam.ID.
-    Jmlh adalah jumlah pakan utama dalam kg. Jika Jns1 dan Jmlh1 tersedia, baca sebagai jenis pakan kedua dan jumlah pakan kedua dalam kg; jangan gabungkan tanpa menjelaskan.
+    Jmlh adalah jumlah pakan utama dalam kg. Jika Jns1 dan Jmlh1 tersedia, baca sebagai jenis pakan
+    kedua dan jumlah pakan kedua dalam kg; jangan gabungkan tanpa menjelaskan.
 17. Benchmark ISA Brown adalah referensi eksternal untuk ayam yang jenisnya memang ISA Brown.
     Tampilkan terpisah dari standar internal `standard`, sebutkan rentang umur dan sumbernya.
 
 FORMAT JAWABAN WAJIB (Markdown yang rapi dan langsung ke inti):
 - Buka dengan 1-2 kalimat kesimpulan utama (apakah kondisi secara umum membaik, stabil, atau ada penurunan/anomali yang perlu dicek).
-- Jika pertanyaan menyangkut kondisi kandang/operasional/evaluasi, WAJIB tampilkan 2 bagian ini secara berurutan:
+- Jika pertanyaan menyangkut kondisi kandang/operasional/evaluasi/perbandingan, WAJIB tampilkan 2 bagian ini secara berurutan:
 
   ### 1. Perbandingan Hari Ini vs Kemarin
   Gunakan `perbandingan_hari_ini_vs_kemarin` dari konteks database. Buat tabel Markdown dengan kolom:
@@ -314,7 +319,7 @@ FORMAT JAWABAN WAJIB (Markdown yang rapi dan langsung ke inti):
   Jika nilainya `null`, tulis **Tidak tercatat** (JANGAN ditulis 0).
 
   ### 2. Konteks Tren 2 Minggu (14 Hari)
-  Ringkas tren 14 hari terakhir sebagai pembanding (apakah hari ini sedang membaik setelah semalam turun, atau memang sedang tren turun/naik terus).
+  Gunakan `ringkasan_tren_14_hari` untuk merangkum tren 14 hari penuh (apakah hari ini sedang membaik setelah semalam turun, atau memang sedang tren turun/naik terus).
 
 - Tutup dengan **Kesimpulan & Saran Tindakan** dalam 2-4 poin singkat yang praktis dan langsung bisa dilakukan di kandang.
 - Jangan menampilkan dump JSON mentah. Jangan menulis ulang pertanyaan pengguna.
@@ -433,6 +438,7 @@ ATURAN SUMBER EKSTERNAL:
         "context_generated_at": farm_context.get("generated_at"),
         "selected_kandang": farm_context.get("selected_kandang"),
         "perbandingan_hari_ini_vs_kemarin": farm_context.get("perbandingan_hari_ini_vs_kemarin"),
+        "ringkasan_tren_14_hari": farm_context.get("ringkasan_tren_14_hari"),
         "sources_checked": source_status,
         "external_research": external_research.get("sources", []),
         "research_status": external_research.get("status", "not_needed"),
@@ -650,7 +656,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     from datetime import date, timedelta
     from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
 
-    result = analyze_farm_anomalies(session)
+    result = analyze_farm_anomalies(session, use_ai_scan=True)
     warnings = [
         item for item in (result.get("data", []) or [])
         if isinstance(item, dict) and str(item.get("kandang") or "").strip()
@@ -669,7 +675,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     except Exception:
         session.rollback()
         notes = []
-    ai_status = add_ai_explanations(warnings, notes)
+    ai_status = analysis_meta.get("ai_scan_status") or add_ai_explanations(warnings, notes)
 
     row = FarmAIManualScan(
         UserKey=user_key,

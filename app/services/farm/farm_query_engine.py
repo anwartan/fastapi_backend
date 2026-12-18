@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 from types import SimpleNamespace
@@ -48,7 +49,7 @@ ISA_BROWN_FEED_BENCHMARK = [
 ]
 ISA_BROWN_SOURCE = {
     "title": "ISA Product Guide - alternative housing, Rearing table",
-    "url": "https://www.congopoultry.com/web/content/3506?download=true&unique=092e592eb814d3dd9d08fc36ae97490b95eee69a",
+    "url": "[https://www.congopoultry.com/web/content/3506?download=true&unique=092e592eb814d3dd9d08fc36ae97490b95eee69a](https://www.congopoultry.com/web/content/3506?download=true&unique=092e592eb814d3dd9d08fc36ae97490b95eee69a)",
     "source_type": "external_product_guide",
     "note": "Panduan pembanding, bukan jaminan performa. Berlaku untuk fase rearing 0-126 hari pada panduan tersebut.",
 }
@@ -88,6 +89,14 @@ def _normal(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
 
 
+def _is_comparison_question(question: str) -> bool:
+    q = _normal(question)
+    return any(k in q for k in (
+        "bandingkan", "perbandingan", "seumuran", "vs", "versus",
+        "sama umur", "dibanding", "beda kandang", "semua kandang",
+    ))
+
+
 def _to_date(value: Any) -> date | None:
     if value is None:
         return None
@@ -96,7 +105,12 @@ def _to_date(value: Any) -> date | None:
     if isinstance(value, date):
         return value
     raw = str(value).strip()
-    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%Y%m%d"):
+    if raw.isdigit() and len(raw) == 8:
+        try:
+            return datetime.strptime(raw, "%Y%m%d").date()
+        except ValueError:
+            pass
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
         try:
             return datetime.strptime(raw[:19], fmt).date()
         except ValueError:
@@ -168,7 +182,7 @@ def _build_today_vs_yesterday_summary(
     data: dict[str, list[Any]],
     today: date,
 ) -> dict[str, Any]:
-    """Ringkas perbandingan Hari Ini vs Kemarin untuk semua kategori."""
+    """Ringkas perbandingan Hari Ini vs Kemarin untuk semua kategori (aman untuk int & NULL)."""
     yesterday = today - timedelta(days=1)
 
     def _by_day(rows: list[Any], date_field: str, value_fn) -> dict[date, list[Any]]:
@@ -198,6 +212,7 @@ def _build_today_vs_yesterday_summary(
         "Tgl",
         lambda r: float(getattr(r, "Jmlh", 0) or 0) + float(getattr(r, "Jmlh1", 0) or 0),
     )
+    # Jenis di KetAyamMkn bertipe int (termasuk 0), jangan pakai `or ""`
     jenis_pakan = _by_day(
         data.get("ketayammkn", []),
         "Tgl",
@@ -212,6 +227,23 @@ def _build_today_vs_yesterday_summary(
             "ket": str(getattr(r, "KetUmum", "") or "").strip(),
         },
     )
+
+    all_vaksin_14d = [
+        {
+            "tanggal": _to_date(getattr(r, "Tgl", None)).isoformat(),
+            "vaksin": str(getattr(r, "Vaksin", "") or "").strip(),
+            "obat": str(getattr(r, "Obat", "") or "").strip(),
+            "ket": str(getattr(r, "KetUmum", "") or "").strip(),
+        }
+        for r in data.get("ayamvaksin", [])
+        if _to_date(getattr(r, "Tgl", None)) is not None
+        and (
+            str(getattr(r, "Vaksin", "") or "").strip()
+            or str(getattr(r, "Obat", "") or "").strip()
+            or str(getattr(r, "KetUmum", "") or "").strip()
+        )
+    ]
+    all_vaksin_14d.sort(key=lambda x: x["tanggal"], reverse=True)
 
     def _sum_num(day_key: date, bucket: dict[date, list[float]]) -> float | None:
         return round(sum(bucket[day_key]), 2) if day_key in bucket else None
@@ -240,15 +272,52 @@ def _build_today_vs_yesterday_summary(
             "kemarin": _sum_num(yesterday, pakan),
         },
         "jenis_pakan": {
-            "hari_ini": sorted({x for x in jenis_pakan.get(today, []) if x}) if today in jenis_pakan else None,
-            "kemarin": sorted({x for x in jenis_pakan.get(yesterday, []) if x}) if yesterday in jenis_pakan else None,
+            "hari_ini": sorted({x for x in jenis_pakan.get(today, []) if x != ""}) if today in jenis_pakan else None,
+            "kemarin": sorted({x for x in jenis_pakan.get(yesterday, []) if x != ""}) if yesterday in jenis_pakan else None,
         },
         "vaksin_dan_obat": {
             "hari_ini": vaksin.get(today, None),
             "kemarin": vaksin.get(yesterday, None),
+            "terakhir_dalam_14_hari": all_vaksin_14d[0] if all_vaksin_14d else None,
         },
         "catatan": "Nilai null berarti TIDAK ADA CATATAN pada tanggal tersebut (jangan dianggap 0).",
     }
+
+
+def _build_14day_trend_summary(
+    data: dict[str, list[Any]],
+    start: date,
+    end: date,
+) -> list[dict[str, Any]]:
+    """Ringkasan harian 14 hari penuh agar AI tidak salah baca rentang tanggal."""
+    daily: dict[date, dict[str, float]] = defaultdict(
+        lambda: {"telur_butir": 0.0, "mati": 0.0, "sakit": 0.0, "pakan_kg": 0.0}
+    )
+    for r in data.get("telurpro", []):
+        dt = _to_date(getattr(r, "Tgl", None))
+        if dt and start <= dt <= end:
+            daily[dt]["telur_butir"] += float(getattr(r, "Jmlh", 0) or 0)
+    for r in data.get("ayamklr", []):
+        dt = _to_date(getattr(r, "Tgl", None))
+        if dt and start <= dt <= end:
+            daily[dt]["mati"] += float(getattr(r, "mati", 0) or 0)
+            daily[dt]["sakit"] += float(getattr(r, "sakit", 0) or 0)
+    for r in data.get("ayammkn", []):
+        dt = _to_date(getattr(r, "Tgl", None))
+        if dt and start <= dt <= end:
+            daily[dt]["pakan_kg"] += float(getattr(r, "Jmlh", 0) or 0) + float(getattr(r, "Jmlh1", 0) or 0)
+
+    out = []
+    for dt in sorted(daily.keys()):
+        d = daily[dt]
+        out.append({
+            "tanggal": dt.isoformat(),
+            "telur_butir": round(d["telur_butir"], 2),
+            "mati": int(d["mati"]),
+            "sakit": int(d["sakit"]),
+            "pakan_kg": round(d["pakan_kg"], 2),
+        })
+    return out
 
 
 def _build_dataset(
@@ -328,11 +397,16 @@ def _compose_context(
     selected: dict[str, Any] | None,
     start: date,
     end: date,
+    *,
+    is_comparison: bool = False,
 ) -> dict[str, Any]:
     ayam_by_id = {int(x.ID): x for x in data["ayam"] if x.ID is not None}
     mini_by_id = {int(x.ID): x for x in data["ayammini"] if x.ID is not None}
     batch_by_id = {int(x.ID): x for x in data["mskanakayam"] if x.ID is not None}
-    house_key = _normal(selected["kandang"]) if selected else None
+
+    # Jika pertanyaan adalah perbandingan (mis. "bandingkan kandang 9c dengan kandang seumurannya"),
+    # jangan kunci data hanya ke satu kandang!
+    house_key = _normal(selected["kandang"]) if (selected and not is_comparison) else None
     selected_ayam = [x for x in data["ayam"] if not house_key or _normal(x.Kandang) == house_key]
     ayam_ids = {int(x.ID) for x in selected_ayam if x.ID is not None}
     mini_ids = {int(x.ID_Mini) for x in selected_ayam if x.ID_Mini is not None}
@@ -467,6 +541,7 @@ def _compose_context(
         ),
         "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()},
         "kandang_terpilih": selected,
+        "mode_perbandingan": is_comparison,
         "daftar_kandang": houses,
         "populasi_terkini": {
             "jumlah_ekor": population if latest_change else None,
@@ -505,7 +580,7 @@ def _compose_context(
             "Ayamklr.ID = Ayam.ID; mati, sakit, jual dibaca terpisah.",
             "AyamMkn.ID = Ayam.ID; Jmlh kg adalah pakan utama; Jns1 dan Jmlh1 kg adalah pakan kedua bila terisi.",
             "Standart.Day1-Day2 adalah rentang umur hari; Makan1 dan Makan2 adalah standar makanan gram/ekor/hari.",
-            "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis jenis pakan.",
+            "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis (int) kode jenis pakan.",
         ],
         "scope_tabel": [
             "Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini",
@@ -524,6 +599,7 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
     start = today - timedelta(days=days - 1)
     houses, directory_status = _house_directory(session)
     selected = _find_house(question, houses)
+    is_comparison = _is_comparison_question(question)
 
     # Selalu ambil semua domain agar pakan, vaksin, obat, telur, dan kematian tidak pernah terlewat
     domains = {"ayam", "telur", "pakan", "referensi"}
@@ -535,16 +611,24 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         domains=domains,
     )
 
-    composed = _compose_context(data, houses, selected, start, today)
+    composed = _compose_context(
+        data,
+        houses,
+        selected,
+        start,
+        today,
+        is_comparison=is_comparison,
+    )
 
     # Batasi panjang list agar tetap aman di bawah token limit provider
     default_limit = 30
+    per_house_limit = 7 if is_comparison else 3
     for key, value in list(composed.items()):
         if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
             if key == "umur_semua_kandang":
                 composed[key] = value[:300]
             elif key in {"produksi_telur", "pakan_ayam_dewasa"}:
-                composed[key] = _limit_per_house(value, per_house=3)
+                composed[key] = _limit_per_house(value, per_house=per_house_limit)
             else:
                 composed[key] = value[:default_limit]
 
@@ -555,15 +639,19 @@ def build_question_context(session: Session, question: str, days: int = CONTEXT_
         "period": {"start": start.isoformat(), "end": today.isoformat(), "days": days},
         "selected_domains": sorted(domains),
         "selected_kandang": selected,
+        "mode_perbandingan": is_comparison,
         "perbandingan_hari_ini_vs_kemarin": _build_today_vs_yesterday_summary(data, today),
+        "ringkasan_tren_14_hari": _build_14day_trend_summary(data, start, today),
         "data": composed,
         "source_status": {"directory": directory_status, **statuses},
         "analysis_guidance": {
             "fourteen_day_context": days == 14,
             "instruction": (
-                "Gunakan histori 14 hari sebagai konteks tren, lalu bandingkan Hari Ini vs Kemarin "
-                "dari `perbandingan_hari_ini_vs_kemarin` untuk semua kategori (produksi, kematian, sakit, "
-                "pakan, jenis pakan, vaksin, dan obat). Jangan menganggap nilai null sebagai nol."
+                "Gunakan `ringkasan_tren_14_hari` sebagai konteks tren 2 minggu penuh, lalu bandingkan "
+                "Hari Ini vs Kemarin dari `perbandingan_hari_ini_vs_kemarin` untuk semua kategori "
+                "(produksi, kematian, sakit, pakan, jenis pakan, vaksin, dan obat). "
+                "Jika `mode_perbandingan` true, bandingkan performa kandang target dengan kandang seumurannya "
+                "dari `data.produksi_telur`, `data.pakan_ayam_dewasa`, dan `data.ayam_keluar`."
             ),
         },
     }
