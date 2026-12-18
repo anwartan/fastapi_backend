@@ -942,23 +942,40 @@ def _build_daily_comparison(session: Session, today: date) -> dict[str, Any]:
     jenis_rows = session.exec(select(KetAyamMkn)).all()
     jenis_today = sorted({
         str(r.Jenis).strip() for r in jenis_rows
-        if _to_date(r.Tgl) == today and str(r.Jenis or "").strip()
+        if _to_date(r.Tgl) == today and r.Jenis is not None
     })
     jenis_yest = sorted({
         str(r.Jenis).strip() for r in jenis_rows
-        if _to_date(r.Tgl) == yesterday and str(r.Jenis or "").strip()
+        if _to_date(r.Tgl) == yesterday and r.Jenis is not None
     })
 
-    vaksin_rows = session.exec(select(Ayamvaksin)).all()
+    vaksin_rows = session.execute(
+        text("SELECT Tgl, Vaksin, Obat, KetUmum FROM ayamvaksin")
+    ).fetchall()
+
+    def _has_vaksin_or_obat(row) -> bool:
+        v = str(_row_value(row, "Vaksin") or "").strip()
+        o = str(_row_value(row, "Obat") or "").strip()
+        k = str(_row_value(row, "KetUmum") or "").strip()
+        return bool(v or o or k)
+
     vaksin_today = [
-        {"vaksin": r.Vaksin, "obat": r.Obat, "keterangan": r.KetUmum}
+        {
+            "vaksin": str(_row_value(r, "Vaksin") or "").strip(),
+            "obat": str(_row_value(r, "Obat") or "").strip(),
+            "keterangan": str(_row_value(r, "KetUmum") or "").strip(),
+        }
         for r in vaksin_rows
-        if _to_date(r.Tgl) == today and (r.Vaksin or r.Obat)
+        if _to_date(_row_value(r, "Tgl")) == today and _has_vaksin_or_obat(r)
     ]
     vaksin_yest = [
-        {"vaksin": r.Vaksin, "obat": r.Obat, "keterangan": r.KetUmum}
+        {
+            "vaksin": str(_row_value(r, "Vaksin") or "").strip(),
+            "obat": str(_row_value(r, "Obat") or "").strip(),
+            "keterangan": str(_row_value(r, "KetUmum") or "").strip(),
+        }
         for r in vaksin_rows
-        if _to_date(r.Tgl) == yesterday and (r.Vaksin or r.Obat)
+        if _to_date(_row_value(r, "Tgl")) == yesterday and _has_vaksin_or_obat(r)
     ]
 
     return {

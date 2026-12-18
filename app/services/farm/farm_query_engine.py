@@ -201,7 +201,7 @@ def _build_today_vs_yesterday_summary(
     jenis_pakan = _by_day(
         data.get("ketayammkn", []),
         "Tgl",
-        lambda r: str(getattr(r, "Jenis", "") or "").strip(),
+        lambda r: str(getattr(r, "Jenis")).strip() if getattr(r, "Jenis", None) is not None else "",
     )
     vaksin = _by_day(
         data.get("ayamvaksin", []),
