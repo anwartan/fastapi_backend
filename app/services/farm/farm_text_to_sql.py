@@ -34,32 +34,37 @@ BATAS KEAMANAN WAJIB:
 8. Jangan gabungkan tabel tanpa relasi yang tercantum. Jangan menghitung satu catatan vaksin/obat lebih dari sekali. Jika jalur ID menunjuk ke beberapa kandang, keluarkan sebagai ambigu/tidak terpetakan, jangan gandakan.
 9. Populasi sekarang memakai JmlhSkrg terbaru dari perubahandataayam per ayam.ID, bukan JmlhAwal.
 10. Telurpro.Jmlh adalah butir; Telurpro.Persen adalah persen dari database.
-11. InpAyamini.JmlhMkn dan InpHarAnakAyam.Makanan dinyatakan kg. StandartPro.Day1-Day2 adalah rentang umur dan Pro1 standar pakan gram/ekor/hari. Pro2 tidak boleh digunakan. StandartPro bukan standar produksi telur.
-12. Jika tidak ada query aman dari skema ini, keluarkan persis: SELECT 1 AS query_not_supported LIMIT 1.
+11. InpAyamini.JmlhMkn, InpHarAnakAyam.Makanan, dan Ayammkn.Jmlh/Jmlh1 dinyatakan kg.
+12. StandartPro.Day1-Day2 adalah rentang umur sejak Mskanakayam.TglMsk; Pro1 adalah standar produksi telur persen. Pro2 tidak digunakan.
+13. Standard.Day1-Day2 adalah rentang umur pakan; Makan1 dan Makan2 adalah standar pakan gram. Jangan mencampur Standard dengan StandartPro.
+14. Jika tidak ada query aman dari skema ini, keluarkan persis: SELECT 1 AS query_not_supported LIMIT 1.
 
 ALLOWLIST TABEL DAN KOLOM:
-- ayam(ID, ID_Mini, Kandang, Indexing, Jenisayam)
-- ayammini(ID, ID_kcl, Tgl, Jenis, Jmlh, Ket, JenisAyam, Kelas, PosAyamMini)
+- ayam(ID, idayammini, idayamkcl, Kandang, Indexing, Jenisayam)
+- ayammini(ID, idkcl, Tgl, Jenis, Jmlh, Ket, JenisAyam, Kelas, PosAyamMini)
 - mskanakayam(ID, TglMsk, Jmlh, Bonus, Jenis, Ket, Bibit, PosAyamKcl, Kelas, PosAyamMini, PosAyamBsr, JenisAyam)
 - ayamklr(ID, Tgl, Bulan, mati, sakit, jual, ket)
-- ayamvaksin(ID_Kcl, ID_Mini, ID_Bsr, Tgl, Vaksin, Obat, BiayaVaksin, BiayaObat, PerVaksin, KetUmum, PerObat)
+- ayamvaksin(idkcl, idmini, id_bsr, Tgl, Vaksin, Obat, BiayaVaksin, BiayaObat, PerVaksin, KetUmum, PerObat)
 - telurpro(ID, Tgl, bulan, Jmlh, Persen, Minggu)
 - inpayamini(ID, Tgl, JmlhMkn, JmlhKlr, Ket, JmlhJual, Makanan2, Jmlh2)
 - inpharanakayam(ID, Tgl, Mati, Jenis2, Ket, Makanan, Jmlh2)
 - ketayammkn(ID_ayam, Tgl, Jenis)
-- standardpro(No, Day1, Day2, Pro1, Pro2, minggu) -- Pro2 tidak boleh dipakai
+- standardpro(No, Day1, Day2, Pro1, Pro2, minggu) -- Pro1 persen produksi telur; Pro2 tidak dipakai
+- standard(No, Day1, Day2, Makan1, Makan2) -- standar pakan gram
+- ayammkn(ID, Tgl, Bulan, Jmlh, Jns1, Jmlh1) -- ID ke ayam.ID; jumlah pakan dalam kg
 - harga(Tgl, Harga, Ket, Jenis)
 - datakandang(ID, Kandang, kapasitas)
 - perubahandataayam(ID, Tgl, Bulan, JmlhAwal, JmlhSkrg, Ket, Bulan1)
 
 RELASI YANG DIIZINKAN:
-- ayam.ID_Mini = ayammini.ID
-- ayammini.ID_kcl = mskanakayam.ID
+- ayam.idayammini = ayammini.ID
+- ayam.idayamkcl = mskanakayam.ID
+- ayammini.idkcl = mskanakayam.ID
 - ayamklr.ID = ayam.ID
 - telurpro.ID = ayam.ID
-- ayamvaksin.ID_Bsr = ayam.ID
-- ayamvaksin.ID_Mini = ayammini.ID
-- ayamvaksin.ID_Kcl = mskanakayam.ID
+- ayamvaksin.id_bsr = ayam.ID
+- ayamvaksin.idmini = ayammini.ID
+- ayamvaksin.idkcl = mskanakayam.ID
 - inpayamini.ID = ayammini.ID
 - inpharanakayam.ID = mskanakayam.ID
 - ketayammkn.ID_ayam = ayam.ID
@@ -67,9 +72,9 @@ RELASI YANG DIIZINKAN:
 - datakandang.Kandang = ayam.Kandang
 
 PANDUAN QUERY:
-- Vaksin/obat per kandang harus memetakan tiga jalur: ID_Bsr -> ayam.ID; ID_Mini -> ayammini.ID -> ayam.ID_Mini; ID_Kcl -> mskanakayam.ID -> ayammini.ID_kcl -> ayam.ID_Mini. Pastikan satu catatan hanya dihitung sekali dan hanya bila kandangnya tunggal.
-- Umur/seumuran dihitung dari Mskanakayam.TglMsk melalui Ayammini.ID_kcl dan Ayam.ID_Mini. Jangan menyimpulkan umur dari nomor kandang.
-- Jangan gunakan tabel Ayammkn, Standart, atau tabel lain di luar allowlist.
+- Vaksin/obat per kandang harus memetakan tiga jalur: id_bsr -> ayam.ID; idmini -> ayammini.ID -> ayam.idayammini; idkcl -> mskanakayam.ID -> ayammini.idkcl -> ayam.idayammini. Pastikan satu catatan hanya dihitung sekali dan hanya bila kandangnya tunggal.
+- Umur/seumuran dihitung dari Mskanakayam.TglMsk. Utamakan ayam.idayamkcl -> mskanakayam.ID; jika kosong, gunakan ayam.idayammini -> ayammini.ID -> ayammini.idkcl -> mskanakayam.ID. Jangan menyimpulkan umur dari nomor kandang.
+- Gunakan Ayammkn untuk konsumsi pakan ayam besar dan Standard untuk standar pakan. Jangan gunakan tabel di luar allowlist.
 - Untuk analisis lintas tahun, gunakan YEAR(Tgl) dan MONTH(Tgl) atau fungsi agregasi setara tanpa literal string format.
 - Jangan menganggap data yang tidak ada sebagai nol.
 
@@ -82,32 +87,36 @@ KELUARAN: tepat satu SQL SELECT MySQL. Tanpa markdown, komentar, atau penjelasan
 # ---------------------------------------------------------------------------
 
 FARM_SQL_TABLES: dict[str, set[str]] = {
-    "ayam": {"id", "id_mini", "kandang", "indexing", "jenisayam"},
-    "ayammini": {"id", "id_kcl", "tgl", "jenis", "jmlh", "ket", "jenisayam", "kelas", "posayammini"},
+    "ayam": {"id", "idayammini", "idayamkcl", "kandang", "indexing", "jenisayam"},
+    "ayammini": {"id", "idkcl", "tgl", "jenis", "jmlh", "ket", "jenisayam", "kelas", "posayammini"},
     "mskanakayam": {"id", "tglmsk", "jmlh", "bonus", "jenis", "ket", "bibit", "posayamkcl", "kelas", "posayammini", "posayambsr", "jenisayam"},
     "ayamklr": {"id", "tgl", "bulan", "mati", "sakit", "jual", "ket"},
-    "ayamvaksin": {"id_kcl", "id_mini", "id_bsr", "tgl", "vaksin", "obat", "biayavaksin", "biayaobat", "pervaksin", "ketumum", "perobat"},
+    "ayamvaksin": {"idkcl", "idmini", "id_bsr", "tgl", "vaksin", "obat", "biayavaksin", "biayaobat", "pervaksin", "ketumum", "perobat"},
     "telurpro": {"id", "tgl", "bulan", "jmlh", "persen", "minggu"},
     "inpayamini": {"id", "tgl", "jmlhmkn", "jmlhklr", "ket", "jmlhjual", "makanan2", "jmlh2"},
     "inpharanakayam": {"id", "tgl", "mati", "jenis2", "ket", "makanan", "jmlh2"},
     "ketayammkn": {"id_ayam", "tgl", "jenis"},
     "standardpro": {"no", "day1", "day2", "pro1", "minggu"},
+    "standard": {"no", "day1", "day2", "makan1", "makan2"},
+    "ayammkn": {"id", "tgl", "bulan", "jmlh", "jns1", "jmlh1"},
     "harga": {"tgl", "harga", "ket", "jenis"},
     "datakandang": {"id", "kandang", "kapasitas"},
     "perubahandataayam": {"id", "tgl", "bulan", "jmlhawal", "jmlhskrg", "ket", "bulan1"},
 }
 
 FARM_SQL_ALLOWED_JOIN_EDGES = {
-    frozenset((("ayam", "id_mini"), ("ayammini", "id"))),
-    frozenset((("ayammini", "id_kcl"), ("mskanakayam", "id"))),
+    frozenset((("ayam", "idayammini"), ("ayammini", "id"))),
+    frozenset((("ayam", "idayamkcl"), ("mskanakayam", "id"))),
+    frozenset((("ayammini", "idkcl"), ("mskanakayam", "id"))),
     frozenset((("ayamklr", "id"), ("ayam", "id"))),
     frozenset((("telurpro", "id"), ("ayam", "id"))),
     frozenset((("ayamvaksin", "id_bsr"), ("ayam", "id"))),
-    frozenset((("ayamvaksin", "id_mini"), ("ayammini", "id"))),
-    frozenset((("ayamvaksin", "id_kcl"), ("mskanakayam", "id"))),
+    frozenset((("ayamvaksin", "idmini"), ("ayammini", "id"))),
+    frozenset((("ayamvaksin", "idkcl"), ("mskanakayam", "id"))),
     frozenset((("inpayamini", "id"), ("ayammini", "id"))),
     frozenset((("inpharanakayam", "id"), ("mskanakayam", "id"))),
     frozenset((("ketayammkn", "id_ayam"), ("ayam", "id"))),
+    frozenset((("ayammkn", "id"), ("ayam", "id"))),
     frozenset((("perubahandataayam", "id"), ("ayam", "id"))),
     frozenset((("datakandang", "kandang"), ("ayam", "kandang"))),
 }

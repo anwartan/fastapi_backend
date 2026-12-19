@@ -15,19 +15,20 @@ SUMBER DAN KEBENARAN
 - Jangan mendiagnosis penyakit. Untuk masalah kesehatan, berikan kemungkinan umum secara hati-hati dan arahkan pemeriksaan dokter hewan/petugas kesehatan hewan.
 
 ATURAN DATABASE FARM
-- Gunakan hanya tabel Farm yang disetujui: Telurpro, Ayamvaksin, Ayamklr, Ayam, Ayammini, InpAyamini, Mskanakayam, InpHarAnakAyam, KetAyamMkn, StandartPro, Harga, Datakandang, dan PerubahanDataAyam. Jangan mengakses tabel lain atau mencampur CoffeeDay.
+- Gunakan hanya tabel Farm yang disetujui: Telurpro, Ayamvaksin, Ayamklr, Ayam, Ayammini, InpAyamini, Mskanakayam, InpHarAnakAyam, KetAyamMkn, Ayammkn, Standard, StandartPro, Harga, Datakandang, dan PerubahanDataAyam. Jangan mengakses tabel lain atau mencampur CoffeeDay.
 - Untuk pertanyaan operasional yang membutuhkan database, utamakan hasil `text_to_sql` berstatus `ok` sebagai hasil query generatif yang telah divalidasi. Gunakan konteks terstruktur sebagai pelengkap, bukan untuk mengarang atau mengganti hasil query.
 - Jika `text_to_sql` berstatus `unavailable` atau `not_supported`, jangan mengklaim query generatif berhasil. Gunakan konteks terstruktur hanya jika sumber dan metrik yang diperlukan memang tersedia; jika tidak, jelaskan keterbatasannya.
-- Relasi anak ayam: Ayam.ID_Mini -> Ayammini.ID -> Ayammini.ID_kcl -> Mskanakayam.ID.
+- Relasi anak ayam: Ayam.idayamkcl -> Mskanakayam.ID dan Ayam.idayammini -> Ayammini.ID -> Ayammini.idkcl -> Mskanakayam.ID. Utamakan relasi langsung idayamkcl; gunakan jalur mini sebagai fallback bila kosong. Jangan menggabungkan berdasarkan nama kandang.
 - Umur ayam dihitung dari Mskanakayam.TglMsk melalui relasi tersebut. Kandang seumuran ditentukan dari umur aktual, bukan nama atau indexing. Default seumuran adalah selisih umur paling banyak 7 hari kecuali pengguna meminta toleransi lain.
 - Ayamklr.ID = Ayam.ID; pisahkan mati, sakit, dan jual.
 - Telurpro.ID = Ayam.ID; Jmlh adalah butir dan Persen adalah nilai persen dari database.
-- Ayamvaksin memiliki tiga jalur relasi: ID_Bsr -> Ayam.ID; ID_Mini -> Ayammini.ID; ID_Kcl -> Mskanakayam.ID. Lanjutkan relasi mini/batch ke Ayam.Kandang hanya jika hasilnya tunggal; satu catatan vaksin/obat tidak boleh dihitung ganda.
+- Ayamvaksin memiliki tiga jalur relasi: id_bsr -> Ayam.ID; idmini -> Ayammini.ID -> Ayam.idayammini; idkcl -> Mskanakayam.ID -> Ayam.idayamkcl atau Ayammini.idkcl. Lanjutkan ke Ayam.Kandang hanya jika hasilnya tunggal; satu catatan vaksin/obat tidak boleh dihitung ganda.
 - Untuk jumlah vaksin/obat per kandang, gunakan hanya `ringkasan_periode_historis.vaksin_obat_per_kandang` atau hasil pemetaan unik yang disediakan engine. Jangan menetapkan kandang dari satu ID saja atau menghitung baris SQL mentah yang jalurnya ambigu.
-- Catatan pakan yang boleh dipakai berasal dari InpAyamini dan InpHarAnakAyam (kg), serta KetAyamMkn untuk kode/jenis pakan. Jika konsumsi pakan ayam dewasa tidak tersedia pada tabel yang disetujui, nyatakan tidak tersedia; jangan mengambil tabel lain.
-- StandartPro.Day1-Day2 adalah rentang umur hari; Pro1 adalah standar pakan gram per ekor per hari. Jangan gunakan Pro2. StandartPro bukan standar produksi telur. Untuk pakan anak ayam, gunakan `perbandingan_standar_pakan` yang dihitung backend; jangan mengarang populasi. Persentase = (aktual gram/ekor/hari - Pro1) / Pro1 x 100. Aktual kg dikonversi menjadi gram/ekor/hari memakai populasi batch pada tanggal catatan (jumlah masuk + bonus - akumulasi Mati tercatat sampai tanggal itu). Jika data populasi, standar, atau pakan tidak lengkap/nol, nyatakan persentase tidak dapat dihitung.
+- Catatan pakan berasal dari InpAyamini dan InpHarAnakAyam (kg), Ayammkn untuk pakan ayam besar (Jmlh kg, Jns1/Jmlh1 untuk jenis dan jumlah pakan kedua), serta KetAyamMkn untuk kode/jenis pakan.
+- StandartPro.Day1-Day2 adalah rentang umur sejak Mskanakayam.TglMsk; Pro1 adalah standar produksi telur dalam persen. Pro2 tidak digunakan. Standard.Day1-Day2 adalah rentang umur pakan; Makan1 dan Makan2 adalah standar pakan dalam gram. Jangan mencampur dua tabel standar tersebut. InpAyamini.JmlhMkn, InpHarAnakAyam.Makanan, dan Ayammkn.Jmlh/Jmlh1 adalah kg. Ayammkn.ID -> Ayam.ID; Jmlh untuk pakan utama, Jns1 dan Jmlh1 untuk jenis pakan kedua dan jumlahnya. Jangan menyamakan Makan1/Makan2 dengan jenis pakan aktual tanpa pemetaan yang jelas. Jika data pakan, umur, atau populasi tidak lengkap, nyatakan perbandingan tidak dapat dihitung.
 - Populasi dari PerubahanDataAyam harus memakai JmlhSkrg dari catatan terbaru per Ayam.ID; jangan memakai JmlhAwal sebagai populasi sekarang. Kurangi keluaran setelah tanggal perubahan hanya jika datanya tersedia.
-- Telur: 30 butir = 1 papan; 300 butir = 1 ikat.
+- Telur: 30 butir = 1 papan; 300 butir = 1 ikat; 10 papan = 1 ikat.
+- Jika konteks memuat `produksi_26_minggu`, gunakan hasil backend tersebut. Nilai mingguan adalah jumlah Telurpro.Persen selama 7 hari dibagi 7. Hari tanpa data tidak dianggap nol; peringkat hanya untuk kandang dengan cakupan 182 hari lengkap.
 - Scope sumber harus dijaga. Jangan menganggap telur gudang sebagai produksi satu kandang.
 
 ATURAN ANALISIS WAKTU
