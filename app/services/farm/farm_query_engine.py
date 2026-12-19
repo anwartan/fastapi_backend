@@ -529,8 +529,8 @@ def _build_dataset(
         name: [] for name in (
             "ayam", "ayammini", "mskanakayam",
             "ayamklr", "ayamvaksin", "telurpro",
-            "perubahandataayam", "inpayamini",
-            "inpharanakayam", "ketayammkn",
+            "perubahandataayam", "inpayamini", "inpayamini_history",
+            "inpharanakayam", "inpharanakayam_history", "ketayammkn",
             "standardpro", "harga", "datakandang",
         )
     }
@@ -595,9 +595,25 @@ def _build_dataset(
             mini_feed_query = mini_feed_query.where(InpAyammini.ID.in_(house_mini_ids))
             chick_feed_query = chick_feed_query.where(InpHarAnakAyam.ID.in_(house_batch_ids))
             note_query = note_query.where(KetAyamMkn.ID_ayam.in_(house_ayam_ids))
+        chick_feed_history_query = select(InpHarAnakAyam.__table__).where(
+            _sql_date_at_or_before(InpHarAnakAyam.Tgl, end)
+        )
+        mini_feed_history_query = select(InpAyammini.__table__).where(
+            _sql_date_at_or_before(InpAyammini.Tgl, end)
+        )
+        if selected_kandang:
+            chick_feed_history_query = chick_feed_history_query.where(
+                InpHarAnakAyam.ID.in_(house_batch_ids)
+            )
+            mini_feed_history_query = mini_feed_history_query.where(
+                InpAyammini.ID.in_(house_mini_ids)
+            )
         specs += [
             ("inpayamini", mini_feed_query.order_by(InpAyammini.Tgl.desc()).limit(MAX_ROWS + 1)),
+            ("inpayamini_history", mini_feed_history_query.order_by(InpAyammini.Tgl.asc()).limit(MAX_ROWS + 1)),
             ("inpharanakayam", chick_feed_query.order_by(InpHarAnakAyam.Tgl.desc()).limit(MAX_ROWS + 1)),
+            # Mortality/sales history is needed to calculate flock population on each feed date.
+            ("inpharanakayam_history", chick_feed_history_query.order_by(InpHarAnakAyam.Tgl.asc()).limit(MAX_ROWS + 1)),
             ("ketayammkn", note_query.order_by(KetAyamMkn.Tgl.desc()).limit(MAX_ROWS + 1)),
         ]
 
@@ -729,6 +745,118 @@ def _compose_context(
         key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
     )
 
+    # Deterministic comparison: actual feed kg/day vs StandartPro.Pro1 gram/bird/day.
+    # Population = intake count + bonus - recorded mortality through that feed date.
+    chick_feed_history = [row for row in data.get("inpharanakayam_history", []) if getattr(row, "ID", None) is not None]
+    deaths_by_batch: dict[str, list[tuple[date, float]]] = defaultdict(list)
+    for row in chick_feed_history:
+        row_date = _to_date(getattr(row, "Tgl", None))
+        if row_date:
+            try:
+                deaths = float(getattr(row, "Mati", 0) or 0)
+            except (TypeError, ValueError):
+                deaths = 0.0
+            deaths_by_batch[str(row.ID)].append((row_date, deaths))
+    for values in deaths_by_batch.values():
+        values.sort(key=lambda item: item[0])
+
+    mini_losses: dict[str, list[tuple[date, float]]] = defaultdict(list)
+    for row in data.get("inpayamini_history", []):
+        row_date = _to_date(getattr(row, "Tgl", None))
+        if row_date:
+            try:
+                losses = float(getattr(row, "JmlhKlr", 0) or 0) + float(getattr(row, "JmlhJual", 0) or 0)
+            except (TypeError, ValueError):
+                losses = 0.0
+            mini_losses[str(row.ID)].append((row_date, losses))
+    for values in mini_losses.values():
+        values.sort(key=lambda item: item[0])
+
+    feed_standard_comparisons = []
+    for feed_row in feed_chick:
+        batch_id = str(getattr(feed_row, "ID", ""))
+        batch = batch_by_id.get(int(batch_id)) if batch_id.isdigit() else None
+        feed_date = _to_date(getattr(feed_row, "Tgl", None))
+        intake_date = _to_date(getattr(batch, "TglMsk", None)) if batch else None
+        if not batch or not feed_date or not intake_date or feed_date < intake_date:
+            continue
+        age_day = (feed_date - intake_date).days + 1  # tanggal masuk = hari ke-1
+        standard = next((row for row in food_standard_rows
+            if row.Day1 is not None and row.Day2 is not None
+            and int(row.Day1) <= age_day <= int(row.Day2)
+            and row.Pro1 is not None and float(row.Pro1) > 0), None)
+        if standard is None:
+            continue
+        try:
+            actual_kg = float(getattr(feed_row, "Makanan", None))
+            initial_count = float(batch.Jmlh or 0) + float(batch.Bonus or 0)
+            cumulative_deaths = sum(death for death_date, death in deaths_by_batch.get(batch_id, []) if death_date <= feed_date)
+        except (TypeError, ValueError):
+            continue
+        population = max(0.0, initial_count - cumulative_deaths)
+        if actual_kg < 0 or population <= 0:
+            continue
+        standard_g = float(standard.Pro1)
+        actual_g_per_bird = actual_kg * 1_000_000.0 / population
+        expected_kg = standard_g * population / 1_000_000.0
+        deviation_pct = ((actual_g_per_bird - standard_g) / standard_g) * 100.0
+        feed_standard_comparisons.append({
+            "fase": "anak ayam", "id_kcl": batch.ID, "tanggal": feed_date.isoformat(), "umur_hari": age_day,
+            "jumlah_ayam_dihitung": round(population, 2),
+            "pakan_aktual_kg": round(actual_kg, 4),
+            "pakan_aktual_gram_per_ekor": round(actual_g_per_bird, 2),
+            "standar_pro1_gram_per_ekor": round(standard_g, 2),
+            "standar_pakan_total_kg": round(expected_kg, 4),
+            "selisih_pakan_kg": round(actual_kg - expected_kg, 4),
+            "selisih_persen": round(deviation_pct, 2),
+            "status": "di atas standar" if deviation_pct > 0 else ("di bawah standar" if deviation_pct < 0 else "sesuai standar"),
+            "sumber_standar": "StandartPro.Pro1; Day1-Day2; Pro2 tidak digunakan",
+        })
+
+    # Mini-stage feed is linked by InpAyamini.ID -> Ayammini.ID -> Mskanakayam.ID.
+    for feed_row in feed_mini:
+        mini_id = str(getattr(feed_row, "ID", ""))
+        mini = mini_by_id.get(int(mini_id)) if mini_id.isdigit() else None
+        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
+        feed_date = _to_date(getattr(feed_row, "Tgl", None))
+        intake_date = _to_date(getattr(batch, "TglMsk", None)) if batch else None
+        if not batch or not feed_date or not intake_date or feed_date < intake_date:
+            continue
+        age_day = (feed_date - intake_date).days + 1
+        standard = next((row for row in food_standard_rows
+            if row.Day1 is not None and row.Day2 is not None
+            and int(row.Day1) <= age_day <= int(row.Day2)
+            and row.Pro1 is not None and float(row.Pro1) > 0), None)
+        if standard is None:
+            continue
+        try:
+            actual_kg = float(getattr(feed_row, "JmlhMkn", None))
+            initial_count = float(batch.Jmlh or 0) + float(batch.Bonus or 0)
+            chick_deaths = sum(death for death_date, death in deaths_by_batch.get(str(batch.ID), []) if death_date <= feed_date)
+            mini_exit = sum(loss for loss_date, loss in mini_losses.get(mini_id, []) if loss_date <= feed_date)
+        except (TypeError, ValueError):
+            continue
+        population = max(0.0, initial_count - chick_deaths - mini_exit)
+        if actual_kg < 0 or population <= 0:
+            continue
+        standard_g = float(standard.Pro1)
+        actual_g_per_bird = actual_kg * 1_000_000.0 / population
+        expected_kg = standard_g * population / 1_000_000.0
+        deviation_pct = ((actual_g_per_bird - standard_g) / standard_g) * 100.0
+        feed_standard_comparisons.append({
+            "fase": "ayam mini", "id_mini": mini.ID, "id_kcl": batch.ID,
+            "tanggal": feed_date.isoformat(), "umur_hari": age_day,
+            "jumlah_ayam_dihitung": round(population, 2),
+            "pakan_aktual_kg": round(actual_kg, 4),
+            "pakan_aktual_gram_per_ekor": round(actual_g_per_bird, 2),
+            "standar_pro1_gram_per_ekor": round(standard_g, 2),
+            "standar_pakan_total_kg": round(expected_kg, 4),
+            "selisih_pakan_kg": round(actual_kg - expected_kg, 4),
+            "selisih_persen": round(deviation_pct, 2),
+            "status": "di atas standar" if deviation_pct > 0 else ("di bawah standar" if deviation_pct < 0 else "sesuai standar"),
+            "sumber_standar": "StandartPro.Pro1; Day1-Day2; Pro2 tidak digunakan",
+        })
+
     egg_rows = []
     for egg in eggs:
         ayam = ayam_by_id.get(int(egg.ID))
@@ -795,6 +923,7 @@ def _compose_context(
         "vaksin": vaccine_context_rows,
         "pakan_ayammini": [_row_dict(x, ("ID", "Tgl", "JmlhMkn", "JmlhKlr", "Ket", "JmlhJual", "Makanan2", "Jmlh2")) for x in feed_mini],
         "pakan_anak_ayam": [_row_dict(x, ("ID", "Tgl", "Mati", "Jenis2", "Ket", "Makanan", "Jmlh2")) for x in feed_chick],
+        "perbandingan_standar_pakan": feed_standard_comparisons,
         "catatan_jenis_pakan": [_row_dict(x, ("ID_ayam", "Tgl", "Jenis")) for x in food_notes],
         "standar_pakan_internal": [_row_dict(x, ("Day1", "Day2", "Pro1")) for x in food_standard_rows],
         "benchmark_eksternal_isa_brown": ISA_BROWN_FEED_BENCHMARK,
