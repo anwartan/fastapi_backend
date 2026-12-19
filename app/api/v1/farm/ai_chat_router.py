@@ -1,6 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 import json
+import os
 import re
 import time
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,12 +12,20 @@ from app.auth import get_current_user_farm
 from app.database import SessionDB1
 from app.model.farm.ai_memory import FarmAIConversation, FarmAIMessage, FarmAIFeedback, FarmAIKnowledge
 from app.services.farm.farm_ai_service import ask_farm_ai
-from app.services.farm.external_research import research_farm_question, format_research_context
+from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
+from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
+from app.services.farm.farm_token_utils import (
+    compact_farm_context, estimate_payload_tokens, estimate_text_tokens,
+    estimate_messages_tokens, fit_payload_to_token_budget,
+)
+from app.services.farm.external_research import (
+    research_farm_question, format_research_context, needs_external_research,
+)
 from app.api.v1.farm.intelligence_router import _require_farm_ai_level
 from app.model.farm.ai_manual_scan import FarmAIManualScan
 from app.model.farm.ai_warning_state import FarmAIWarningAck
 from app.services.farm.scan_explanasion import add_ai_explanations
-from app.services.farm.learning import CHAT_RULES, apply_notes, load_notes
+from app.services.farm.learning import apply_notes, load_notes
 from app.services.farm.global_learning import contribute_global_learning, global_knowledge_for_question
 
 router = APIRouter()
@@ -26,6 +35,9 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     conversation_id: int | None = None
     warning_id: str | None = Field(default=None, max_length=120)
+    date_from: date | None = None
+    date_to: date | None = None
+    force_continue: bool = False
 
 
 class FeedbackRequest(BaseModel):
@@ -43,7 +55,9 @@ class ReviewRequest(BaseModel):
 
 class ContextPreviewRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
-    days: int = Field(default=14, ge=1, le=90)
+    days: int = Field(default=14, ge=1)
+    date_from: date | None = None
+    date_to: date | None = None
 
 
 def _user_key(user: dict) -> str:
@@ -94,6 +108,8 @@ def preview_context(
                 session=session,
                 question=request.question,
                 days=request.days,
+                start_date=request.date_from,
+                end_date=request.date_to,
             ),
         }
     except ValueError as exc:
@@ -134,25 +150,37 @@ def chat(
         ).first()
         if not conversation:
             raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
+        conversation_id: int | None = int(conversation.ID)
     else:
-        conversation = FarmAIConversation(
-            UserKey=user_key,
-            Title=request.message.strip()[:100],
-        )
-        session.add(conversation)
-        session.commit()
-        session.refresh(conversation)
-
-    conversation_id = int(conversation.ID)
+        # Do not persist an empty conversation before the token confirmation.
+        # If the user cancels, no empty history record is left behind.
+        conversation = None
+        conversation_id = None
 
     try:
         from app.services.farm.farm_query_engine import build_question_context
 
-        farm_context = build_question_context(
-            session=session,
-            question=request.message,
-            days=14,
-        )
+        local_query_plan = plan_farm_query(request.message, allow_model=False)
+        if local_query_plan.get("use_database"):
+            farm_context = build_question_context(
+                session=session,
+                question=request.message,
+                days=14,
+                start_date=request.date_from,
+                end_date=request.date_to,
+                planned_domains=set(local_query_plan.get("domains") or []),
+                query_plan=local_query_plan,
+            )
+        else:
+            farm_context = {
+                "database_scope": "Farm / SessionDB1",
+                "database_used": False,
+                "selected_domains": [],
+                "period": None,
+                "data": {},
+                "source_status": {},
+                "note": "Belum ada kebutuhan data operasional Farm yang terdeteksi secara lokal.",
+            }
         logger.info(
             "[FARM AI CHAT] Context selesai: %.2f detik",
             time.perf_counter() - request_start,
@@ -198,16 +226,19 @@ def chat(
             logger.exception("Gagal membaca warning terkait chat")
             raise HTTPException(status_code=500, detail="Gagal membaca detail warning.")
 
-    history_rows = session.exec(
-        select(FarmAIMessage)
-        .where(
-            FarmAIMessage.ConversationID == conversation.ID,
-            FarmAIMessage.UserKey == user_key,
-        )
-        .order_by(FarmAIMessage.CreatedAt.desc())
-        .limit(6)
-    ).all()
-    history = list(reversed(history_rows))
+    if conversation is not None:
+        history_rows = session.exec(
+            select(FarmAIMessage)
+            .where(
+                FarmAIMessage.ConversationID == conversation.ID,
+                FarmAIMessage.UserKey == user_key,
+            )
+            .order_by(FarmAIMessage.CreatedAt.desc())
+            .limit(6)
+        ).all()
+        history = list(reversed(history_rows))
+    else:
+        history = []
 
     logger.info(
         "[FARM AI CHAT] History selesai: %.2f detik",
@@ -237,6 +268,146 @@ def chat(
         logger.exception("Gagal membaca catatan lapangan")
         notes = []
 
+    # Soft token-cost confirmation happens before external research or the model call.
+    # A user approval retries the same request with force_continue=True.
+    preflight_payload = {
+        "question": request.message.strip(),
+        "farm_context": farm_context,
+        "warnings": anomalies,
+        "knowledge": knowledge,
+        "notes": notes,
+        "history": history_payload,
+    }
+    should_research_externally = needs_external_research(request.message)
+    research_reserve = 6500 if should_research_externally else 300
+    # Reserve tokens for the generative SQL planner whenever Farm data is queried.
+    planner_reserve = 2500 if local_query_plan.get("use_database") else (
+        2500 if any(term in request.message.lower() for term in (
+            "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
+            "kematian", "vaksin", "obat", "seumuran", "umur ayam",
+        )) else 0
+    )
+    system_estimate, token_method = estimate_text_tokens(FARM_SYSTEM_PROMPT, os.getenv("FARM_OPENAI_MODEL"))
+    payload_estimate, _ = estimate_payload_tokens(preflight_payload, os.getenv("FARM_OPENAI_MODEL"))
+    estimated_prompt_tokens = system_estimate + payload_estimate + research_reserve + planner_reserve
+    logger.info(
+        "[FARM AI TOKENS] preflight=%s method=%s research_reserve=%s",
+        estimated_prompt_tokens, token_method, research_reserve + planner_reserve,
+    )
+    try:
+        confirmation_threshold = max(1000, int(os.getenv("FARM_CONFIRM_INPUT_TOKENS", "20000")))
+    except ValueError:
+        confirmation_threshold = 20000
+    if estimated_prompt_tokens > confirmation_threshold and not request.force_continue:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "confirmation_required": True,
+                "estimated_tokens": estimated_prompt_tokens,
+                "threshold_tokens": confirmation_threshold,
+                "conversation_id": conversation_id,
+                "message": (
+                    "Analisis ini membutuhkan pemrosesan lebih besar dari batas konfirmasi. "
+                    "Apakah Anda ingin melanjutkan?"
+                ),
+            },
+        )
+
+    # Local intent only chooses which safe Farm context domains to preload.
+    # The real generative SQL SELECT is produced separately after token confirmation,
+    # then validated by SQLGlot before it can run on SessionDB1.
+    query_plan = local_query_plan
+    question_lower = request.message.lower()
+    farm_operational_hint = any(term in question_lower for term in (
+        "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
+        "kematian", "vaksin", "obat", "seumuran", "umur ayam",
+    )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
+    if not query_plan.get("use_database") and farm_operational_hint:
+        query_plan = plan_farm_query(request.message, allow_model=True)
+        if query_plan.get("use_database") and query_plan.get("domains"):
+            try:
+                farm_context = build_question_context(
+                    session=session,
+                    question=request.message,
+                    days=14,
+                    start_date=request.date_from,
+                    end_date=request.date_to,
+                    planned_domains=set(query_plan["domains"]),
+                    query_plan=query_plan,
+                )
+            except Exception:
+                session.rollback()
+                logger.exception("Text-to-SQL query plan gagal dikompilasi; memakai konteks aman awal")
+                query_plan = local_query_plan
+        elif not query_plan.get("use_database"):
+            farm_context = {
+                "database_scope": "Farm / SessionDB1",
+                "database_used": False,
+                "selected_domains": [],
+                "period": None,
+                "data": {},
+                "source_status": {},
+                "note": "Pertanyaan tidak membutuhkan data operasional database Farm.",
+            }
+
+    # Re-check the confirmation threshold after a vague Farm question is classified
+    # and its minimal SQL context has been assembled. This still happens before web
+    # research and before the final answer-model call.
+    post_plan_payload = {
+        "question": request.message.strip(),
+        "farm_context": farm_context,
+        "warnings": anomalies,
+        "knowledge": knowledge,
+        "notes": notes,
+        "history": history_payload,
+    }
+    post_plan_data_tokens, _ = estimate_payload_tokens(post_plan_payload, os.getenv("FARM_OPENAI_MODEL"))
+    post_plan_estimate = system_estimate + post_plan_data_tokens + research_reserve + (planner_reserve if query_plan.get("use_database") else 0)
+    if post_plan_estimate > confirmation_threshold and not request.force_continue:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "confirmation_required": True,
+                "estimated_tokens": post_plan_estimate,
+                "threshold_tokens": confirmation_threshold,
+                "conversation_id": conversation_id,
+                "message": (
+                    "Rencana analisis membutuhkan konteks tambahan. Apakah Anda ingin melanjutkan?"
+                ),
+            },
+        )
+
+    # Real generative Text-to-SQL runs only after the token confirmation gate.
+    # The generated SQL is validated before execution and is never exposed to the answer UI.
+    planner_usage_summary: dict[str, Any] = {}
+    if query_plan.get("use_database") and farm_context.get("period"):
+        try:
+            # Release the DB transaction before waiting on the SQL-generation provider.
+            session.commit()
+            generated_sql_result = execute_generated_farm_sql(
+                session=session,
+                question=request.message,
+                period=farm_context["period"],
+                selected_house=farm_context.get("selected_kandang"),
+            )
+            generated_sql_result.pop("sql", None)
+            planner_usage = generated_sql_result.pop("planner_usage", {}) or {}
+            planner_usage_summary = dict(planner_usage)
+            logger.info(
+                "[FARM AI TEXT-TO-SQL] status=%s rows=%s model=%s cached_tokens=%s",
+                generated_sql_result.get("status"), generated_sql_result.get("row_count"),
+                generated_sql_result.get("model"), planner_usage.get("farm_cached_tokens", 0),
+            )
+            farm_context["text_to_sql"] = generated_sql_result
+        except Exception as exc:
+            session.rollback()
+            farm_context["text_to_sql"] = {
+                "status": "unavailable",
+                "reason": type(exc).__name__,
+                "note": "Query generatif tidak dijalankan. Gunakan hanya konteks SQLAlchemy terstruktur yang berhasil dibaca; jangan mengarang data.",
+            }
+            logger.exception("[FARM AI TEXT-TO-SQL] Query generatif gagal divalidasi/dijalankan")
+
     try:
         session.commit()
     except Exception:
@@ -244,13 +415,7 @@ def chat(
         logger.exception("Gagal menutup transaksi sebelum riset eksternal")
         raise HTTPException(status_code=503, detail="Koneksi database Farm bermasalah. Silakan coba kembali.")
 
-    research_terms = (
-        "penyakit", "gejala", "virus", "bakteri", "vaksin apa", "rekomendasi vaksin",
-        "jurnal", "penelitian", "referensi", "standar internasional", "usda", "aviagen",
-        "cara mengobati", "pengobatan", "diagnosis", "ilmiah", "literatur",
-    )
-    needs_external_research = any(term in request.message.lower() for term in research_terms)
-    if needs_external_research:
+    if should_research_externally:
         external_research = research_farm_question(request.message)
         research_context = format_research_context(external_research)
     else:
@@ -262,94 +427,83 @@ def chat(
         time.perf_counter() - request_start,
     )
 
-    system_prompt = f"""
-Kamu adalah Ternak AI Intelligence, analis operasional peternakan ayam.
-Jawab dalam Bahasa Indonesia yang jelas, teliti, profesional, dan mudah dipahami.
-
-ATURAN KERJA WAJIB:
-1. Gunakan DATA DATABASE TERBARU yang disediakan di bawah sebagai sumber angka utama.
-2. Konteks database ini dibuat ulang pada setiap pesan. Jika riwayat percakapan bertentangan
-   dengan data database saat ini, utamakan data database saat ini.
-3. Jangan mengarang angka, nama kandang, tanggal, ID, kapasitas, relasi, atau satuan.
-4. Jangan menganggap data yang gagal dibaca atau tidak ditemukan sebagai angka nol.
-5. Bedakan FAKTA DATABASE, PERHITUNGAN, INDIKASI, HIPOTESIS, dan REKOMENDASI.
-6. Sebutkan tanggal/periode data. Untuk data populasi dari PerubahanDataAyam, WAJIB
-   gunakan JmlhSkrg sebagai jumlah setelah perubahan/jumlah terkini pada catatan tersebut;
-   JANGAN memakai JmlhAwal sebagai populasi terkini. Selisih perubahan = JmlhSkrg - JmlhAwal.
-   Pilih catatan terbaru yang valid dan jangan menjumlahkan riwayat tanggal yang berbeda.
-7. Jangan menganggap data telur gudang sebagai data satu kandang. Ikuti catatan scope sumber.
-8. Relasi TempLangsirMkn.Kandang ke Ayam.Indexing masih berupa pencocokan nilai/index,
-   bukan foreign key yang dideklarasikan. Jelaskan batasan ini jika relevan.
-9. Jika pengguna bertanya tentang satu kandang, fokus pada kandang yang terpilih dan jangan
-   mencampur angka kandang lain. KECUALI untuk pertanyaan perbandingan (seperti mencari atau
-   membandingkan kandang seumuran): gunakan `data.umur_semua_kandang`, `data.aturan_seumuran`,
-   dan bandingkan data performa masing-masing kandang yang sudah disertakan di konteks.
-10. Jika nama kandang tidak cocok dengan daftar kandang, jangan menebak. Minta nama kandang
-    persis atau jelaskan bahwa kandang belum ditemukan.
-11. Jika data tidak cukup, jelaskan tabel/kolom apa yang belum tersedia.
-12. Gunakan `ringkasan_tren_14_hari` sebagai konteks tren 2 minggu (14 hari penuh), lalu bandingkan
-    data hari ini dengan kemarin secara terpisah menggunakan `perbandingan_hari_ini_vs_kemarin`.
-13. Jangan menganggap tanggal tanpa pencatatan sebagai nol atau menyimpulkan aktivitas tidak dilakukan
-    hanya karena tidak ada catatan. Jika vaksin/obat hari ini & kemarin null, sebutkan catatan
-    `terakhir_dalam_14_hari` jika tersedia.
-14. Jangan mendiagnosis penyakit. Berikan indikasi operasional dan sarankan pemeriksaan petugas
-    kesehatan hewan/dokter hewan bila terkait sakit atau kematian.
-15. Standar makanan hanya berasal dari tabel `standard` melalui class Python `Standart`.
-    Day1-Day2 adalah rentang umur ayam dalam hari; Makan1 dan Makan2 adalah standar gram pakan per
-    ekor per hari. Jangan memakai tabel `standardpro` atau kolom Pro1/Pro2 sebagai standar makanan.
-16. Data pakan ayam dewasa berasal dari `ayammkn`: cocokkan AyamMkn.ID dengan Ayam.ID.
-    Jmlh adalah jumlah pakan utama dalam kg. Jika Jns1 dan Jmlh1 tersedia, baca sebagai jenis pakan
-    kedua dan jumlah pakan kedua dalam kg; jangan gabungkan tanpa menjelaskan.
-17. Benchmark ISA Brown adalah referensi eksternal untuk ayam yang jenisnya memang ISA Brown.
-    Tampilkan terpisah dari standar internal `standard`, sebutkan rentang umur dan sumbernya.
-
-FORMAT JAWABAN WAJIB (Markdown yang rapi dan langsung ke inti):
-- Buka dengan 1-2 kalimat kesimpulan utama (apakah kondisi secara umum membaik, stabil, atau ada penurunan/anomali yang perlu dicek).
-- Jika pertanyaan menyangkut kondisi kandang/operasional/evaluasi/perbandingan, WAJIB tampilkan 2 bagian ini secara berurutan:
-
-  ### 1. Perbandingan Hari Ini vs Kemarin
-  Gunakan `perbandingan_hari_ini_vs_kemarin` dari konteks database. Buat tabel Markdown dengan kolom:
-  | Kategori | Kemarin (Tgl) | Hari Ini (Tgl) | Perubahan / Status |
-  Wajib mencakup semua kategori berikut (jangan ada yang dilewati):
-  - Produksi telur (butir & %)
-  - Kematian & ayam sakit (ekor)
-  - Pakan ayam dewasa (kg)
-  - Jenis pakan yang diberikan
-  - Vaksin & obat yang dicatat
-  Jika nilainya `null`, tulis **Tidak tercatat** (JANGAN ditulis 0).
-
-  ### 2. Konteks Tren 2 Minggu (14 Hari)
-  Gunakan `ringkasan_tren_14_hari` untuk merangkum tren 14 hari penuh (apakah hari ini sedang membaik setelah semalam turun, atau memang sedang tren turun/naik terus).
-
-- Tutup dengan **Kesimpulan & Saran Tindakan** dalam 2-4 poin singkat yang praktis dan langsung bisa dilakukan di kandang.
-- Jangan menampilkan dump JSON mentah. Jangan menulis ulang pertanyaan pengguna.
-
-KONTEKS DATABASE FARM (LIVE):
-{json.dumps(farm_context, ensure_ascii=False, default=str)}
-
-WARNING YANG DIPILIH:
-{json.dumps(anomalies, ensure_ascii=False, default=str)}
-
-PENGETAHUAN YANG TELAH DISETUJUI:
-{json.dumps(knowledge, ensure_ascii=False, default=str)}
-
-{CHAT_RULES.format(today=datetime.now().strftime("%d-%m-%Y"), notes=json.dumps(notes, ensure_ascii=False))}
-
-HASIL RISET EKSTERNAL (gunakan hanya jika relevan; sumber dan tanggal wajib dipertahankan):
-{research_context}
-
-ATURAN SUMBER EKSTERNAL:
-- Bedakan sumber ilmiah peer-reviewed, lembaga resmi, manual veteriner, dan situs umum.
-- Cantumkan sitasi [S1], [S2], dan seterusnya pada klaim yang didukung.
-- Jangan membuat judul, penulis, tanggal, DOI, hasil penelitian, atau URL yang tidak tersedia.
-- Jika hasil riset tidak tersedia, katakan pencarian eksternal gagal/tidak menemukan sumber.
-- Untuk penyakit hewan, jangan mendiagnosis; jelaskan diagnosis banding dan perlunya dokter hewan/lab.
-""".strip()
-
-    messages = [{"role": "system", "content": system_prompt}]
+    # Static system prefix is identical across requests so supported providers can
+    # automatically reuse prompt-cache blocks. All variable farm data stays in the user turn.
+    farm_context = compact_farm_context(farm_context)
+    dynamic_payload = {
+        "pertanyaan": request.message.strip(),
+        "rencana_query": query_plan,
+        "periode_analisis": farm_context.get("period"),
+        "konteks_database_farm": farm_context,
+        "warning_dipilih": anomalies,
+        "pengetahuan_disetujui": knowledge,
+        "catatan_pembelajaran": {
+            "tanggal_hari_ini": datetime.now().strftime("%d-%m-%Y"),
+            "catatan": notes,
+        },
+        "riset_eksternal": {
+            "status": external_research.get("status", "not_needed"),
+            "konteks": research_context,
+        },
+    }
+    dynamic_user_prompt = (
+        "Jawab pertanyaan pengguna berdasarkan data dan referensi yang tersedia. "
+        "Pilih format yang paling membantu; jangan tampilkan data mentah.\n\n"
+        + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
+    )
+    messages = [{"role": "system", "content": FARM_SYSTEM_PROMPT}]
     for item in history_payload:
         messages.append(item)
-    messages.append({"role": "user", "content": request.message.strip()})
+    messages.append({"role": "user", "content": dynamic_user_prompt})
+
+    estimated_prompt_tokens, token_method = estimate_messages_tokens(messages, os.getenv("FARM_OPENAI_MODEL"))
+    try:
+        hard_input_tokens = max(1000, int(os.getenv("FARM_HARD_INPUT_TOKENS", "100000")))
+    except ValueError:
+        hard_input_tokens = 100000
+
+    if estimated_prompt_tokens > hard_input_tokens:
+        # Trim optional details progressively. The SQL historical aggregate and
+        # requested period remain intact; old chat history is discarded first.
+        history_payload = history_payload[-2:]
+        dynamic_payload, fitted_payload_tokens, compaction_steps = fit_payload_to_token_budget(
+            dynamic_payload,
+            max_tokens=max(500, hard_input_tokens - system_estimate - 1200),
+            model=os.getenv("FARM_OPENAI_MODEL"),
+        )
+        if compaction_steps:
+            dynamic_payload["keterangan_pemadatan_konteks"] = (
+                "Sebagian detail baris, catatan, atau referensi diringkas untuk batas teknis model. "
+                "Ringkasan agregat SQL dan periode analisis dipertahankan. Jangan menganggap detail "
+                "yang tidak disertakan sebagai nol atau tidak pernah terjadi."
+            )
+        dynamic_user_prompt = (
+            "Jawab pertanyaan pengguna berdasarkan data dan referensi yang tersedia. "
+            "Pilih format yang paling membantu; jangan tampilkan data mentah.\n\n"
+            + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
+        )
+        messages = [{"role": "system", "content": FARM_SYSTEM_PROMPT}]
+        messages.extend(history_payload)
+        messages.append({"role": "user", "content": dynamic_user_prompt})
+        estimated_prompt_tokens, token_method = estimate_messages_tokens(messages, os.getenv("FARM_OPENAI_MODEL"))
+        logger.info(
+            "[FARM AI TOKENS] compaction_steps=%s payload_tokens=%s",
+            compaction_steps, fitted_payload_tokens,
+        )
+
+    if estimated_prompt_tokens > hard_input_tokens:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "Konteks analisis masih melebihi batas teknis model setelah diringkas. "
+                "Periode tidak dibatasi; pecah analisis menjadi kandang atau metrik yang lebih spesifik."
+            ),
+        )
+
+    logger.info(
+        "[FARM AI TOKENS] final_input=%s method=%s hard_limit=%s",
+        estimated_prompt_tokens, token_method, hard_input_tokens,
+    )
 
     try:
         reply, usage, model = ask_farm_ai(messages)
@@ -360,6 +514,24 @@ ATURAN SUMBER EKSTERNAL:
         if not reply or not str(reply).strip():
             raise RuntimeError("Model AI mengembalikan jawaban kosong.")
         reply_text = str(reply).strip()
+        final_usage = dict(usage or {})
+        planner_prompt_tokens = int(planner_usage_summary.get("prompt_tokens") or planner_usage_summary.get("input_tokens") or 0)
+        planner_completion_tokens = int(planner_usage_summary.get("completion_tokens") or planner_usage_summary.get("output_tokens") or 0)
+        final_prompt_tokens = int(final_usage.get("prompt_tokens") or final_usage.get("input_tokens") or 0)
+        final_completion_tokens = int(final_usage.get("completion_tokens") or final_usage.get("output_tokens") or 0)
+        final_cached_tokens = int(final_usage.get("farm_cached_tokens") or 0)
+        planner_cached_tokens = int(planner_usage_summary.get("farm_cached_tokens") or 0)
+        usage = dict(final_usage)
+        usage.update({
+            "farm_planner_prompt_tokens": planner_prompt_tokens,
+            "farm_planner_completion_tokens": planner_completion_tokens,
+            "farm_total_prompt_tokens": final_prompt_tokens + planner_prompt_tokens,
+            "farm_total_completion_tokens": final_completion_tokens + planner_completion_tokens,
+            "farm_total_cached_tokens": final_cached_tokens + planner_cached_tokens,
+            "farm_total_cache_hit_rate_percent": round(
+                ((final_cached_tokens + planner_cached_tokens) / (final_prompt_tokens + planner_prompt_tokens)) * 100, 2
+            ) if (final_prompt_tokens + planner_prompt_tokens) else 0.0,
+        })
         research_sources = external_research.get("sources", [])
         if research_sources and "Referensi yang digunakan" not in reply_text:
             reference_lines = ["\n\n### Referensi yang digunakan"]
@@ -380,7 +552,7 @@ ATURAN SUMBER EKSTERNAL:
         error_message = str(exc)
         logger.exception("Provider Farm AI gagal")
 
-        if "Konteks Farm AI masih terlalu besar" in error_message:
+        if "Konteks Farm AI" in error_message and ("besar" in error_message or "melampaui" in error_message):
             raise HTTPException(status_code=413, detail=error_message) from exc
 
         raise HTTPException(
@@ -389,7 +561,18 @@ ATURAN SUMBER EKSTERNAL:
         ) from exc
 
     try:
-        conversation = session.get(FarmAIConversation, conversation_id)
+        if conversation_id is None:
+            conversation = FarmAIConversation(
+                UserKey=user_key,
+                Title=request.message.strip()[:100],
+            )
+            session.add(conversation)
+            session.commit()
+            session.refresh(conversation)
+            conversation_id = int(conversation.ID)
+        else:
+            conversation = session.get(FarmAIConversation, conversation_id)
+
         if not conversation or conversation.UserKey != user_key or conversation.IsArchived:
             raise RuntimeError("Percakapan tidak tersedia saat menyimpan jawaban.")
 
@@ -407,8 +590,8 @@ ATURAN SUMBER EKSTERNAL:
             Role="assistant",
             Content=reply_text,
             Model=str(model)[:100] if model else None,
-            PromptTokens=int((usage or {}).get("prompt_tokens") or 0),
-            CompletionTokens=int((usage or {}).get("completion_tokens") or 0),
+            PromptTokens=int((usage or {}).get("farm_total_prompt_tokens") or (usage or {}).get("prompt_tokens") or 0),
+            CompletionTokens=int((usage or {}).get("farm_total_completion_tokens") or (usage or {}).get("completion_tokens") or 0),
         )
         session.add(user_message)
         session.add(assistant_message)
@@ -435,7 +618,11 @@ ATURAN SUMBER EKSTERNAL:
         "reply": reply_text,
         "model": model,
         "usage": usage or {},
+        "text_to_sql_usage": planner_usage_summary,
+        "estimated_prompt_tokens": estimated_prompt_tokens,
+        "query_plan": query_plan,
         "context_generated_at": farm_context.get("generated_at"),
+        "analysis_period": farm_context.get("period"),
         "selected_kandang": farm_context.get("selected_kandang"),
         "perbandingan_hari_ini_vs_kemarin": farm_context.get("perbandingan_hari_ini_vs_kemarin"),
         "ringkasan_tren_14_hari": farm_context.get("ringkasan_tren_14_hari"),
@@ -656,13 +843,13 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     from datetime import date, timedelta
     from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
 
-    result = analyze_farm_anomalies(session, use_ai_scan=True)
+    result = analyze_farm_anomalies(session)
     warnings = [
         item for item in (result.get("data", []) or [])
         if isinstance(item, dict) and str(item.get("kandang") or "").strip()
     ]
     analysis_meta = result.get("meta", {})
-    period_days = 14
+    period_days = 30
     period_start = date.today() - timedelta(days=period_days - 1)
     now = datetime.now()
     user_key = _user_key(current_user)

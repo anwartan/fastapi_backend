@@ -44,8 +44,31 @@ def _clean(value: Any, limit: int = 1800) -> str:
     return re.sub(r"\s+", " ", str(value)).strip()[:limit]
 
 
+def needs_external_research(question: str) -> bool:
+    """Research when useful; do not web-search simple Farm history/count questions."""
+    q = re.sub(r"\s+", " ", question or "").strip().lower()
+    if not q:
+        return False
+    operational_history = any(term in q for term in (
+        "kandang", "riwayat", "berapa", "jumlah", "catatan", "terakhir",
+        "sudah diberikan", "sudah dilakukan", "hari ini", "kemarin",
+        "per kandang", "bandingkan", "data farm", "data kandang",
+    ))
+    explicit_research_intent = any(term in q for term in (
+        "referensi", "jurnal", "penelitian", "standar", "benchmark", "usda",
+        "aviagen", "rekomendasi", "dosis", "cara mengobati", "pengobatan",
+        "diagnosis", "diagnosa", "penyakit", "gejala", "virus", "bakteri",
+        "penyebab", "wabah", "veteriner", "dokter hewan", "nutrisi",
+        "standar pakan", "jadwal vaksin", "rekomendasi vaksin", "jenis vaksin yang cocok",
+        "vaksin apa untuk", "vaksin apa yang cocok", "obat apa untuk", "obat apa yang cocok",
+    ))
+    if operational_history and not explicit_research_intent:
+        return False
+    return bool(_EXTERNAL_TERMS.search(q) or explicit_research_intent)
+
+
 def _needs_research(question: str) -> bool:
-    return bool(_EXTERNAL_TERMS.search(question or ""))
+    return needs_external_research(question)
 
 
 def _tavily_search(question: str) -> list[dict[str, Any]]:

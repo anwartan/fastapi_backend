@@ -4,6 +4,8 @@ import logging
 import os
 import requests
 
+from app.services.farm.farm_token_utils import estimate_messages_tokens
+
 
 logger = logging.getLogger("farm_ai.provider")
 
@@ -40,34 +42,27 @@ def ask_farm_ai(messages: list[dict], _token_override: int | None = None):
             os.getenv("FARM_OPENAI_READ_TIMEOUT", "60")
         )
         max_input_tokens = int(
-            os.getenv("FARM_MAX_INPUT_TOKENS", "70000")
+            os.getenv("FARM_HARD_INPUT_TOKENS", "100000")
         )
     except ValueError as exc:
         raise RuntimeError(
             "Konfigurasi token dan timeout Farm AI harus berupa angka."
         ) from exc
 
-    # Perkiraan konservatif: 1 token sekitar 3 karakter.
-    # Ini bukan tokenizer persis, tetapi pengaman sebelum request dikirim.
-    total_chars = sum(
-        len(str(item.get("content") or ""))
-        for item in messages
-    )
-    estimated_tokens = total_chars // 3
+    estimated_tokens, token_method = estimate_messages_tokens(messages, model)
 
     logger.info(
-        "[FARM AI PROVIDER] Input chars=%s estimated_tokens=%s limit=%s",
-        total_chars,
+        "[FARM AI PROVIDER] estimated_input_tokens=%s method=%s hard_limit=%s",
         estimated_tokens,
+        token_method,
         max_input_tokens,
     )
 
     if estimated_tokens > max_input_tokens:
         raise RuntimeError(
-            "Konteks Farm AI masih terlalu besar: "
-            f"perkiraan {estimated_tokens} token, "
-            f"batas aplikasi {max_input_tokens}. "
-            "Perkecil konteks database dan riwayat percakapan."
+            "Konteks Farm AI melampaui pengaman ukuran input model: "
+            f"perkiraan {estimated_tokens} token, batas teknis {max_input_tokens}. "
+            "Perlu ringkasan/agregasi data lebih lanjut; periode analisis tidak dibatasi."
         )
 
     payload = {
@@ -75,6 +70,12 @@ def ask_farm_ai(messages: list[dict], _token_override: int | None = None):
         "messages": messages,
         "max_completion_tokens": max(256, min(max_tokens, 8000)),
     }
+
+    # OpenAI Prompt Caching is automatic for supported models when the prefix is
+    # stable and long enough. Optional key improves routing on older model families.
+    cache_key = os.getenv("FARM_PROMPT_CACHE_KEY", "").strip()
+    if cache_key and base_url == "https://api.openai.com/v1":
+        payload["prompt_cache_key"] = cache_key[:128]
 
     # Opsional, hanya untuk model reasoning. "low" menghemat token output.
     reasoning_effort = os.getenv("FARM_OPENAI_REASONING_EFFORT", "").strip()
@@ -90,15 +91,26 @@ def ask_farm_ai(messages: list[dict], _token_override: int | None = None):
     )
 
     try:
+        endpoint = f"{base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
         response = requests.post(
-            f"{base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
+            endpoint, headers=headers, json=payload,
             timeout=(timeout_connect, timeout_read),
         )
+        # Some OpenAI-compatible gateways reject OpenAI-only cache routing fields.
+        # Retry once without that optional field; prompt caching can still be automatic.
+        if (not response.ok and "prompt_cache_key" in payload
+                and response.status_code in (400, 422)
+                and "prompt_cache_key" in response.text.lower()):
+            logger.warning("[FARM AI PROVIDER] Gateway menolak prompt_cache_key; retry tanpa field opsional.")
+            payload.pop("prompt_cache_key", None)
+            response = requests.post(
+                endpoint, headers=headers, json=payload,
+                timeout=(timeout_connect, timeout_read),
+            )
 
         if not response.ok:
             logger.error(
@@ -186,12 +198,24 @@ def ask_farm_ai(messages: list[dict], _token_override: int | None = None):
                 f"message_keys={message_keys}"
             )
 
+        prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        cached_tokens = prompt_details.get("cached_tokens", 0) or 0
+        prompt_tokens = usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0
+        cache_rate = round((cached_tokens / prompt_tokens) * 100, 2) if prompt_tokens else 0.0
+        # Expose provider-observed cache metrics to the Farm chat response so the
+        # deployment can be verified from real API usage, not a local assumption.
+        usage = dict(usage)
+        usage["farm_cached_tokens"] = int(cached_tokens)
+        usage["farm_cache_hit_rate_percent"] = cache_rate
+        usage["farm_prompt_cache_observed"] = bool(cached_tokens > 0)
         logger.info(
-            "[FARM AI PROVIDER] Berhasil. model=%s prompt_tokens=%s "
-            "completion_tokens=%s finish_reason=%s",
+            "[FARM AI PROVIDER] Berhasil. model=%s prompt_tokens=%s cached_tokens=%s "
+            "cache_hit_rate=%s%% completion_tokens=%s finish_reason=%s",
             data.get("model") or model,
-            usage.get("prompt_tokens"),
-            usage.get("completion_tokens"),
+            prompt_tokens,
+            cached_tokens,
+            cache_rate,
+            usage.get("completion_tokens", usage.get("output_tokens")),
             finish_reason,
         )
 
