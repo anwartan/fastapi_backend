@@ -486,6 +486,28 @@ def _detect_house_anomalies(
                 end_date=end,
                 planned_domains={"ayam", "telur", "pakan"},
             )
+        # Jangan meneruskan scan jika salah satu sumber wajib gagal atau terpotong.
+        # Jika dipaksakan, hasil parsial dapat terlihat seperti kandang normal.
+        source_status = shared_context.get("source_status") or {}
+        required_sources = ("ayam", "ayamklr", "telurpro")
+        failed_sources = {
+            name: source_status.get(name)
+            for name in required_sources
+            if source_status.get(name, {}).get("status") == "error"
+        }
+        truncated_sources = {
+            name: source_status.get(name)
+            for name in required_sources
+            if source_status.get(name, {}).get("truncated")
+        }
+        if failed_sources or truncated_sources:
+            return [], {
+                "status": "error",
+                "keterangan": "Scan dibatalkan karena data sumber wajib gagal dibaca atau melewati batas baris. Hasil parsial tidak dianggap normal.",
+                "sumber_gagal": list(failed_sources.keys()),
+                "sumber_terpotong": list(truncated_sources.keys()),
+            }
+
         context_data = shared_context.get("data") or {}
         house_rows = context_data.get("data_ayam") or []
         id_to_house: dict[int, str] = {}
@@ -794,7 +816,8 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         question="analisis seluruh kandang: kematian produksi pakan vaksin obat",
         start_date=start,
         end_date=today,
-        planned_domains={"ayam", "telur", "pakan"},
+        planned_domains={"ayam", "telur"},
+        preserve_detail=True,
     )
     house_warnings, house_meta = _detect_house_anomalies(session, start, today, shared_context)
     # Pakan dewasa tidak tersedia pada allowlist. Jangan membaca AyamMkn/TempLangsir.

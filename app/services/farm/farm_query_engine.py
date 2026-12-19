@@ -12,7 +12,6 @@ from sqlalchemy import String, Float, and_, case, cast, func, or_, union_all
 from sqlmodel import Session, select
 
 from app.model.farm.ayam import Ayam
-from app.model.farm.ayammkn import Ayammkn
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.ayamklr import Ayamklr
 from app.model.farm.ayamvaksin import Ayamvaksin
@@ -24,7 +23,6 @@ from app.model.farm.ketayammkn import KetAyamMkn
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
 from app.model.farm.standartpro import StandartPro
-from app.model.farm.standart import Standart
 from app.model.farm.telurpro import Telurpro
 
 CONTEXT_DAYS = 14
@@ -533,7 +531,7 @@ def _build_dataset(
             "ayamklr", "ayamvaksin", "telurpro",
             "perubahandataayam", "inpayamini", "inpayamini_history",
             "inpharanakayam", "inpharanakayam_history", "ketayammkn",
-            "standardpro", "standard", "ayammkn", "harga", "datakandang",
+            "standardpro", "harga", "datakandang",
         )
     }
     status: dict[str, Any] = {}
@@ -547,30 +545,15 @@ def _build_dataset(
     ayam_base_query = select(Ayam.__table__)
     house_ayam_ids = select(Ayam.ID)
     house_mini_ids = select(Ayam.ID_Mini).where(Ayam.ID_Mini.is_not(None))
-    # Batch IDs are resolved from the direct Ayam.ID_Kcl link first and
-    # retained through the Ayam.ID_Mini -> Ayammini.ID_kcl path as a fallback.
-    house_batch_ids = select(Mskanakayam.ID).where(or_(
-        Mskanakayam.ID.in_(select(Ayam.ID_Kcl).where(Ayam.ID_Kcl.is_not(None))),
-        Mskanakayam.ID.in_(
-            select(Ayammini.ID_kcl).join(Ayam, Ayam.ID_Mini == Ayammini.ID)
-            .where(Ayammini.ID_kcl.is_not(None))
-        ),
-    ))
+    house_batch_ids = (
+        select(Ayammini.ID_kcl)
+        .join(Ayam, Ayam.ID_Mini == Ayammini.ID)
+        .where(Ayammini.ID_kcl.is_not(None))
+    )
     if selected_kandang:
         house_ayam_ids = house_ayam_ids.where(Ayam.Kandang == selected_kandang)
         house_mini_ids = house_mini_ids.where(Ayam.Kandang == selected_kandang)
-        selected_direct_batches = select(Ayam.ID_Kcl).where(
-            Ayam.Kandang == selected_kandang, Ayam.ID_Kcl.is_not(None)
-        )
-        selected_mini_batches = (
-            select(Ayammini.ID_kcl)
-            .join(Ayam, Ayam.ID_Mini == Ayammini.ID)
-            .where(Ayam.Kandang == selected_kandang, Ayammini.ID_kcl.is_not(None))
-        )
-        house_batch_ids = select(Mskanakayam.ID).where(or_(
-            Mskanakayam.ID.in_(selected_direct_batches),
-            Mskanakayam.ID.in_(selected_mini_batches),
-        ))
+        house_batch_ids = house_batch_ids.where(Ayam.Kandang == selected_kandang)
     # Keep full mini/batch directories for validating all three vaccine ID paths.
     mini_base_query = select(Ayammini.__table__)
     batch_base_query = select(Mskanakayam.__table__)
@@ -642,14 +625,8 @@ def _build_dataset(
 
     if "pakan" in domains or "referensi" in domains:
         specs += [
-            ("standard", select(Standart.__table__).order_by(Standart.Day1.asc()).limit(200)),
             ("standardpro", select(StandartPro.__table__).order_by(StandartPro.Day1.asc()).limit(200)),
         ]
-    if "pakan" in domains:
-        ayam_feed_query = select(Ayammkn.__table__)
-        if selected_kandang:
-            ayam_feed_query = ayam_feed_query.where(Ayammkn.ID.in_(house_ayam_ids))
-        specs += [("ayammkn", ayam_feed_query.limit(MAX_ROWS + 1))]
 
     for name, statement in specs:
         rows, state = _safe_query(session, name, statement)
@@ -689,7 +666,6 @@ def _compose_context(
     mini_ids = {int(x.ID_Mini) for x in selected_ayam if x.ID_Mini is not None}
     mini_rows = [x for x in data["ayammini"] if int(x.ID or -1) in mini_ids]
     batch_ids = {int(x.ID_kcl) for x in mini_rows if x.ID_kcl is not None}
-    batch_ids.update(int(x.ID_Kcl) for x in selected_ayam if getattr(x, "ID_Kcl", None) is not None)
     batch_rows = [x for x in data["mskanakayam"] if int(x.ID or -1) in batch_ids]
 
     def in_scope_ayam(row: Any) -> bool:
@@ -699,12 +675,9 @@ def _compose_context(
     changes = [x for x in data["perubahandataayam"] if in_scope_ayam(x)]
     eggs = [x for x in data["telurpro"] if in_scope_ayam(x)]
     house_by_mini: dict[str, set[str]] = defaultdict(set)
-    house_by_batch: dict[str, set[str]] = defaultdict(set)
     for ayam_row in data.get("ayam", []):
         if getattr(ayam_row, "ID_Mini", None) is not None and getattr(ayam_row, "Kandang", None):
             house_by_mini[str(ayam_row.ID_Mini)].add(str(ayam_row.Kandang).strip())
-        if getattr(ayam_row, "ID_Kcl", None) is not None and getattr(ayam_row, "Kandang", None):
-            house_by_batch[str(ayam_row.ID_Kcl)].add(str(ayam_row.Kandang).strip())
     mini_by_batch: dict[str, set[str]] = defaultdict(set)
     for mini_row in data.get("ayammini", []):
         if getattr(mini_row, "ID", None) is not None and getattr(mini_row, "ID_kcl", None) is not None:
@@ -718,7 +691,6 @@ def _compose_context(
         if getattr(row, "ID_Mini", None) is not None:
             candidates.update(house_by_mini.get(str(row.ID_Mini), set()))
         if getattr(row, "ID_Kcl", None) is not None:
-            candidates.update(house_by_batch.get(str(row.ID_Kcl), set()))
             for mini_id in mini_by_batch.get(str(row.ID_Kcl), set()):
                 candidates.update(house_by_mini.get(mini_id, set()))
         return {value for value in candidates if value}
@@ -769,16 +741,11 @@ def _compose_context(
             population_date = change_dt
 
     food_standard_rows = sorted(
-        data.get("standard", []),
-        key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
-    )
-    egg_production_standard_rows = sorted(
-        data.get("standardpro", []),
+        data["standardpro"],
         key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
     )
 
-    # Deterministic comparison: actual feed kg/day vs Standard.Makan1 gram/bird/day.
-    # StandartPro is never used as a feed standard.
+    # Deterministic comparison: actual feed kg/day vs StandartPro.Pro1 gram/bird/day.
     # Population = intake count + bonus - recorded mortality through that feed date.
     chick_feed_history = [row for row in data.get("inpharanakayam_history", []) if getattr(row, "ID", None) is not None]
     deaths_by_batch: dict[str, list[tuple[date, float]]] = defaultdict(list)
@@ -817,7 +784,7 @@ def _compose_context(
         standard = next((row for row in food_standard_rows
             if row.Day1 is not None and row.Day2 is not None
             and int(row.Day1) <= age_day <= int(row.Day2)
-            and row.Makan1 is not None and float(row.Makan1) > 0), None)
+            and row.Pro1 is not None and float(row.Pro1) > 0), None)
         if standard is None:
             continue
         try:
@@ -829,7 +796,7 @@ def _compose_context(
         population = max(0.0, initial_count - cumulative_deaths)
         if actual_kg < 0 or population <= 0:
             continue
-        standard_g = float(standard.Makan1)
+        standard_g = float(standard.Pro1)
         actual_g_per_bird = actual_kg * 1_000_000.0 / population
         expected_kg = standard_g * population / 1_000_000.0
         deviation_pct = ((actual_g_per_bird - standard_g) / standard_g) * 100.0
@@ -838,12 +805,12 @@ def _compose_context(
             "jumlah_ayam_dihitung": round(population, 2),
             "pakan_aktual_kg": round(actual_kg, 4),
             "pakan_aktual_gram_per_ekor": round(actual_g_per_bird, 2),
-            "standar_makan1_gram_per_ekor": round(standard_g, 2),
+            "standar_pro1_gram_per_ekor": round(standard_g, 2),
             "standar_pakan_total_kg": round(expected_kg, 4),
             "selisih_pakan_kg": round(actual_kg - expected_kg, 4),
             "selisih_persen": round(deviation_pct, 2),
             "status": "di atas standar" if deviation_pct > 0 else ("di bawah standar" if deviation_pct < 0 else "sesuai standar"),
-            "sumber_standar": "Standard.Makan1; Day1-Day2",
+            "sumber_standar": "StandartPro.Pro1; Day1-Day2; Pro2 tidak digunakan",
         })
 
     # Mini-stage feed is linked by InpAyamini.ID -> Ayammini.ID -> Mskanakayam.ID.
@@ -859,7 +826,7 @@ def _compose_context(
         standard = next((row for row in food_standard_rows
             if row.Day1 is not None and row.Day2 is not None
             and int(row.Day1) <= age_day <= int(row.Day2)
-            and row.Makan1 is not None and float(row.Makan1) > 0), None)
+            and row.Pro1 is not None and float(row.Pro1) > 0), None)
         if standard is None:
             continue
         try:
@@ -872,7 +839,7 @@ def _compose_context(
         population = max(0.0, initial_count - chick_deaths - mini_exit)
         if actual_kg < 0 or population <= 0:
             continue
-        standard_g = float(standard.Makan1)
+        standard_g = float(standard.Pro1)
         actual_g_per_bird = actual_kg * 1_000_000.0 / population
         expected_kg = standard_g * population / 1_000_000.0
         deviation_pct = ((actual_g_per_bird - standard_g) / standard_g) * 100.0
@@ -882,22 +849,19 @@ def _compose_context(
             "jumlah_ayam_dihitung": round(population, 2),
             "pakan_aktual_kg": round(actual_kg, 4),
             "pakan_aktual_gram_per_ekor": round(actual_g_per_bird, 2),
-            "standar_makan1_gram_per_ekor": round(standard_g, 2),
+            "standar_pro1_gram_per_ekor": round(standard_g, 2),
             "standar_pakan_total_kg": round(expected_kg, 4),
             "selisih_pakan_kg": round(actual_kg - expected_kg, 4),
             "selisih_persen": round(deviation_pct, 2),
             "status": "di atas standar" if deviation_pct > 0 else ("di bawah standar" if deviation_pct < 0 else "sesuai standar"),
-            "sumber_standar": "Standard.Makan1; Day1-Day2",
+            "sumber_standar": "StandartPro.Pro1; Day1-Day2; Pro2 tidak digunakan",
         })
 
     egg_rows = []
     for egg in eggs:
         ayam = ayam_by_id.get(int(egg.ID))
         mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam and ayam.ID_Mini is not None else None
-        direct_batch_id = getattr(ayam, "ID_Kcl", None) if ayam else None
-        batch = (batch_by_id.get(int(direct_batch_id)) if direct_batch_id is not None else None)
-        if batch is None and mini and mini.ID_kcl is not None:
-            batch = batch_by_id.get(int(mini.ID_kcl))
+        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
         masuk = _to_date(batch.TglMsk) if batch else None
         egg_date = _to_date(egg.Tgl)
         age_days = (egg_date - masuk).days if egg_date and masuk else None
@@ -914,21 +878,18 @@ def _compose_context(
             "umur_ayam_hari": age_days,
         })
 
-    # Konsumsi pakan ayam besar tersedia dari Ayammkn; data dibawa terpisah agar tidak tercampur dengan pakan ayam mini/anak ayam.
+    # Tidak ada tabel konsumsi pakan ayam dewasa pada allowlist Farm; jangan mengarang angkanya.
 
     house_ages = []
     for ayam in data["ayam"]:
         mini = mini_by_id.get(int(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
-        direct_batch_id = getattr(ayam, "ID_Kcl", None)
-        batch = batch_by_id.get(int(direct_batch_id)) if direct_batch_id is not None else None
-        if batch is None and mini and mini.ID_kcl is not None:
-            batch = batch_by_id.get(int(mini.ID_kcl))
+        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
         entry = _to_date(batch.TglMsk) if batch else None
         house_ages.append({
             "kandang": ayam.Kandang,
             "id_ayam": ayam.ID,
             "id_mini": ayam.ID_Mini,
-            "id_kcl": batch.ID if batch else (mini.ID_kcl if mini else None),
+            "id_kcl": mini.ID_kcl if mini else None,
             "tgl_masuk": entry.isoformat() if entry else None,
             "umur_hari": (end - entry).days if entry else None,
             "umur_minggu": (end - entry).days // 7 if entry else None,
@@ -953,7 +914,7 @@ def _compose_context(
                 "Ayamklr (mati + sakit + jual) yang tanggalnya setelah tanggal perubahan tersebut."
             ),
         },
-        "data_ayam": [_row_dict(x, ("ID", "ID_Mini", "ID_Kcl", "Kandang", "Indexing", "Jenisayam")) for x in selected_ayam],
+        "data_ayam": [_row_dict(x, ("ID", "ID_Mini", "Kandang", "Indexing", "Jenisayam")) for x in selected_ayam],
         "data_ayammini": [_row_dict(x, ("ID", "ID_kcl", "Tgl", "Jenis", "Jmlh", "Ket", "JenisAyam", "Kelas", "PosAyamMini")) for x in mini_rows],
         "data_masukanakayam": [_row_dict(x, ("ID", "TglMsk", "Jmlh", "Bonus", "Jenis", "Ket", "Bibit", "PosAyamKcl", "Kelas", "PosAyamMini", "PosAyamBsr", "JenisAyam")) for x in batch_rows],
         "ayam_keluar": [_row_dict(x, ("ID", "Tgl", "Bulan", "mati", "sakit", "jual", "ket")) for x in bird_exit],
@@ -964,9 +925,7 @@ def _compose_context(
         "pakan_anak_ayam": [_row_dict(x, ("ID", "Tgl", "Mati", "Jenis2", "Ket", "Makanan", "Jmlh2")) for x in feed_chick],
         "perbandingan_standar_pakan": feed_standard_comparisons,
         "catatan_jenis_pakan": [_row_dict(x, ("ID_ayam", "Tgl", "Jenis")) for x in food_notes],
-        "standar_pakan_internal": [_row_dict(x, ("Day1", "Day2", "Makan1", "Makan2")) for x in food_standard_rows],
-        "standar_produksi_telur": [_row_dict(x, ("Day1", "Day2", "Pro1")) for x in egg_production_standard_rows],
-        "pakan_ayam_besar": [_row_dict(x, ("ID", "Tgl", "Bulan", "Jmlh", "Jns1", "Jmlh1")) for x in data.get("ayammkn", [])],
+        "standar_pakan_internal": [_row_dict(x, ("Day1", "Day2", "Pro1")) for x in food_standard_rows],
         "benchmark_eksternal_isa_brown": ISA_BROWN_FEED_BENCHMARK,
         "sumber_benchmark_isa_brown": ISA_BROWN_SOURCE,
         "harga": [_row_dict(x, ("Tgl", "Harga", "Ket", "Jenis")) for x in data["harga"]],
@@ -977,19 +936,18 @@ def _compose_context(
             "10_papan": "1 ikat",
         },
         "catatan_relasi": [
-            "Ayammini.ID_kcl (kolom DB idkcl) = Mskanakayam.ID; Ayam.ID_Mini (kolom DB idayammini) = Ayammini.ID; Ayam.ID_Kcl (kolom DB idayamkcl) = Mskanakayam.ID. Utamakan relasi langsung ID_Kcl untuk batch, gunakan jalur mini sebagai fallback bila ID_Kcl kosong.",
+            "Ayammini.ID_kcl = Mskanakayam.ID; Ayam.ID_Mini = Ayammini.ID.",
             "Telurpro.ID = Ayam.ID; Telurpro.Jmlh dalam butir dan Telurpro.Persen adalah persen database.",
             "Ayamvaksin.ID_Kcl = Mskanakayam.ID; Ayamvaksin.ID_Mini = Ayammini.ID; Ayamvaksin.ID_Bsr = Ayam.ID. Catatan hanya dipetakan jika gabungan tiga jalur ID menunjuk tepat satu kandang.",
             "Ayamklr.ID = Ayam.ID; mati, sakit, jual dibaca terpisah.",
             "Pakan yang tersedia berasal dari InpAyamini dan InpHarAnakAyam dalam kg; KetAyamMkn adalah catatan jenis pakan.",
-            "StandartPro.Day1-Day2 adalah rentang umur hari; Pro1 adalah standar produksi telur persen. Pro2 tidak digunakan. Standard.Day1-Day2 adalah rentang umur; Makan1 dan Makan2 adalah standar pakan gram.",
-            "Ayammkn.ID = Ayam.ID; Jmlh dalam kg; Jns1 dan Jmlh1 adalah jenis pakan kedua dan jumlahnya dalam kg.",
+            "StandartPro.Day1-Day2 adalah rentang umur hari; Pro1 adalah standar pakan gram/ekor/hari. Pro2 tidak digunakan.",
             "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis (int) kode jenis pakan.",
         ],
         "scope_tabel": [
             "Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini",
             "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "StandartPro",
-            "KetAyamMkn", "Ayammkn", "Standard", "Harga", "Datakandang", "PerubahanDataAyam",
+            "KetAyamMkn", "Harga", "Datakandang", "PerubahanDataAyam",
         ],
     }
 
@@ -1001,8 +959,6 @@ def _build_period_summary(data: dict[str, list[Any]], selected: dict[str, Any] |
     selected_mini_ids = {str(row.ID_Mini) for key, row in ayam_by_id.items() if key in selected_ids and getattr(row, "ID_Mini", None) is not None}
     mini_to_batch = {str(row.ID): str(row.ID_kcl) for row in data.get("ayammini", []) if getattr(row, "ID", None) is not None and getattr(row, "ID_kcl", None) is not None}
     selected_batch_ids = {mini_to_batch[value] for value in selected_mini_ids if value in mini_to_batch}
-    selected_batch_ids.update(str(getattr(row, "ID_Kcl")) for key, row in ayam_by_id.items()
-                               if key in selected_ids and getattr(row, "ID_Kcl", None) is not None)
     monthly: dict[str, dict[str, float]] = {}
 
     def bucket(value: Any) -> dict[str, float] | None:
@@ -1059,7 +1015,6 @@ def _build_period_summary(data: dict[str, list[Any]], selected: dict[str, Any] |
         if getattr(row, "ID_Mini", None) is not None:
             candidates.update(house_by_mini.get(str(row.ID_Mini), set()))
         if getattr(row, "ID_Kcl", None) is not None:
-            candidates.update(house_by_batch.get(str(row.ID_Kcl), set()))
             for mini_id in mini_by_batch.get(str(row.ID_Kcl), set()):
                 candidates.update(house_by_mini.get(mini_id, set()))
         return {value for value in candidates if value}
@@ -1193,18 +1148,10 @@ def _build_monthly_sql_summary(
         run("monthly_ayam_keluar", exits, ("mati_ekor", "sakit_ekor", "jual_ekor", "catatan_keluar"))
 
         mini_ids = select(Ayammini.ID)
-        batch_ids = select(Mskanakayam.ID).where(or_(
-            Mskanakayam.ID.in_(select(Ayam.ID_Kcl).where(Ayam.ID_Kcl.is_not(None))),
-            Mskanakayam.ID.in_(select(Ayammini.ID_kcl).join(Ayam, Ayam.ID_Mini == Ayammini.ID)
-                                .where(Ayammini.ID_kcl.is_not(None))),
-        ))
+        batch_ids = select(Mskanakayam.ID).join(Ayammini, Ayammini.ID_kcl == Mskanakayam.ID)
         if selected_kandang:
             mini_ids = mini_ids.join(Ayam, Ayam.ID_Mini == Ayammini.ID).where(Ayam.Kandang == selected_kandang)
-            batch_ids = select(Mskanakayam.ID).where(or_(
-                Mskanakayam.ID.in_(select(Ayam.ID_Kcl).where(Ayam.Kandang == selected_kandang, Ayam.ID_Kcl.is_not(None))),
-                Mskanakayam.ID.in_(select(Ayammini.ID_kcl).join(Ayam, Ayam.ID_Mini == Ayammini.ID)
-                                    .where(Ayam.Kandang == selected_kandang, Ayammini.ID_kcl.is_not(None))),
-            ))
+            batch_ids = batch_ids.join(Ayam, Ayam.ID_Mini == Ayammini.ID).where(Ayam.Kandang == selected_kandang)
         vaccine = select(
             _sql_month_expression(Ayamvaksin.Tgl).label("bulan"),
             func.sum(case((and_(Ayamvaksin.Vaksin.is_not(None), Ayamvaksin.Vaksin != ""), 1), else_=0)).label("jumlah_catatan_vaksin"),
@@ -1222,18 +1169,10 @@ def _build_monthly_sql_summary(
 
     if "pakan" in selected_domains:
         mini_ids = select(Ayammini.ID)
-        batch_ids = select(Mskanakayam.ID).where(or_(
-            Mskanakayam.ID.in_(select(Ayam.ID_Kcl).where(Ayam.ID_Kcl.is_not(None))),
-            Mskanakayam.ID.in_(select(Ayammini.ID_kcl).join(Ayam, Ayam.ID_Mini == Ayammini.ID)
-                                .where(Ayammini.ID_kcl.is_not(None))),
-        ))
+        batch_ids = select(Mskanakayam.ID).join(Ayammini, Ayammini.ID_kcl == Mskanakayam.ID)
         if selected_kandang:
             mini_ids = mini_ids.join(Ayam, Ayam.ID_Mini == Ayammini.ID).where(Ayam.Kandang == selected_kandang)
-            batch_ids = select(Mskanakayam.ID).where(or_(
-                Mskanakayam.ID.in_(select(Ayam.ID_Kcl).where(Ayam.Kandang == selected_kandang, Ayam.ID_Kcl.is_not(None))),
-                Mskanakayam.ID.in_(select(Ayammini.ID_kcl).join(Ayam, Ayam.ID_Mini == Ayammini.ID)
-                                    .where(Ayam.Kandang == selected_kandang, Ayammini.ID_kcl.is_not(None))),
-            ))
+            batch_ids = batch_ids.join(Ayam, Ayam.ID_Mini == Ayammini.ID).where(Ayam.Kandang == selected_kandang)
         mini_feed = select(
             _sql_month_expression(InpAyammini.Tgl).label("bulan"),
             func.sum(cast(InpAyammini.JmlhMkn, Float)).label("pakan_ayammini_kg"),
@@ -1454,6 +1393,7 @@ def build_question_context(
     end_date: date | None = None,
     planned_domains: set[str] | None = None,
     query_plan: dict[str, Any] | None = None,
+    preserve_detail: bool = False,
 ) -> dict[str, Any]:
     if not question or not question.strip():
         raise ValueError("Pertanyaan tidak boleh kosong.")
@@ -1484,16 +1424,20 @@ def build_question_context(
         data, houses, selected, detail_start, end, is_comparison=is_comparison,
     )
 
-    default_limit = 30
-    per_house_limit = 7 if is_comparison else 3
-    for key, value in list(composed.items()):
-        if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
-            if key == "umur_semua_kandang":
-                composed[key] = value[:300]
-            elif key in {"produksi_telur"}:
-                composed[key] = _limit_per_house(value, per_house=per_house_limit)
-            else:
-                composed[key] = value[:default_limit]
+    # Chat hanya membutuhkan cuplikan ringkas. Scan membutuhkan seluruh baris
+    # dalam periode pemantauan agar tidak kehilangan kandang/ayam/tanggal.
+    # Jangan menerapkan limit presentasi Chat ketika preserve_detail=True.
+    if not preserve_detail:
+        default_limit = 30
+        per_house_limit = 7 if is_comparison else 3
+        for key, value in list(composed.items()):
+            if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
+                if key == "umur_semua_kandang":
+                    composed[key] = value[:300]
+                elif key in {"produksi_telur"}:
+                    composed[key] = _limit_per_house(value, per_house=per_house_limit)
+                else:
+                    composed[key] = value[:default_limit]
 
     if long_range:
         historical_summary = _build_monthly_sql_summary(
@@ -1507,14 +1451,6 @@ def build_question_context(
     else:
         historical_summary = _build_period_summary(
             data, None if is_comparison else selected, start, end,
-        )
-
-    normalized_question = _normal(question)
-    production_26_week_report = None
-    if "26 minggu" in normalized_question or "26 pekan" in normalized_question:
-        production_26_week_report = build_26_week_production_report(
-            session, end_date=end,
-            selected_kandang=(selected.get("kandang") if selected and not is_comparison else None),
         )
 
     trend_start = max(start, end - timedelta(days=14))
@@ -1545,7 +1481,6 @@ def build_question_context(
         "perbandingan_hari_ini_vs_kemarin": _build_today_vs_yesterday_summary(data, end, selected, is_comparison),
         "ringkasan_tren_14_hari": trend_summary,
         "ringkasan_periode_historis": historical_summary,
-        "produksi_26_minggu": production_26_week_report,
         "data": composed,
         "source_status": {"directory": directory_status, **statuses},
         "historical_aggregate_status": historical_summary.get("source_status", {}) if long_range else {},
@@ -1571,78 +1506,3 @@ def build_question_context(
         },
     }
 
-
-
-def build_26_week_production_report(session: Session, end_date: date | None = None, selected_kandang: str | None = None) -> dict[str, Any]:
-    """Aggregate stored Telurpro.Persen by pen/day; weekly score is sum(percent)/7.
-
-    Missing days remain missing (never silently converted to zero). Ranking is only
-    assigned to pens with all 182 calendar days represented, so coverage is comparable.
-    """
-    end = end_date or date.today()
-    start = end - timedelta(days=181)
-    statement = (
-        select(Telurpro.Tgl.label("tgl"), Ayam.Kandang.label("kandang"),
-               Telurpro.Persen.label("persen"))
-        .select_from(Telurpro.__table__.join(Ayam.__table__, Telurpro.ID == Ayam.ID))
-        .where(_sql_date_filter(Telurpro.Tgl, start, end))
-    )
-    if selected_kandang:
-        statement = statement.where(Ayam.Kandang == selected_kandang)
-    rows, status = _safe_query(session, "produksi_26_minggu", statement)
-    if status.get("status") != "ok":
-        return {"status": "unavailable", "reason": "Query produksi 26 minggu gagal.", "source_status": status,
-                "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()}}
-
-    daily: dict[tuple[str, date], float] = defaultdict(float)
-    for row in rows:
-        dt = _to_date(getattr(row, "tgl", None))
-        house = str(getattr(row, "kandang", "") or "").strip()
-        value = getattr(row, "persen", None)
-        if not dt or not house or value is None:
-            continue
-        try:
-            daily[(house, dt)] += float(value)
-        except (TypeError, ValueError):
-            continue
-
-    by_house: dict[str, dict[str, Any]] = {}
-    for (house, dt), value in daily.items():
-        item = by_house.setdefault(house, {"kandang": house, "total_persen_tersimpan": 0.0, "hari_ada_data": 0, "mingguan": []})
-        item["total_persen_tersimpan"] += value
-        item["hari_ada_data"] += 1
-
-    for house, item in by_house.items():
-        weekly = []
-        for week_index in range(26):
-            week_start = start + timedelta(days=week_index * 7)
-            week_end = week_start + timedelta(days=6)
-            vals = [daily[(house, week_start + timedelta(days=offset))]
-                    for offset in range(7) if (house, week_start + timedelta(days=offset)) in daily]
-            weekly_sum = sum(vals)
-            weekly.append({
-                "minggu": week_index + 1, "mulai": week_start.isoformat(), "sampai": week_end.isoformat(),
-                "hari_ada_data": len(vals), "jumlah_persen": round(weekly_sum, 4),
-                "hasil_bagi_7": round(weekly_sum / 7.0, 4) if len(vals) == 7 else None,
-                "status": "lengkap" if len(vals) == 7 else "data tidak lengkap",
-            })
-        item["mingguan"] = weekly
-        item["hari_tanpa_data"] = 182 - item["hari_ada_data"]
-        item["akumulasi_jumlah_persen_bagi_7"] = round(item["total_persen_tersimpan"] / 7.0, 4)
-        item["rata_rata_harian_182_hari"] = round(item["total_persen_tersimpan"] / 182.0, 4) if item["hari_ada_data"] == 182 else None
-        item["dapat_dibandingkan_penuh"] = item["hari_ada_data"] == 182
-
-    complete = [item for item in by_house.values() if item["dapat_dibandingkan_penuh"]]
-    complete.sort(key=lambda item: item["akumulasi_jumlah_persen_bagi_7"], reverse=True)
-    for rank, item in enumerate(complete, 1):
-        item["peringkat"] = rank
-    for item in by_house.values():
-        item.setdefault("peringkat", None)
-    results = sorted(by_house.values(), key=lambda item: (item["peringkat"] is None, item["peringkat"] or 9999, item["kandang"]))
-    return {
-        "status": "ok", "periode": {"mulai": start.isoformat(), "sampai": end.isoformat(), "jumlah_hari": 182, "jumlah_minggu": 26},
-        "rumus_utama": "Jumlah Telurpro.Persen selama periode / 7; nilai mingguan = jumlah persen pada 7 hari / 7.",
-        "sumber": "Telurpro.Persen; relasi Telurpro.ID = Ayam.ID; pengelompokan menggunakan Ayam.Kandang.",
-        "catatan": "Hari tanpa data tidak dianggap 0. Peringkat hanya diberikan kepada kandang dengan data 182 hari penuh.",
-        "jumlah_kandang": len(results), "jumlah_kandang_lengkap": len(complete), "hasil": results, "source_status": status,
-    }
