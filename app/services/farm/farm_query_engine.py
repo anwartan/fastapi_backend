@@ -100,8 +100,6 @@ def _is_comparison_question(question: str) -> bool:
     return any(k in q for k in (
         "bandingkan", "perbandingan", "seumuran", "vs", "versus",
         "sama umur", "dibanding", "beda kandang", "semua kandang",
-        "tiap kandang", "setiap kandang", "per kandang", "seluruh kandang",
-        "masing-masing kandang",
     ))
 
 
@@ -531,8 +529,8 @@ def _build_dataset(
         name: [] for name in (
             "ayam", "ayammini", "mskanakayam",
             "ayamklr", "ayamvaksin", "telurpro",
-            "perubahandataayam", "inpayamini", "inpayamini_history",
-            "inpharanakayam", "inpharanakayam_history", "ketayammkn",
+            "perubahandataayam", "inpayamini",
+            "inpharanakayam", "ketayammkn",
             "standardpro", "harga", "datakandang",
         )
     }
@@ -597,25 +595,9 @@ def _build_dataset(
             mini_feed_query = mini_feed_query.where(InpAyammini.ID.in_(house_mini_ids))
             chick_feed_query = chick_feed_query.where(InpHarAnakAyam.ID.in_(house_batch_ids))
             note_query = note_query.where(KetAyamMkn.ID_ayam.in_(house_ayam_ids))
-        chick_feed_history_query = select(InpHarAnakAyam.__table__).where(
-            _sql_date_at_or_before(InpHarAnakAyam.Tgl, end)
-        )
-        mini_feed_history_query = select(InpAyammini.__table__).where(
-            _sql_date_at_or_before(InpAyammini.Tgl, end)
-        )
-        if selected_kandang:
-            chick_feed_history_query = chick_feed_history_query.where(
-                InpHarAnakAyam.ID.in_(house_batch_ids)
-            )
-            mini_feed_history_query = mini_feed_history_query.where(
-                InpAyammini.ID.in_(house_mini_ids)
-            )
         specs += [
             ("inpayamini", mini_feed_query.order_by(InpAyammini.Tgl.desc()).limit(MAX_ROWS + 1)),
-            ("inpayamini_history", mini_feed_history_query.order_by(InpAyammini.Tgl.asc()).limit(MAX_ROWS + 1)),
             ("inpharanakayam", chick_feed_query.order_by(InpHarAnakAyam.Tgl.desc()).limit(MAX_ROWS + 1)),
-            # Mortality/sales history is needed to calculate flock population on each feed date.
-            ("inpharanakayam_history", chick_feed_history_query.order_by(InpHarAnakAyam.Tgl.asc()).limit(MAX_ROWS + 1)),
             ("ketayammkn", note_query.order_by(KetAyamMkn.Tgl.desc()).limit(MAX_ROWS + 1)),
         ]
 
@@ -747,118 +729,6 @@ def _compose_context(
         key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
     )
 
-    # Deterministic comparison: actual feed kg/day vs StandartPro.Pro1 gram/bird/day.
-    # Population = intake count + bonus - recorded mortality through that feed date.
-    chick_feed_history = [row for row in data.get("inpharanakayam_history", []) if getattr(row, "ID", None) is not None]
-    deaths_by_batch: dict[str, list[tuple[date, float]]] = defaultdict(list)
-    for row in chick_feed_history:
-        row_date = _to_date(getattr(row, "Tgl", None))
-        if row_date:
-            try:
-                deaths = float(getattr(row, "Mati", 0) or 0)
-            except (TypeError, ValueError):
-                deaths = 0.0
-            deaths_by_batch[str(row.ID)].append((row_date, deaths))
-    for values in deaths_by_batch.values():
-        values.sort(key=lambda item: item[0])
-
-    mini_losses: dict[str, list[tuple[date, float]]] = defaultdict(list)
-    for row in data.get("inpayamini_history", []):
-        row_date = _to_date(getattr(row, "Tgl", None))
-        if row_date:
-            try:
-                losses = float(getattr(row, "JmlhKlr", 0) or 0) + float(getattr(row, "JmlhJual", 0) or 0)
-            except (TypeError, ValueError):
-                losses = 0.0
-            mini_losses[str(row.ID)].append((row_date, losses))
-    for values in mini_losses.values():
-        values.sort(key=lambda item: item[0])
-
-    feed_standard_comparisons = []
-    for feed_row in feed_chick:
-        batch_id = str(getattr(feed_row, "ID", ""))
-        batch = batch_by_id.get(int(batch_id)) if batch_id.isdigit() else None
-        feed_date = _to_date(getattr(feed_row, "Tgl", None))
-        intake_date = _to_date(getattr(batch, "TglMsk", None)) if batch else None
-        if not batch or not feed_date or not intake_date or feed_date < intake_date:
-            continue
-        age_day = (feed_date - intake_date).days + 1  # tanggal masuk = hari ke-1
-        standard = next((row for row in food_standard_rows
-            if row.Day1 is not None and row.Day2 is not None
-            and int(row.Day1) <= age_day <= int(row.Day2)
-            and row.Pro1 is not None and float(row.Pro1) > 0), None)
-        if standard is None:
-            continue
-        try:
-            actual_kg = float(getattr(feed_row, "Makanan", None))
-            initial_count = float(batch.Jmlh or 0) + float(batch.Bonus or 0)
-            cumulative_deaths = sum(death for death_date, death in deaths_by_batch.get(batch_id, []) if death_date <= feed_date)
-        except (TypeError, ValueError):
-            continue
-        population = max(0.0, initial_count - cumulative_deaths)
-        if actual_kg < 0 or population <= 0:
-            continue
-        standard_g = float(standard.Pro1)
-        actual_g_per_bird = actual_kg * 1_000_000.0 / population
-        expected_kg = standard_g * population / 1_000_000.0
-        deviation_pct = ((actual_g_per_bird - standard_g) / standard_g) * 100.0
-        feed_standard_comparisons.append({
-            "fase": "anak ayam", "id_kcl": batch.ID, "tanggal": feed_date.isoformat(), "umur_hari": age_day,
-            "jumlah_ayam_dihitung": round(population, 2),
-            "pakan_aktual_kg": round(actual_kg, 4),
-            "pakan_aktual_gram_per_ekor": round(actual_g_per_bird, 2),
-            "standar_pro1_gram_per_ekor": round(standard_g, 2),
-            "standar_pakan_total_kg": round(expected_kg, 4),
-            "selisih_pakan_kg": round(actual_kg - expected_kg, 4),
-            "selisih_persen": round(deviation_pct, 2),
-            "status": "di atas standar" if deviation_pct > 0 else ("di bawah standar" if deviation_pct < 0 else "sesuai standar"),
-            "sumber_standar": "StandartPro.Pro1; Day1-Day2; Pro2 tidak digunakan",
-        })
-
-    # Mini-stage feed is linked by InpAyamini.ID -> Ayammini.ID -> Mskanakayam.ID.
-    for feed_row in feed_mini:
-        mini_id = str(getattr(feed_row, "ID", ""))
-        mini = mini_by_id.get(int(mini_id)) if mini_id.isdigit() else None
-        batch = batch_by_id.get(int(mini.ID_kcl)) if mini and mini.ID_kcl is not None else None
-        feed_date = _to_date(getattr(feed_row, "Tgl", None))
-        intake_date = _to_date(getattr(batch, "TglMsk", None)) if batch else None
-        if not batch or not feed_date or not intake_date or feed_date < intake_date:
-            continue
-        age_day = (feed_date - intake_date).days + 1
-        standard = next((row for row in food_standard_rows
-            if row.Day1 is not None and row.Day2 is not None
-            and int(row.Day1) <= age_day <= int(row.Day2)
-            and row.Pro1 is not None and float(row.Pro1) > 0), None)
-        if standard is None:
-            continue
-        try:
-            actual_kg = float(getattr(feed_row, "JmlhMkn", None))
-            initial_count = float(batch.Jmlh or 0) + float(batch.Bonus or 0)
-            chick_deaths = sum(death for death_date, death in deaths_by_batch.get(str(batch.ID), []) if death_date <= feed_date)
-            mini_exit = sum(loss for loss_date, loss in mini_losses.get(mini_id, []) if loss_date <= feed_date)
-        except (TypeError, ValueError):
-            continue
-        population = max(0.0, initial_count - chick_deaths - mini_exit)
-        if actual_kg < 0 or population <= 0:
-            continue
-        standard_g = float(standard.Pro1)
-        actual_g_per_bird = actual_kg * 1_000_000.0 / population
-        expected_kg = standard_g * population / 1_000_000.0
-        deviation_pct = ((actual_g_per_bird - standard_g) / standard_g) * 100.0
-        feed_standard_comparisons.append({
-            "fase": "ayam mini", "id_mini": mini.ID, "id_kcl": batch.ID,
-            "tanggal": feed_date.isoformat(), "umur_hari": age_day,
-            "jumlah_ayam_dihitung": round(population, 2),
-            "pakan_aktual_kg": round(actual_kg, 4),
-            "pakan_aktual_gram_per_ekor": round(actual_g_per_bird, 2),
-            "standar_pro1_gram_per_ekor": round(standard_g, 2),
-            "standar_pakan_total_kg": round(expected_kg, 4),
-            "selisih_pakan_kg": round(actual_kg - expected_kg, 4),
-            "selisih_persen": round(deviation_pct, 2),
-            "status": "di atas standar" if deviation_pct > 0 else ("di bawah standar" if deviation_pct < 0 else "sesuai standar"),
-            "sumber_standar": "StandartPro.Pro1; Day1-Day2; Pro2 tidak digunakan",
-        })
-
     egg_rows = []
     for egg in eggs:
         ayam = ayam_by_id.get(int(egg.ID))
@@ -925,7 +795,6 @@ def _compose_context(
         "vaksin": vaccine_context_rows,
         "pakan_ayammini": [_row_dict(x, ("ID", "Tgl", "JmlhMkn", "JmlhKlr", "Ket", "JmlhJual", "Makanan2", "Jmlh2")) for x in feed_mini],
         "pakan_anak_ayam": [_row_dict(x, ("ID", "Tgl", "Mati", "Jenis2", "Ket", "Makanan", "Jmlh2")) for x in feed_chick],
-        "perbandingan_standar_pakan": feed_standard_comparisons,
         "catatan_jenis_pakan": [_row_dict(x, ("ID_ayam", "Tgl", "Jenis")) for x in food_notes],
         "standar_pakan_internal": [_row_dict(x, ("Day1", "Day2", "Pro1")) for x in food_standard_rows],
         "benchmark_eksternal_isa_brown": ISA_BROWN_FEED_BENCHMARK,
@@ -1387,117 +1256,6 @@ def _build_monthly_sql_summary(
         "catatan": "Agregasi dihitung di MariaDB. Sumber gagal tidak dianggap nol; hanya domain yang diperlukan yang ditanyakan.",
     }
 
-def _build_26_week_house_production_summary(
-    session: Session,
-    start: date,
-    end: date,
-    selected_kandang: str | None = None,
-) -> dict[str, Any]:
-    """Rata-rata persen produksi per kandang per minggu: SUM(Persen) / 7.
-
-    Persen diambil langsung dari Telurpro, dikelompokkan menurut kandang dan
-    blok 7 hari sejak tanggal awal periode. Tidak menggunakan Jmlh atau Pro1.
-    """
-    text_date = cast(Telurpro.Tgl, String)
-    parsed_date = case(
-        (text_date.op("REGEXP")(r"^[0-9]{8}$"), func.str_to_date(text_date, "%Y%m%d")),
-        else_=func.date(text_date),
-    )
-    week_number = (func.floor(func.datediff(parsed_date, start.isoformat()) / 7) + 1).label("minggu_ke")
-    stmt = select(
-        Ayam.Kandang.label("kandang"),
-        week_number,
-        func.sum(cast(Telurpro.Persen, Float)).label("jumlah_persen"),
-        func.count(func.distinct(parsed_date)).label("jumlah_tanggal_tercatat"),
-        func.count(Telurpro.Persen).label("jumlah_baris_persen"),
-        func.min(parsed_date).label("tanggal_awal_data"),
-        func.max(parsed_date).label("tanggal_akhir_data"),
-    ).select_from(
-        Telurpro.__table__.join(Ayam.__table__, Telurpro.ID == Ayam.ID)
-    ).where(
-        _sql_date_filter(Telurpro.Tgl, start, end),
-        Telurpro.Persen.is_not(None),
-        Ayam.Kandang.is_not(None),
-    )
-    if selected_kandang:
-        stmt = stmt.where(Ayam.Kandang == selected_kandang)
-    stmt = stmt.group_by(Ayam.Kandang, week_number).order_by(Ayam.Kandang, week_number)
-
-    rows, state = _safe_query(session, "weekly_house_telur_persen", stmt)
-    if state.get("status") != "ok":
-        return {
-            "metode": "SUM(Telurpro.Persen) / 7 per kandang per minggu",
-            "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()},
-            "status": "error", "source_status": state,
-            "tabel_mingguan": [], "peringkat_kandang": [],
-            "catatan": "Rata-rata tidak dihitung karena query Telurpro.Persen gagal.",
-        }
-
-    weeks_total = max(1, ((end - start).days + 1 + 6) // 7)
-    grouped: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        house = str(getattr(row, "kandang", "") or "").strip()
-        if not house:
-            continue
-        week = int(getattr(row, "minggu_ke", 0) or 0)
-        if week < 1 or week > weeks_total:
-            continue
-        total = float(getattr(row, "jumlah_persen", 0) or 0)
-        recorded_dates = int(getattr(row, "jumlah_tanggal_tercatat", 0) or 0)
-        entry = grouped.setdefault(house, {"kandang": house, "mingguan": [], "total_persen": 0.0})
-        week_start = start + timedelta(days=(week - 1) * 7)
-        week_end = min(end, week_start + timedelta(days=6))
-        avg = total / 7.0
-        entry["mingguan"].append({
-            "minggu_ke": week,
-            "tanggal_mulai": week_start.isoformat(),
-            "tanggal_selesai": week_end.isoformat(),
-            "jumlah_persen": round(total, 4),
-            "rata_rata_persen_per_hari": round(avg, 4),
-            "tanggal_tercatat": recorded_dates,
-            "hari_dalam_minggu": (week_end - week_start).days + 1,
-            "cakupan_lengkap": recorded_dates == (week_end - week_start).days + 1,
-        })
-        entry["total_persen"] += total
-
-    weekly_table = []
-    ranking = []
-    for house, entry in grouped.items():
-        week_values = entry["mingguan"]
-        observed_weeks = len(week_values)
-        # Period score is the mean of the weekly SUM/7 values; missing weeks are
-        # not silently treated as zero and are exposed through coverage fields.
-        period_avg = sum(x["rata_rata_persen_per_hari"] for x in week_values) / observed_weeks if observed_weeks else None
-        ranking.append({
-            "kandang": house,
-            "rata_rata_persen_26_minggu": round(period_avg, 4) if period_avg is not None else None,
-            "minggu_tercatat": observed_weeks,
-            "total_minggu_periode": weeks_total,
-            "cakupan_minggu_lengkap": sum(1 for x in week_values if x["cakupan_lengkap"]),
-            "tanggal_produksi_tercatat": sum(x["tanggal_tercatat"] for x in week_values),
-            "status_cakupan": "lengkap" if observed_weeks == weeks_total and all(x["cakupan_lengkap"] for x in week_values) else "perlu_periksa_kelengkapan",
-        })
-        for week in week_values:
-            weekly_table.append({"kandang": house, **week})
-    ranking.sort(key=lambda x: (x["rata_rata_persen_26_minggu"] is not None, x["rata_rata_persen_26_minggu"] or 0), reverse=True)
-    for index, item in enumerate(ranking, 1):
-        item["peringkat"] = index
-    weekly_table.sort(key=lambda x: (x["minggu_ke"], x["kandang"].casefold()))
-
-    return {
-        "metode": "Untuk setiap kandang dan setiap blok 7 hari: jumlahkan Telurpro.Persen lalu bagi 7. Skor 26 minggu adalah rata-rata nilai mingguan yang memiliki data.",
-        "sumber": "Telurpro.Persen; relasi Telurpro.ID = Ayam.ID; pengelompokan Ayam.Kandang.",
-        "periode": {"mulai": start.isoformat(), "sampai": end.isoformat(), "jumlah_minggu": weeks_total},
-        "status": "ok",
-        "jumlah_kandang": len(ranking),
-        "tabel_mingguan": weekly_table,
-        "peringkat_kandang": ranking,
-        "kandang_tertinggi": ranking[0] if ranking else None,
-        "source_status": state,
-        "catatan": "Minggu/tanggal yang tidak memiliki data tidak dianggap 0. Periksa status_cakupan sebelum menyimpulkan peringkat; skor tiap kandang memakai minggu yang tercatat dan menampilkan jumlah minggu cakupannya.",
-    }
-
-
 def build_question_context(
     session: Session,
     question: str,
@@ -1556,15 +1314,6 @@ def build_question_context(
             domains=domains,
             group_by_kandang=is_comparison or selected is not None or any(term in _normal(question) for term in ("semua kandang", "seluruh kandang", "per kandang")),
         )
-        if "telur" in domains and any(term in _normal(question) for term in ("persen", "persentase", "rata-rata", "rata rata", "26 minggu", "26minggu", "tertinggi", "terendah", "peringkat")):
-            historical_summary["analisis_persen_produksi_26_minggu"] = _build_26_week_house_production_summary(
-                session=session,
-                start=start,
-                end=end,
-                selected_kandang=(selected.get("kandang") if selected and not is_comparison else None),
-            )
-            weekly_state = historical_summary["analisis_persen_produksi_26_minggu"].get("source_status", {})
-            historical_summary.setdefault("source_status", {})["weekly_house_telur_persen"] = weekly_state
     else:
         historical_summary = _build_period_summary(
             data, None if is_comparison else selected, start, end,
@@ -1598,7 +1347,6 @@ def build_question_context(
         "perbandingan_hari_ini_vs_kemarin": _build_today_vs_yesterday_summary(data, end, selected, is_comparison),
         "ringkasan_tren_14_hari": trend_summary,
         "ringkasan_periode_historis": historical_summary,
-        "analisis_persen_produksi_26_minggu": historical_summary.get("analisis_persen_produksi_26_minggu") if isinstance(historical_summary, dict) else None,
         "data": composed,
         "source_status": {"directory": directory_status, **statuses},
         "historical_aggregate_status": historical_summary.get("source_status", {}) if long_range else {},
@@ -1618,11 +1366,6 @@ def build_question_context(
             "historical_period_is_unbounded": True,
             "instruction": (
                 "Gunakan ringkasan_periode_historis untuk rentang panjang. Detail harian hanya berasal dari detail_period. "
-                "Jika pertanyaan meminta rata-rata/persentase produksi kandang untuk 26 minggu, WAJIB gunakan "
-                "ringkasan_periode_historis.analisis_persen_produksi_26_minggu: tabel_mingguan dan peringkat_kandang. "
-                "Rumus wajib per kandang per minggu adalah SUM(Telurpro.Persen) / 7; jangan gunakan Jmlh, AVG SQL "
-                "per baris, atau StandartPro.Pro1 sebagai pengganti Persen aktual. Sebutkan rentang tanggal, "
-                "cakupan tanggal/minggu, dan kandang tertinggi dari hasil terhitung; jangan mengarang angka jika query gagal. "
                 "Hari tanpa catatan bukan nol. Bandingkan tanggal akhir dengan hari sebelumnya menggunakan tanggal aktual. "
                 "Pisahkan fakta database, perhitungan, indikasi, hipotesis, dan rekomendasi."
             ),
