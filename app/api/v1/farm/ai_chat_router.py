@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 import json
 import os
 import re
@@ -11,7 +11,7 @@ from sqlmodel import Session, select
 from app.auth import get_current_user_farm
 from app.database import SessionDB1
 from app.model.farm.ai_memory import FarmAIConversation, FarmAIMessage, FarmAIFeedback, FarmAIKnowledge
-from app.services.farm.farm_ai_service import ask_farm_ai
+from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
@@ -25,7 +25,7 @@ from app.api.v1.farm.intelligence_router import _require_farm_ai_level
 from app.model.farm.ai_manual_scan import FarmAIManualScan
 from app.model.farm.ai_warning_state import FarmAIWarningAck
 from app.services.farm.scan_explanasion import add_ai_explanations
-from app.services.farm.learning import apply_notes, load_notes
+from app.services.farm.learning import apply_notes, load_notes, CHAT_RULES
 from app.services.farm.global_learning import contribute_global_learning, global_knowledge_for_question
 
 router = APIRouter()
@@ -152,8 +152,6 @@ def chat(
             raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
         conversation_id: int | None = int(conversation.ID)
     else:
-        # Do not persist an empty conversation before the token confirmation.
-        # If the user cancels, no empty history record is left behind.
         conversation = None
         conversation_id = None
 
@@ -262,14 +260,12 @@ def chat(
         })
 
     try:
-        notes = load_notes(session, user_key)
+        notes = load_notes(session, user_key, question=request.message, limit=8)
     except Exception:
         session.rollback()
         logger.exception("Gagal membaca catatan lapangan")
         notes = []
 
-    # Soft token-cost confirmation happens before external research or the model call.
-    # A user approval retries the same request with force_continue=True.
     preflight_payload = {
         "question": request.message.strip(),
         "farm_context": farm_context,
@@ -280,7 +276,6 @@ def chat(
     }
     should_research_externally = needs_external_research(request.message)
     research_reserve = 6500 if should_research_externally else 300
-    # Reserve tokens for the generative SQL planner whenever Farm data is queried.
     planner_reserve = 2500 if local_query_plan.get("use_database") else (
         2500 if any(term in request.message.lower() for term in (
             "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
@@ -313,9 +308,6 @@ def chat(
             },
         )
 
-    # Local intent only chooses which safe Farm context domains to preload.
-    # The real generative SQL SELECT is produced separately after token confirmation,
-    # then validated by SQLGlot before it can run on SessionDB1.
     query_plan = local_query_plan
     question_lower = request.message.lower()
     farm_operational_hint = any(term in question_lower for term in (
@@ -350,9 +342,6 @@ def chat(
                 "note": "Pertanyaan tidak membutuhkan data operasional database Farm.",
             }
 
-    # Re-check the confirmation threshold after a vague Farm question is classified
-    # and its minimal SQL context has been assembled. This still happens before web
-    # research and before the final answer-model call.
     post_plan_payload = {
         "question": request.message.strip(),
         "farm_context": farm_context,
@@ -377,12 +366,9 @@ def chat(
             },
         )
 
-    # Real generative Text-to-SQL runs only after the token confirmation gate.
-    # The generated SQL is validated before execution and is never exposed to the answer UI.
     planner_usage_summary: dict[str, Any] = {}
     if query_plan.get("use_database") and farm_context.get("period"):
         try:
-            # Release the DB transaction before waiting on the SQL-generation provider.
             session.commit()
             generated_sql_result = execute_generated_farm_sql(
                 session=session,
@@ -427,9 +413,8 @@ def chat(
         time.perf_counter() - request_start,
     )
 
-    # Static system prefix is identical across requests so supported providers can
-    # automatically reuse prompt-cache blocks. All variable farm data stays in the user turn.
     farm_context = compact_farm_context(farm_context)
+    today_str = datetime.now().strftime("%d-%m-%Y")
     dynamic_payload = {
         "pertanyaan": request.message.strip(),
         "rencana_query": query_plan,
@@ -438,7 +423,8 @@ def chat(
         "warning_dipilih": anomalies,
         "pengetahuan_disetujui": knowledge,
         "catatan_pembelajaran": {
-            "tanggal_hari_ini": datetime.now().strftime("%d-%m-%Y"),
+            "tanggal_hari_ini": today_str,
+            "aturan": CHAT_RULES.format(today=today_str),
             "catatan": notes,
         },
         "riset_eksternal": {
@@ -463,8 +449,6 @@ def chat(
         hard_input_tokens = 100000
 
     if estimated_prompt_tokens > hard_input_tokens:
-        # Trim optional details progressively. The SQL historical aggregate and
-        # requested period remain intact; old chat history is discarded first.
         history_payload = history_payload[-2:]
         dynamic_payload, fitted_payload_tokens, compaction_steps = fit_payload_to_token_budget(
             dynamic_payload,
@@ -506,10 +490,16 @@ def chat(
     )
 
     try:
-        reply, usage, model = ask_farm_ai(messages)
+        model_tier = pick_tier_for_question(
+            question=request.message,
+            has_warning=bool(anomalies),
+            has_research=should_research_externally,
+        )
+        reply, usage, model = ask_farm_ai(messages, tier=model_tier)
         logger.info(
-            "[FARM AI CHAT] Provider selesai: %.2f detik",
+            "[FARM AI CHAT] Provider selesai: %.2f detik (tier=%s)",
             time.perf_counter() - request_start,
+            model_tier,
         )
         if not reply or not str(reply).strip():
             raise RuntimeError("Model AI mengembalikan jawaban kosong.")
@@ -630,8 +620,8 @@ def chat(
         "external_research": external_research.get("sources", []),
         "research_status": external_research.get("status", "not_needed"),
         "learning_status": (
-            "Fakta lapangan yang Anda tegaskan dicatat otomatis. Koreksi lewat "
-            "feedback tetap menunggu persetujuan admin."
+            "Fakta lapangan yang Anda tegaskan dicatat otomatis (anti-duplikat). "
+            "Koreksi lewat feedback diproses ke pengetahuan global."
         ),
     }
 
@@ -858,7 +848,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
         warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
 
     try:
-        notes = load_notes(session, user_key)
+        notes = load_notes(session, user_key, limit=8)
     except Exception:
         session.rollback()
         notes = []
