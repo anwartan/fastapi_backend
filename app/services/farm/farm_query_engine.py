@@ -1396,7 +1396,7 @@ def build_question_context(
         "selected_kandang": selected,
         "mode_perbandingan": is_comparison,
         "perbandingan_hari_ini_vs_kemarin": _build_today_vs_yesterday_summary(data, end, selected, is_comparison),
-        "ringkasan_tren_14_hari": trend_summary,
+        # "ringkasan_tren_14_hari": trend_summary,
         "analisa_perbandingan_kandang": house_comparison,
         "ringkasan_periode_historis": historical_summary,
         "data": composed,
@@ -1414,7 +1414,7 @@ def build_question_context(
             for name, state in statuses.items() if state.get("truncated")
         ],
         "analysis_guidance": {
-            "fourteen_day_context": bool(trend_summary.get("rata_rata_per_hari_tercatat")),
+            # "fourteen_day_context": bool(trend_summary.get("rata_rata_per_hari_tercatat")),
             "historical_period_is_unbounded": True,
             "instruction": (
                 "Gunakan ringkasan_periode_historis untuk rentang panjang. Detail harian hanya berasal dari detail_period. "
