@@ -69,6 +69,7 @@ def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
             "kandang_kematian_tertinggi": cmp_ctx.get("kandang_kematian_tertinggi"),
             "perbandingan_per_kandang": cmp_ctx.get("kandang"),
             "kandang_fokus": cmp_ctx.get("fokus"),
+            "perbandingan_umur_sama": farm_context.get("perbandingan_umur_sama"),
             "catatan_penting": (
                 "Semua angka sudah dihitung pasti oleh Python dari data lengkap. WAJIB dipakai langsung. "
                 "Nilai null berarti tidak ada catatan/data pendukung, bukan nol. Untuk naik/turun gunakan "
@@ -185,6 +186,7 @@ def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
     avg_mati_hari = round(total_mati / len(mati_by_day), 2) if mati_by_day else 0.0
 
     return {
+        "perbandingan_umur_sama": farm_context.get("perbandingan_umur_sama"),
         "ringkasan_pasti": {
             "total_kematian_ekor": total_mati,
             "total_ayam_sakit_ekor": total_sakit,

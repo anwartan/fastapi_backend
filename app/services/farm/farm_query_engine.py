@@ -112,6 +112,7 @@ _ANALYSIS_TERMS = (
     "naik", "turun", "menurun", "meningkat", "anjlok", "drop", "tren", "trend",
     "banding", "kenapa", "mengapa", "penyebab", "faktor", "rata-rata", "rata rata",
     "di bawah", "dibawah", "performa", "evaluasi", "analisis", "analisa",
+    "peringkat", "ranking", "urut", "umur", "usia",
 )
 
 
@@ -188,68 +189,119 @@ def _to_date(value: Any) -> date | None:
     return None
 
 
-def _resolve_analysis_period(
-    question: str,
-    days: int | None = None,
-    start_date: date | None = None,
-    end_date: date | None = None,
-) -> tuple[date, date]:
-    """Resolve explicit dates first, then natural-language duration, then 14-day default."""
-    today = date.today()
-    if start_date and end_date:
-        if start_date > end_date:
-            raise ValueError("Tanggal mulai tidak boleh melewati tanggal akhir.")
-        if end_date > today:
-            raise ValueError("Tanggal akhir tidak boleh melebihi hari ini.")
-        return start_date, end_date
-    if start_date and not end_date:
-        if start_date > today:
-            raise ValueError("Tanggal mulai tidak boleh melebihi hari ini.")
-        return start_date, today
-    if end_date and not start_date:
-        if end_date > today:
-            raise ValueError("Tanggal akhir tidak boleh melebihi hari ini.")
-        return end_date, end_date
+_MONTH_NAMES = {
+    "januari": 1, "jan": 1, "februari": 2, "feb": 2, "maret": 3, "mar": 3,
+    "april": 4, "apr": 4, "mei": 5, "juni": 6, "jun": 6, "juli": 7, "jul": 7,
+    "agustus": 8, "agu": 8, "ags": 8, "september": 9, "sep": 9,
+    "oktober": 10, "okt": 10, "november": 11, "nov": 11,
+    "desember": 12, "des": 12,
+}
+_FULL_MONTHS = {k: v for k, v in _MONTH_NAMES.items() if len(k) > 3 or k == "mei"}
 
+
+def _month_bounds(year: int, month: int, today: date) -> tuple[date, date] | None:
+    first = date(year, month, 1)
+    if first > today:
+        return None
+    last = date(year, month, calendar.monthrange(year, month)[1])
+    return first, min(last, today)
+
+
+def _period_from_question(question: str, today: date) -> tuple[date, date] | None:
+    """Patokan waktu yang ditulis langsung di pertanyaan (menimpa periode dari aplikasi).
+
+    Mendukung: tanggal (2026-12-01, 01/12/2026, "1 Desember 2026"), "5 Desember" (tanpa tahun),
+    "Oktober 2026", "bulan Oktober", "tahun 2025", "kemarin", "minggu/bulan/tahun ini|lalu",
+    dan "N hari/minggu/bulan/tahun terakhir". Mengembalikan None bila pertanyaan tidak
+    membawa patokan waktu sendiri.
+    """
     q = _normal(question)
-    # Explicit date range: YYYY-MM-DD / DD-MM-YYYY / DD/MM/YYYY.
-    date_tokens = re.findall(r"(?<!\d)(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})(?!\d)", q)
-    parsed_dates = [_to_date(token) for token in date_tokens]
-    parsed_dates = [value for value in parsed_dates if value is not None]
-    if len(parsed_dates) >= 2:
-        first, last = parsed_dates[0], parsed_dates[1]
-        return (first, last) if first <= last else (last, first)
-    if len(parsed_dates) == 1:
-        return parsed_dates[0], parsed_dates[0]
 
-    # Indonesian named dates, e.g. "1 Januari 2026 sampai 19 Desember 2026".
-    month_names = {
-        "januari": 1, "jan": 1, "februari": 2, "feb": 2, "maret": 3, "mar": 3,
-        "april": 4, "apr": 4, "mei": 5, "juni": 6, "jun": 6, "juli": 7, "jul": 7,
-        "agustus": 8, "agu": 8, "ags": 8, "september": 9, "sep": 9,
-        "oktober": 10, "okt": 10, "november": 11, "nov": 11,
-        "desember": 12, "des": 12,
-    }
-    named_dates = []
-    month_pattern = "|".join(sorted(month_names, key=len, reverse=True))
-    for match_named in re.finditer(rf"(?<!\d)(\d{{1,2}})\s+({month_pattern})\s+(\d{{4}})(?!\d)", q):
+    # 1. Tanggal numerik.
+    tokens = re.findall(r"(?<!\d)(\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})(?!\d)", q)
+    parsed = [d for d in (_to_date(t) for t in tokens) if d is not None and d <= today]
+    if len(parsed) >= 2:
+        first, last = parsed[0], parsed[1]
+        return (first, last) if first <= last else (last, first)
+    if len(parsed) == 1:
+        return parsed[0], parsed[0]
+
+    # 2. Tanggal bernama dengan tahun: "1 Desember 2026".
+    month_pattern = "|".join(sorted(_MONTH_NAMES, key=len, reverse=True))
+    named: list[date] = []
+    for m in re.finditer(rf"(?<!\d)(\d{{1,2}})\s+({month_pattern})\s+(\d{{4}})(?!\d)", q):
         try:
-            named_dates.append(date(int(match_named.group(3)), month_names[match_named.group(2)], int(match_named.group(1))))
+            d = date(int(m.group(3)), _MONTH_NAMES[m.group(2)], int(m.group(1)))
         except ValueError:
             continue
-    if len(named_dates) >= 2:
-        return (named_dates[0], named_dates[1]) if named_dates[0] <= named_dates[1] else (named_dates[1], named_dates[0])
-    if len(named_dates) == 1:
-        return named_dates[0], named_dates[0]
+        if d <= today:
+            named.append(d)
+    if len(named) >= 2:
+        return (named[0], named[1]) if named[0] <= named[1] else (named[1], named[0])
+    if len(named) == 1:
+        return named[0], named[0]
 
-    # Relative historical ranges. Months/years use calendar-safe arithmetic.
-    # Do not interpret "umur ayam 2 minggu" as a requested historical period.
+    full_pattern = "|".join(sorted(_FULL_MONTHS, key=len, reverse=True))
+    # 3. "Oktober 2026" / "bulan oktober 2026" -> satu bulan penuh.
+    m = re.search(rf"\b({full_pattern})\s+(\d{{4}})\b", q)
+    if m:
+        bounds = _month_bounds(int(m.group(2)), _FULL_MONTHS[m.group(1)], today)
+        if bounds:
+            return bounds
+
+    # 4. "5 Desember" tanpa tahun -> tahun ini (atau tahun lalu bila belum terjadi).
+    m = re.search(rf"(?<!\d)(\d{{1,2}})\s+({full_pattern})\b(?!\s*\d{{4}})", q)
+    if m:
+        for year in (today.year, today.year - 1):
+            try:
+                d = date(year, _FULL_MONTHS[m.group(2)], int(m.group(1)))
+            except ValueError:
+                continue
+            if d <= today:
+                return d, d
+
+    # 5. "bulan oktober" tanpa tahun -> bulan terakhir yang sudah dimulai.
+    m = re.search(rf"\bbulan\s+({full_pattern})\b", q)
+    if m:
+        for year in (today.year, today.year - 1):
+            bounds = _month_bounds(year, _FULL_MONTHS[m.group(1)], today)
+            if bounds:
+                return bounds
+
+    # 6. "tahun 2025".
+    m = re.search(r"\btahun\s+(20\d{2})\b", q)
+    if m and int(m.group(1)) <= today.year:
+        year = int(m.group(1))
+        return date(year, 1, 1), min(date(year, 12, 31), today)
+
+    # 7. Kata relatif. Bila dua disebut sekaligus ("minggu ini vs minggu lalu"), pakai gabungannya
+    # agar perbandingan tetap punya kedua sisi. "kemarin" sengaja tidak membatasi periode
+    # karena "naik/turun dibanding kemarin" butuh lebih dari satu hari.
+    monday = today - timedelta(days=today.weekday())
+    ranges: list[tuple[date, date]] = []
+    if "minggu lalu" in q:
+        ranges.append((monday - timedelta(days=7), monday - timedelta(days=1)))
+    if "minggu ini" in q:
+        ranges.append((monday, today))
+    if "bulan lalu" in q:
+        year, month = (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
+        ranges.append(_month_bounds(year, month, today) or (today, today))
+    if "bulan ini" in q:
+        ranges.append((date(today.year, today.month, 1), today))
+    if "tahun lalu" in q:
+        ranges.append((date(today.year - 1, 1, 1), date(today.year - 1, 12, 31)))
+    if "tahun ini" in q:
+        ranges.append((date(today.year, 1, 1), today))
+    if ranges:
+        return min(r[0] for r in ranges), max(r[1] for r in ranges)
+
+    # 8. "N hari/minggu/bulan/tahun terakhir". Jangan menganggap "umur ayam 2 minggu" sebagai periode.
     match = re.search(r"(\d+)\s*(hari|minggu|bulan|tahun)", q)
     has_period_intent = any(word in q for word in (
-        "terakhir", "sebelumnya", "kemarin", "historis", "selama", "analisis",
-        "riwayat", "periode", "dalam", "sejak", "bandingkan",
-    )) or (match and match.group(2) in {"bulan", "tahun"} and "umur" not in q)
-    if match and has_period_intent:
+        "terakhir", "sebelumnya", "historis", "selama",
+        "riwayat", "periode", "dalam", "sejak",
+    )) or (match and match.group(2) in {"bulan", "tahun"} and "umur" not in q and "usia" not in q)
+    if match and has_period_intent and "umur" not in q and "usia" not in q:
         amount = max(1, int(match.group(1)))
         unit = match.group(2)
         if unit == "hari":
@@ -264,9 +316,53 @@ def _resolve_analysis_period(
             target_day = min(today.day, calendar.monthrange(target_year, target_month)[1])
             start = date(target_year, target_month, target_day)
         return start, today
+    return None
 
-    selected_days = max(1, int(days or CONTEXT_DAYS))
-    return today - timedelta(days=selected_days), today
+
+def _earliest_farm_date(session: Session | None, today: date) -> date:
+    """Tanggal tertua data Farm (batch masuk paling awal); dipakai bila periode tidak dibatasi."""
+    if session is not None:
+        rows, state = _safe_query(session, "mskanakayam_awal", select(Mskanakayam.TglMsk).limit(MAX_ROWS))
+        if state.get("status") == "ok":
+            dates = [d for d in (_to_date(getattr(r, "TglMsk", None)) for r in rows) if d and d <= today]
+            if dates:
+                return min(dates)
+    return today - timedelta(days=1825)
+
+
+def _resolve_analysis_period(
+    question: str,
+    days: int | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    session: Session | None = None,
+) -> tuple[date, date]:
+    """Prioritas: patokan waktu di pertanyaan, lalu periode dari aplikasi.
+
+    Tanpa keduanya TIDAK ada periode bawaan: seluruh riwayat sejak data tertua s.d. hari ini
+    (diringkas per bulan oleh SQL; detail baris hanya untuk 14 hari terakhir).
+    """
+    today = date.today()
+    from_question = _period_from_question(question, today)
+    if from_question:
+        return from_question
+    if start_date and end_date:
+        if start_date > end_date:
+            raise ValueError("Tanggal mulai tidak boleh melewati tanggal akhir.")
+        if end_date > today:
+            raise ValueError("Tanggal akhir tidak boleh melebihi hari ini.")
+        return start_date, end_date
+    if start_date and not end_date:
+        if start_date > today:
+            raise ValueError("Tanggal mulai tidak boleh melebihi hari ini.")
+        return start_date, today
+    if end_date and not start_date:
+        if end_date > today:
+            raise ValueError("Tanggal akhir tidak boleh melebihi hari ini.")
+        return end_date, end_date
+    if days is not None:
+        return today - timedelta(days=max(1, int(days))), today
+    return _earliest_farm_date(session, today), today
 
 
 def _sql_date_filter(column: Any, start: date, end: date) -> Any:
@@ -472,74 +568,74 @@ def _build_today_vs_yesterday_summary(
     }
 
 
-# def _build_14day_trend_summary(
-#     data: dict[str, list[Any]],
-#     start: date,
-#     end: date,
-# ) -> dict[str, Any]:
-#     """14 hari penuh sebelum tanggal akhir; rata-rata hanya dari hari yang tercatat."""
-#     daily: dict[date, dict[str, float]] = defaultdict(
-#         lambda: {"telur_butir": 0.0, "mati": 0.0, "sakit": 0.0, "pakan_kg": 0.0}
-#     )
-#     egg_days: set[date] = set()
-#     exit_days: set[date] = set()
-#     feed_days: set[date] = set()
-#     for r in data.get("telurpro", []):
-#         dt = _to_date(getattr(r, "Tgl", None))
-#         if dt and start <= dt <= end:
-#             daily[dt]["telur_butir"] += float(getattr(r, "Jmlh", 0) or 0)
-#             egg_days.add(dt)
-#     for r in data.get("ayamklr", []):
-#         dt = _to_date(getattr(r, "Tgl", None))
-#         if dt and start <= dt <= end:
-#             daily[dt]["mati"] += float(getattr(r, "mati", 0) or 0)
-#             daily[dt]["sakit"] += float(getattr(r, "sakit", 0) or 0)
-#             exit_days.add(dt)
-#     for source_name, amount_fields in (
-#         ("inpayamini", ("JmlhMkn", "Jmlh2")),
-#         ("inpharanakayam", ("Makanan", "Jmlh2")),
-#     ):
-#         for row in data.get(source_name, []):
-#             dt = _to_date(getattr(row, "Tgl", None))
-#             if dt and start <= dt <= end:
-#                 daily[dt]["pakan_kg"] += sum(float(getattr(row, field, 0) or 0) for field in amount_fields)
-#                 feed_days.add(dt)
+def _build_14day_trend_summary(
+    data: dict[str, list[Any]],
+    start: date,
+    end: date,
+) -> dict[str, Any]:
+    """14 hari penuh sebelum tanggal akhir; rata-rata hanya dari hari yang tercatat."""
+    daily: dict[date, dict[str, float]] = defaultdict(
+        lambda: {"telur_butir": 0.0, "mati": 0.0, "sakit": 0.0, "pakan_kg": 0.0}
+    )
+    egg_days: set[date] = set()
+    exit_days: set[date] = set()
+    feed_days: set[date] = set()
+    for r in data.get("telurpro", []):
+        dt = _to_date(getattr(r, "Tgl", None))
+        if dt and start <= dt <= end:
+            daily[dt]["telur_butir"] += float(getattr(r, "Jmlh", 0) or 0)
+            egg_days.add(dt)
+    for r in data.get("ayamklr", []):
+        dt = _to_date(getattr(r, "Tgl", None))
+        if dt and start <= dt <= end:
+            daily[dt]["mati"] += float(getattr(r, "mati", 0) or 0)
+            daily[dt]["sakit"] += float(getattr(r, "sakit", 0) or 0)
+            exit_days.add(dt)
+    for source_name, amount_fields in (
+        ("inpayamini", ("JmlhMkn", "Jmlh2")),
+        ("inpharanakayam", ("Makanan", "Jmlh2")),
+    ):
+        for row in data.get(source_name, []):
+            dt = _to_date(getattr(row, "Tgl", None))
+            if dt and start <= dt <= end:
+                daily[dt]["pakan_kg"] += sum(float(getattr(row, field, 0) or 0) for field in amount_fields)
+                feed_days.add(dt)
 
-#     out = [{
-#         "tanggal": dt.isoformat(),
-#         "telur_butir": round(values["telur_butir"], 2),
-#         "mati": int(values["mati"]),
-#         "sakit": int(values["sakit"]),
-#         "pakan_kg": round(values["pakan_kg"], 2),
-#     } for dt, values in sorted(daily.items())]
+    out = [{
+        "tanggal": dt.isoformat(),
+        "telur_butir": round(values["telur_butir"], 2),
+        "mati": int(values["mati"]),
+        "sakit": int(values["sakit"]),
+        "pakan_kg": round(values["pakan_kg"], 2),
+    } for dt, values in sorted(daily.items())]
 
-#     def average(field: str, recorded_days: set[date]) -> float | None:
-#         if not recorded_days:
-#             return None
-#         total = sum(daily[dt][field] for dt in recorded_days)
-#         return round(total / len(recorded_days), 2)
+    def average(field: str, recorded_days: set[date]) -> float | None:
+        if not recorded_days:
+            return None
+        total = sum(daily[dt][field] for dt in recorded_days)
+        return round(total / len(recorded_days), 2)
 
-#     return {
-#         "periode_tren_sebelum_tanggal_akhir": {"mulai": start.isoformat(), "sampai": end.isoformat()},
-#         "jumlah_hari_kalender": max(0, (end - start).days + 1),
-#         "jumlah_hari_dengan_catatan": {
-#             "produksi": len(egg_days), "kematian_sakit": len(exit_days), "pakan_tercatat": len(feed_days),
-#         },
-#         "rata_rata_per_hari_tercatat": {
-#             "produksi_telur_butir": average("telur_butir", egg_days),
-#             "kematian_ekor": average("mati", exit_days),
-#             "ayam_sakit_ekor": average("sakit", exit_days),
-#             "pakan_tercatat_kg": average("pakan_kg", feed_days),
-#         },
-#         "total_periode": {
-#             "produksi_telur_butir": round(sum(daily[d]["telur_butir"] for d in egg_days), 2),
-#             "kematian_ekor": int(sum(daily[d]["mati"] for d in exit_days)),
-#             "ayam_sakit_ekor": int(sum(daily[d]["sakit"] for d in exit_days)),
-#             "pakan_tercatat_kg": round(sum(daily[d]["pakan_kg"] for d in feed_days), 2),
-#         },
-#         "data_harian_tercatat": out,
-#         "catatan": "Rata-rata dihitung dari hari yang memiliki catatan; hari tanpa catatan tidak dianggap nol.",
-#     }
+    return {
+        "periode_tren_sebelum_tanggal_akhir": {"mulai": start.isoformat(), "sampai": end.isoformat()},
+        "jumlah_hari_kalender": max(0, (end - start).days + 1),
+        "jumlah_hari_dengan_catatan": {
+            "produksi": len(egg_days), "kematian_sakit": len(exit_days), "pakan_tercatat": len(feed_days),
+        },
+        "rata_rata_per_hari_tercatat": {
+            "produksi_telur_butir": average("telur_butir", egg_days),
+            "kematian_ekor": average("mati", exit_days),
+            "ayam_sakit_ekor": average("sakit", exit_days),
+            "pakan_tercatat_kg": average("pakan_kg", feed_days),
+        },
+        "total_periode": {
+            "produksi_telur_butir": round(sum(daily[d]["telur_butir"] for d in egg_days), 2),
+            "kematian_ekor": int(sum(daily[d]["mati"] for d in exit_days)),
+            "ayam_sakit_ekor": int(sum(daily[d]["sakit"] for d in exit_days)),
+            "pakan_tercatat_kg": round(sum(daily[d]["pakan_kg"] for d in feed_days), 2),
+        },
+        "data_harian_tercatat": out,
+        "catatan": "Rata-rata dihitung dari hari yang memiliki catatan; hari tanpa catatan tidak dianggap nol.",
+    }
 
 
 def _build_dataset(
@@ -967,6 +1063,150 @@ def _build_period_summary(data: dict[str, list[Any]], selected: dict[str, Any] |
 
 
 
+_AGE_PATTERNS = (
+    # umur 26 minggu / usia 182 hari / umur ayam ke-26 minggu
+    r"(?:umur|usia|seumur)\s*(?:ayam\s*|kandang\s*)?(?:ke-?\s*)?(?:lebih\s*(?:dari|tua\s*dari)\s*|di\s*atas\s*|diatas\s*|>=?\s*)?(\d{1,4})\s*(minggu|mgg|hari)",
+    # 26 minggu umur / 26 minggu atau lebih / 182 hari ke atas
+    r"(\d{1,4})\s*(minggu|mgg|hari)\s*(?:umur|usia|atau\s*lebih|ke\s*atas|keatas|lebih\s*tua)",
+    # lebih tua dari 26 minggu / di atas 182 hari
+    r"(?:lebih\s*tua\s*(?:dari)?|di\s*atas|diatas)\s*(\d{1,4})\s*(minggu|mgg|hari)",
+    r"()minggu\s*ke[-\s]?(\d{1,3})()",
+)
+
+_CURRENT_STATE_TERMS = (
+    "sekarang", "saat ini", "terkini", "hari ini", "minggu ini", "bulan ini",
+    "terakhir", "kemarin", "baru-baru", "belakangan",
+)
+
+
+def _requested_age_days(question: str) -> int | None:
+    """Ambil patokan umur (hari) dari pertanyaan: '26 minggu' -> 182, '182 hari' -> 182."""
+    q = _normal(question)
+    for pattern in _AGE_PATTERNS:
+        match = re.search(pattern, q)
+        if not match:
+            continue
+        groups = [g for g in match.groups() if g]
+        if pattern.startswith("()minggu"):
+            days = int(groups[0]) * 7
+        else:
+            value, unit = int(groups[0]), groups[1]
+            days = value * 7 if unit in {"minggu", "mgg"} else value
+        if 7 <= days <= 1500:
+            return days
+    return None
+
+
+def _asks_current_state(question: str) -> bool:
+    q = _normal(question)
+    return any(term in q for term in _CURRENT_STATE_TERMS)
+
+
+def _build_age_aligned_comparison(
+    session: Session,
+    data: dict[str, list[Any]],
+    age_days: int,
+    end: date,
+) -> dict[str, Any]:
+    """Telurpro.Persen tiap kandang pada UMUR yang sama (jendela 7 hari), tanpa batas kalender.
+
+    Hanya kandang yang SUDAH mencapai umur tersebut (>= age_days) yang dihitung; yang lebih tua
+    dihitung pada jendela umur yang sama di masa lalunya. Kandang yang belum cukup umur
+    dilewati (hanya dicatat jumlahnya). Jendela = umur hari [age_days, age_days+6] sejak
+    Mskanakayam.TglMsk.
+    """
+    day_from, day_to = age_days, age_days + 6
+    mini_by_id = {str(r.ID): r for r in data.get("ayammini", []) if getattr(r, "ID", None) is not None}
+    batch_by_id = {str(r.ID): r for r in data.get("mskanakayam", []) if getattr(r, "ID", None) is not None}
+
+    per_house: dict[str, dict[str, Any]] = {}
+    for ayam in data.get("ayam", []):
+        house = str(getattr(ayam, "Kandang", "") or "").strip()
+        if not house or getattr(ayam, "ID", None) is None:
+            continue
+        mini = mini_by_id.get(str(ayam.ID_Mini)) if ayam.ID_Mini is not None else None
+        batch = batch_by_id.get(str(mini.ID_kcl)) if mini is not None and mini.ID_kcl is not None else None
+        entry = _to_date(batch.TglMsk) if batch is not None else None
+        item = per_house.setdefault(house, {"ids": [], "entry": None})
+        item["ids"].append((int(ayam.ID), entry))
+        if entry and (item["entry"] is None or entry < item["entry"]):
+            item["entry"] = entry
+
+    results: list[dict[str, Any]] = []
+    not_reached = 0
+    no_entry = 0
+    no_record: list[str] = []
+    failed: list[str] = []
+    for house, item in sorted(per_house.items(), key=lambda kv: kv[0].casefold()):
+        entry = item["entry"]
+        if entry is None:
+            no_entry += 1
+            continue
+        if (end - entry).days < day_from:
+            not_reached += 1          # belum cukup umur: tidak dihitung
+            continue
+        by_day: dict[date, list[float]] = defaultdict(list)
+        eggs = 0.0
+        ok = True
+        for ayam_id, own_entry in item["ids"]:
+            base = own_entry or entry
+            ws, we = base + timedelta(days=day_from), min(base + timedelta(days=day_to), end)
+            if ws > end:
+                continue
+            fetched, state = _safe_query(
+                session, "telurpro_umur",
+                select(Telurpro.__table__).where(Telurpro.ID == ayam_id, _sql_date_filter(Telurpro.Tgl, ws, we)),
+            )
+            if state.get("status") != "ok":
+                ok = False
+                break
+            for rec in fetched:
+                dt = _to_date(rec.Tgl)
+                if dt is None or not (ws <= dt <= we):
+                    continue
+                if rec.Persen is not None:
+                    by_day[dt].append(float(rec.Persen))
+                eggs += float(rec.Jmlh or 0)
+        if not ok:
+            failed.append(house)
+            continue
+        daily = {d: sum(v) / len(v) for d, v in by_day.items() if v}
+        if not daily:
+            no_record.append(house)
+            continue
+        total = sum(daily.values())
+        ws0 = entry + timedelta(days=day_from)
+        results.append({
+            "kandang": house,
+            "umur_hari_sekarang": (end - entry).days,
+            "jendela": f"{ws0.isoformat()} s.d. {(entry + timedelta(days=day_to)).isoformat()}",
+            "hari_tercatat": len(daily),
+            "persen_rata": round(total / len(daily), 2),
+            "jumlah_persen": round(total, 2),
+            "jumlah_persen_dibagi_7": round(total / 7, 2),
+            "telur_butir": int(eggs),
+        })
+
+    results.sort(key=lambda r: r["persen_rata"], reverse=True)
+    for i, row in enumerate(results, 1):
+        row["peringkat"] = i
+    return {
+        "patokan_umur_hari": age_days,
+        "patokan_umur_minggu": round(age_days / 7, 1),
+        "definisi": (
+            f"Kandang berumur >= {age_days} hari dihitung pada jendela umur hari {day_from}-{day_to} "
+            "sejak TglMsk (tanpa batas kalender). Yang belum mencapai umur ini dilewati."
+        ),
+        "jumlah_dihitung": len(results),
+        "jumlah_belum_mencapai_umur_dilewati": not_reached,
+        "kandang_tanpa_tanggal_masuk": no_entry,
+        "kandang_tanpa_catatan_pada_jendela": no_record,
+        "kandang_gagal_dibaca": failed,
+        "peringkat": results,
+        "catatan": "Hari tanpa catatan bukan nol. persen_rata = rata-rata Telurpro.Persen pada hari tercatat; jumlah_persen_dibagi_7 = jumlah persen / 7.",
+    }
+
+
 def _sql_month_expression(column: Any) -> Any:
     """Normalize DATE/DATETIME/ISO text/yyyymmdd values to YYYY-MM in MariaDB."""
     raw = cast(column, String)
@@ -1288,7 +1528,7 @@ def _build_monthly_sql_summary(
 def build_question_context(
     session: Session,
     question: str,
-    days: int | None = CONTEXT_DAYS,
+    days: int | None = None,
     start_date: date | None = None,
     end_date: date | None = None,
     planned_domains: set[str] | None = None,
@@ -1302,7 +1542,17 @@ def build_question_context(
     """
     if not question or not question.strip():
         raise ValueError("Pertanyaan tidak boleh kosong.")
-    start, end = _resolve_analysis_period(question, days, start_date, end_date)
+    # Pertanyaan berpatokan umur ("umur 26 minggu atau lebih tua"): tanpa batas waktu. Periode
+    # dari aplikasi diabaikan dan hanya direktori kandang yang dimuat (hemat database & token).
+    today_ = date.today()
+    own_period = _period_from_question(question, today_)
+    age_days = _requested_age_days(question)
+    age_only = bool(age_days) and not _asks_current_state(question) and own_period is None
+    if age_only:
+        start = end = today_
+    else:
+        start, end = _resolve_analysis_period(question, days, start_date, end_date, session=session)
+    open_period = (not age_only) and own_period is None and days is None and not start_date and not end_date
     period_days = (end - start).days + 1
     houses, directory_status = _house_directory(session)
     selected = _find_house(question, houses)
@@ -1314,6 +1564,8 @@ def build_question_context(
     if not domains:
         domains = _select_query_domains(question)
     domains = _expand_domains(question, domains)
+    if age_only:
+        domains = {"ayam"}
 
     long_range = period_days > LONG_RANGE_DAYS
     detail_start = max(start, end - timedelta(days=DETAIL_DAYS_FOR_LONG_RANGE - 1)) if long_range else start
@@ -1332,14 +1584,23 @@ def build_question_context(
 
     # Perbandingan antar kandang dihitung dari data LENGKAP sebelum detail dipotong untuk LLM.
     house_comparison: dict[str, Any] | None = None
-    if domains & {"telur", "ayam"}:
+    if not age_only and domains & {"telur", "ayam"}:
         try:
             house_comparison = build_house_comparison(
                 data, detail_start, end, selected,
                 only_selected=bool(selected and not is_comparison),
+                min_age_days=age_days,
             )
         except Exception as exc:  # jangan sampai perbandingan menggagalkan seluruh konteks
             house_comparison = {"status": "gagal", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+    age_aligned: dict[str, Any] | None = None
+    if age_only:
+        try:
+            age_aligned = _build_age_aligned_comparison(session, data, int(age_days), end)
+        except Exception as exc:
+            session.rollback()
+            age_aligned = {"status": "gagal", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
     if not preserve_detail:
         default_limit = 30
@@ -1363,18 +1624,20 @@ def build_question_context(
             end=end,
             selected_kandang=(selected.get("kandang") if selected and not is_comparison else None),
             domains=domains,
-            group_by_kandang=is_comparison or selected is not None or any(term in _normal(question) for term in ("semua kandang", "seluruh kandang", "per kandang")),
+            group_by_kandang=(selected is not None) or (not open_period and (
+                is_comparison or any(term in _normal(question) for term in ("semua kandang", "seluruh kandang", "per kandang"))
+            )),
         )
     else:
         historical_summary = _build_period_summary(
             data, None if is_comparison else selected, start, end,
         )
 
-    # trend_start = max(start, end - timedelta(days=14))
-    # trend_end = end - timedelta(days=1)
-    # trend_summary = _build_14day_trend_summary(data, trend_start, trend_end) if trend_start <= trend_end else {
-    #     "catatan": "Tidak tersedia 14 hari penuh sebelum tanggal akhir dalam periode yang dipilih."
-    # }
+    trend_start = max(start, end - timedelta(days=14))
+    trend_end = end - timedelta(days=1)
+    trend_summary = _build_14day_trend_summary(data, trend_start, trend_end) if trend_start <= trend_end else {
+        "catatan": "Tidak tersedia 14 hari penuh sebelum tanggal akhir dalam periode yang dipilih."
+    }
 
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -1396,8 +1659,10 @@ def build_question_context(
         "selected_kandang": selected,
         "mode_perbandingan": is_comparison,
         "perbandingan_hari_ini_vs_kemarin": _build_today_vs_yesterday_summary(data, end, selected, is_comparison),
-        # "ringkasan_tren_14_hari": trend_summary,
+        "ringkasan_tren_14_hari": trend_summary,
         "analisa_perbandingan_kandang": house_comparison,
+        "perbandingan_umur_sama": age_aligned,
+        "periode_terbuka": open_period,
         "ringkasan_periode_historis": historical_summary,
         "data": composed,
         "source_status": {"directory": directory_status, **statuses},
@@ -1414,7 +1679,7 @@ def build_question_context(
             for name, state in statuses.items() if state.get("truncated")
         ],
         "analysis_guidance": {
-            # "fourteen_day_context": bool(trend_summary.get("rata_rata_per_hari_tercatat")),
+            "fourteen_day_context": bool(trend_summary.get("rata_rata_per_hari_tercatat")),
             "historical_period_is_unbounded": True,
             "instruction": (
                 "Gunakan ringkasan_periode_historis untuk rentang panjang. Detail harian hanya berasal dari detail_period. "

@@ -123,6 +123,7 @@ def build_house_comparison(
     end: date,
     selected: dict[str, Any] | None = None,
     only_selected: bool = False,
+    min_age_days: int | None = None,
 ) -> dict[str, Any]:
     ayam_rows = data.get("ayam", []) or []
     ayam_house: dict[str, str] = {}
@@ -228,6 +229,10 @@ def build_house_comparison(
     if only_selected and selected and selected.get("kandang"):
         wanted = str(selected["kandang"]).strip().casefold()
         houses = [h for h in houses if h.casefold() == wanted]
+
+    if min_age_days:
+        # Hanya kandang yang sudah berumur >= patokan; yang belum cukup umur tidak dihitung.
+        houses = [h for h in houses if house_age.get(h) is not None and house_age[h] >= min_age_days]
 
     # ---- ringkasan dasar per kandang
     rows: dict[str, dict[str, Any]] = {}
@@ -385,6 +390,7 @@ def build_house_comparison(
         "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()},
         "jumlah_kandang": len(rows),
         "kandang_fokus": (selected or {}).get("kandang") if selected else None,
+        "filter_umur_minimal_hari": min_age_days,
         "rata_persen_telurpro_farm": farm_persen_avg,
         "total_farm": {
             "telur_butir": int(sum(farm_daily.values())),

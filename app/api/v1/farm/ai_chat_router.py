@@ -70,7 +70,7 @@ class ReviewRequest(BaseModel):
 
 class ContextPreviewRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
-    days: int = Field(default=14, ge=1)
+    days: int | None = Field(default=None, ge=1)
     date_from: date | None = None
     date_to: date | None = None
 
@@ -190,7 +190,7 @@ def chat(
             farm_context = build_question_context(
                 session=session,
                 question=request.message,
-                days=14,
+                days=None,
                 start_date=request.date_from,
                 end_date=request.date_to,
                 planned_domains=set(local_query_plan.get("domains") or []),
@@ -360,7 +360,7 @@ def chat(
                 farm_context = build_question_context(
                     session=session,
                     question=request.message,
-                    days=14,
+                    days=None,
                     start_date=request.date_from,
                     end_date=request.date_to,
                     planned_domains=set(query_plan["domains"]),
@@ -396,7 +396,7 @@ def chat(
         system_estimate
         + post_plan_data_tokens
         + research_reserve
-        + (planner_reserve if query_plan.get("use_database") else 0)
+        + (planner_reserve if query_plan.get("use_database") and not farm_context.get("perbandingan_umur_sama") else 0)
     )
     if post_plan_estimate > confirmation_threshold and not request.force_continue:
         raise HTTPException(
@@ -413,7 +413,11 @@ def chat(
         )
 
     planner_usage_summary: dict[str, Any] = {}
-    if query_plan.get("use_database") and farm_context.get("period"):
+    age_only_context = bool(farm_context.get("perbandingan_umur_sama"))
+    if age_only_context:
+        # Sudah dihitung pasti oleh Python; lewati panggilan model text-to-SQL (hemat kredit).
+        farm_context["text_to_sql"] = {"status": "skipped", "note": "Dihitung langsung (perbandingan umur-sama)."}
+    if query_plan.get("use_database") and farm_context.get("period") and not age_only_context:
         try:
             session.commit()
             generated_sql_result = execute_generated_farm_sql(
@@ -468,6 +472,7 @@ def chat(
     analisa_terhitung = build_precomputed_analytics(farm_context)
     # Sudah dibawa di analisa_terhitung; jangan kirim dua kali ke model.
     farm_context.pop("analisa_perbandingan_kandang", None)
+    farm_context.pop("perbandingan_umur_sama", None)
 
     farm_context = compact_farm_context(farm_context)
     today_str = datetime.now().strftime("%d-%m-%Y")

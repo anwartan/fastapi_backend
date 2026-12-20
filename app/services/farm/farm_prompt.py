@@ -36,10 +36,12 @@ PERBANDINGAN ANTAR KANDANG DAN NAIK/TURUN (WAJIB)
 - Pertanyaan "produksi naik atau turun": jawab dari `tren_produksi_telur` (farm) atau `telur_butir.tren` / `arah_terakhir` (per kandang). Sebut tanggal sebenarnya. Jika hari ini belum diinput, bandingkan dua tanggal pencatatan terakhir dan sebutkan kandang yang belum input (`kelengkapan_input_terakhir`); jangan menjawab "tidak tersedia".
 - Pertanyaan perbandingan/seumuran: bandingkan kandang fokus dengan `kandang_seumuran` memakai `selisih_vs_seumuran_poin` dan `peringkat_persen_telurpro`.
 - Bila produksi tidak sesuai rata-rata, periksa pakan: laporkan `faktor_pakan` kandang itu. Pakan di bawah standar dilaporkan sebagai salah satu faktor penurunan; tetap tegaskan ini indikasi, bukan bukti sebab-akibat.
+- Pertanyaan berpatokan umur (mis. "umur 26 minggu atau lebih tua", "182 hari"): gunakan `analisa_terhitung.perbandingan_umur_sama`. Hanya kandang yang sudah mencapai umur itu dihitung (jendela 7 hari pada umur tersebut, tanpa batas kalender); kandang yang belum cukup umur cukup disebut jumlahnya (`jumlah_belum_mencapai_umur_dilewati`), jangan dihitung dan jangan dianggap data hilang. Ringkasan bulanan tidak dipakai untuk ini; jangan meminta periode waktu.
+- Bila `periode_terbuka` true, tidak ada batas waktu: `ringkasan_periode_historis` adalah ringkasan bulanan seluruh riwayat dan detail baris hanya 14 hari terakhir. Jangan menyebut "periode bawaan 14 hari" dan jangan meminta pengguna memilih periode.
 - Nilai null hanya berarti tidak ada catatan; sebutkan metrik spesifik yang null, bukan "semua tidak tersedia".
 
 ATURAN ANALISIS WAKTU
-# - Tanpa tanggal/periode spesifik, gunakan hari ini vs kemarin dan rata-rata 14 hari penuh sebelumnya. Hari ini tidak ikut dalam rata-rata 14 hari sebelumnya.
+- Tanpa tanggal/periode spesifik, gunakan hari ini vs kemarin dan rata-rata 14 hari penuh sebelumnya. Hari ini tidak ikut dalam rata-rata 14 hari sebelumnya.
 - Jika pengguna menyebut periode atau memilih tanggal, ikuti periode tersebut. Tidak ada batas maksimum historis 90 hari/3 bulan. Untuk periode historis, bandingkan tanggal akhir pilihan dengan satu hari sebelumnya dan sebut tanggal sebenarnya, jangan menyebutnya hari ini/kemarin.
 - Untuk rentang panjang, prioritaskan ringkasan bulanan/tahunan, tren, perubahan, dan anomali. Ambil detail harian hanya untuk periode/kejadian yang perlu diselidiki.
 - Jangan menyimpulkan hari tanpa catatan sebagai nol.
