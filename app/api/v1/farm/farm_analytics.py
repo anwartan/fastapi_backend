@@ -1,0 +1,177 @@
+"""Mesin kalkulasi deterministik Farm AI.
+Semua penjumlahan, rata-rata, persentase, dan ranking dihitung di Python
+agar LLM tidak pernah salah hitung dan bisa fokus menganalisis.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, datetime
+from typing import Any
+
+
+def _to_float(val: Any) -> float:
+    try:
+        return float(val or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _to_date(val: Any) -> date | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    raw = str(val).strip()
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y", "%d/%m/%Y", "%Y%m%d"):
+        try:
+            return datetime.strptime(raw[:19], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _pct_change(current: float, previous: float) -> float | None:
+    if previous <= 0:
+        return None
+    return round(((current - previous) / previous) * 100, 2)
+
+
+def _get(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    mapping = getattr(row, "_mapping", None)
+    if mapping is not None:
+        return mapping.get(key, default)
+    return getattr(row, key, default)
+
+
+def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
+    """Hitung metrik matang (siap analisis) dari konteks database Farm."""
+    data = farm_context.get("data") or {}
+    ayam_rows = data.get("data_ayam") or []
+    keluar_rows = data.get("ayam_keluar") or []
+    telur_rows = data.get("produksi_telur") or []
+
+    # Peta ID Ayam -> Nama Kandang
+    id_to_house: dict[str, str] = {}
+    pop_per_house: dict[str, float] = defaultdict(float)
+    for row in ayam_rows:
+        aid = str(_get(row, "ID", "")).strip()
+        kandang = str(_get(row, "Kandang", "")).strip()
+        jml = _to_float(_get(row, "Jmlh", _get(row, "Jumlah", 0)))
+        if aid and kandang:
+            id_to_house[aid] = kandang
+        if kandang and jml > 0:
+            pop_per_house[kandang] += jml
+
+    # Agregasi kematian & ayam sakit per tanggal dan per kandang
+    mati_by_day: dict[date, float] = defaultdict(float)
+    sakit_by_day: dict[date, float] = defaultdict(float)
+    mati_by_house: dict[str, float] = defaultdict(float)
+    sakit_by_house: dict[str, float] = defaultdict(float)
+
+    for row in keluar_rows:
+        tgl = _to_date(_get(row, "Tgl"))
+        aid = str(_get(row, "ID", "")).strip()
+        kandang = id_to_house.get(aid, "Tidak terpetakan")
+        mati = _to_float(_get(row, "mati", 0))
+        sakit = _to_float(_get(row, "sakit", 0))
+        if tgl:
+            mati_by_day[tgl] += mati
+            sakit_by_day[tgl] += sakit
+        mati_by_house[kandang] += mati
+        sakit_by_house[kandang] += sakit
+
+    # Agregasi produksi telur per tanggal dan per kandang
+    telur_by_day: dict[date, float] = defaultdict(float)
+    telur_by_house: dict[str, float] = defaultdict(float)
+    persen_by_house: dict[str, list[float]] = defaultdict(list)
+
+    for row in telur_rows:
+        tgl = _to_date(_get(row, "Tgl"))
+        aid = str(_get(row, "ID_ayam", _get(row, "ID", ""))).strip()
+        kandang = id_to_house.get(aid, "Tidak terpetakan")
+        butir = _to_float(_get(row, "Jmlh_butir", _get(row, "Jmlh", 0)))
+        persen = _get(row, "Persen")
+        if tgl:
+            telur_by_day[tgl] += butir
+        telur_by_house[kandang] += butir
+        if persen is not None:
+            p = _to_float(persen)
+            if p > 0:
+                persen_by_house[kandang].append(p)
+
+    # Hitung tren paruh awal vs paruh terbaru (untuk produksi & kematian)
+    def _trend(daily_map: dict[date, float]) -> dict[str, Any]:
+        days = sorted(daily_map.keys())
+        if len(days) < 2:
+            return {"status": "data_kurang", "jumlah_hari_tercatat": len(days)}
+        mid = len(days) // 2
+        prev_days, curr_days = days[:mid], days[mid:]
+        prev_total = sum(daily_map[d] for d in prev_days)
+        curr_total = sum(daily_map[d] for d in curr_days)
+        prev_avg = prev_total / len(prev_days)
+        curr_avg = curr_total / len(curr_days)
+        return {
+            "status": "terhitung",
+            "periode_awal": f"{prev_days[0].isoformat()} s.d. {prev_days[-1].isoformat()}",
+            "periode_terbaru": f"{curr_days[0].isoformat()} s.d. {curr_days[-1].isoformat()}",
+            "rata_rata_awal_per_hari": round(prev_avg, 2),
+            "rata_rata_terbaru_per_hari": round(curr_avg, 2),
+            "perubahan_persen": _pct_change(curr_avg, prev_avg),
+            "hari_tertinggi": {
+                "tanggal": max(daily_map, key=daily_map.get).isoformat(),
+                "nilai": round(max(daily_map.values()), 2),
+            },
+            "hari_terendah": {
+                "tanggal": min(daily_map, key=daily_map.get).isoformat(),
+                "nilai": round(min(daily_map.values()), 2),
+            },
+        }
+
+    # Ringkasan per kandang (urutkan dari masalah terbesar)
+    all_houses = sorted(set(list(mati_by_house.keys()) + list(telur_by_house.keys())))
+    per_kandang: list[dict[str, Any]] = []
+    for h in all_houses:
+        if h == "Tidak terpetakan" and mati_by_house[h] == 0 and telur_by_house[h] == 0:
+            continue
+        p_list = persen_by_house.get(h, [])
+        avg_persen = round(sum(p_list) / len(p_list), 2) if p_list else None
+        per_kandang.append({
+            "kandang": h,
+            "total_mati_ekor": int(mati_by_house[h]),
+            "total_sakit_ekor": int(sakit_by_house[h]),
+            "total_telur_butir": int(telur_by_house[h]),
+            "rata_rata_persen_produksi": avg_persen,
+        })
+
+    top_kematian = sorted(per_kandang, key=lambda x: x["total_mati_ekor"], reverse=True)[:5]
+    top_produksi = sorted(per_kandang, key=lambda x: x["total_telur_butir"], reverse=True)[:5]
+
+    total_mati = int(sum(mati_by_day.values()))
+    total_sakit = int(sum(sakit_by_day.values()))
+    total_telur = int(sum(telur_by_day.values()))
+    avg_telur_hari = round(total_telur / len(telur_by_day), 2) if telur_by_day else 0.0
+    avg_mati_hari = round(total_mati / len(mati_by_day), 2) if mati_by_day else 0.0
+
+    return {
+        "ringkasan_pasti": {
+            "total_kematian_ekor": total_mati,
+            "total_ayam_sakit_ekor": total_sakit,
+            "rata_rata_kematian_per_hari_tercatat": avg_mati_hari,
+            "jumlah_hari_catat_kematian": len(mati_by_day),
+            "total_produksi_telur_butir": total_telur,
+            "rata_rata_telur_per_hari_tercatat": avg_telur_hari,
+            "jumlah_hari_catat_telur": len(telur_by_day),
+        },
+        "tren_kematian": _trend(mati_by_day),
+        "tren_produksi_telur": _trend(telur_by_day),
+        "top_5_kandang_kematian_tertinggi": top_kematian,
+        "top_5_kandang_produksi_tertinggi": top_produksi,
+        "catatan_penting": (
+            "Semua angka di bagian ini sudah dihitung pasti oleh Python. "
+            "WAJIB gunakan angka ini langsung tanpa menghitung ulang dari baris mentah."
+        ),
+    }

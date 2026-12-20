@@ -18,6 +18,7 @@ from app.model.farm.ai_memory import (
     FarmAIKnowledge,
 )
 from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question
+from app.services.farm.farm_analytics import build_precomputed_analytics
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
@@ -287,7 +288,6 @@ def chat(
     try:
         notes = load_notes(session, user_key, question=request.message, limit=8)
     except TypeError:
-        # Fallback jika load_notes masih versi lama tanpa argumen question
         notes = load_notes(session, user_key, limit=8)
     except Exception:
         session.rollback()
@@ -463,10 +463,14 @@ def chat(
         time.perf_counter() - request_start,
     )
 
+    # Hitung metrik pasti di Python SEBELUM dikirim ke LLM
+    analisa_terhitung = build_precomputed_analytics(farm_context)
+
     farm_context = compact_farm_context(farm_context)
     today_str = datetime.now().strftime("%d-%m-%Y")
     dynamic_payload = {
         "pertanyaan": request.message.strip(),
+        "analisa_terhitung": analisa_terhitung,
         "rencana_query": query_plan,
         "periode_analisis": farm_context.get("period"),
         "konteks_database_farm": farm_context,
@@ -484,6 +488,7 @@ def chat(
     }
     dynamic_user_prompt = (
         "Jawab pertanyaan pengguna berdasarkan data dan referensi yang tersedia. "
+        "WAJIB gunakan angka pasti dari `analisa_terhitung` tanpa menghitung ulang dari baris mentah. "
         "Pilih format yang paling membantu; jangan tampilkan data mentah.\n\n"
         + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
     )
@@ -517,6 +522,7 @@ def chat(
             )
         dynamic_user_prompt = (
             "Jawab pertanyaan pengguna berdasarkan data dan referensi yang tersedia. "
+            "WAJIB gunakan angka pasti dari `analisa_terhitung` tanpa menghitung ulang dari baris mentah. "
             "Pilih format yang paling membantu; jangan tampilkan data mentah.\n\n"
             + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
         )

@@ -87,12 +87,10 @@ def ask_farm_ai(
         "max_completion_tokens": max(256, min(max_tokens, 8000)),
     }
 
-    # Hanya kirim prompt_cache_key jika memakai endpoint resmi OpenAI
     cache_key = os.getenv("FARM_PROMPT_CACHE_KEY", "").strip()
     if cache_key and base_url == "https://api.openai.com/v1":
         payload["prompt_cache_key"] = f"{cache_key}:{tier}"[:128]
 
-    # Opsional, kosongkan jika model tidak mendukung reasoning_effort
     reasoning_effort = os.getenv("FARM_OPENAI_REASONING_EFFORT", "").strip()
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
@@ -111,7 +109,6 @@ def ask_farm_ai(
             timeout=(timeout_connect, timeout_read),
         )
 
-        # Fallback otomatis jika gateway menolak field opsional
         if (
             not response.ok
             and "prompt_cache_key" in payload
