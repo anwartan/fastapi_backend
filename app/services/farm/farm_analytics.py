@@ -49,6 +49,18 @@ def _get(row: Any, key: str, default: Any = None) -> Any:
 
 def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
     """Hitung metrik matang (siap analisis) dari konteks database Farm."""
+    # Mode umur-sama: hanya hasil perbandingan umur yang relevan (hemat token).
+    age_ctx = farm_context.get("perbandingan_umur_sama")
+    if isinstance(age_ctx, dict) and not farm_context.get("analisa_perbandingan_kandang"):
+        return {
+            "perbandingan_umur_sama": age_ctx,
+            "catatan_penting": (
+                "Jawab HANYA dari perbandingan_umur_sama: peringkat menurut jumlah_persen_dibagi_7, sebutkan kandang tertinggi, "
+                "deskripsikan, lalu buat rangkuman. Kandang yang belum mencapai umur cukup disebut jumlahnya. "
+                "Jangan memakai data periode terkini sebagai pengganti dan jangan menyatakan data tidak tersedia."
+            ),
+        }
+
     # Jalur utama: perbandingan antar kandang yang dihitung dari data LENGKAP (belum dipotong).
     cmp_ctx = farm_context.get("analisa_perbandingan_kandang")
     if isinstance(cmp_ctx, dict) and cmp_ctx.get("kandang"):

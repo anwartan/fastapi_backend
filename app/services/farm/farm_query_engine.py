@@ -1065,7 +1065,7 @@ def _build_period_summary(data: dict[str, list[Any]], selected: dict[str, Any] |
 
 _AGE_PATTERNS = (
     # umur 26 minggu / usia 182 hari / umur ayam ke-26 minggu
-    r"(?:umur|usia|seumur)\s*(?:ayam\s*|kandang\s*)?(?:ke-?\s*)?(?:lebih\s*(?:dari|tua\s*dari)\s*|di\s*atas\s*|diatas\s*|>=?\s*)?(\d{1,4})\s*(minggu|mgg|hari)",
+    r"(?:umur|usia|seumur)(?:nya)?\s*(?:ayam\s*|kandang\s*)?(?:ke-?\s*)?(?:lebih\s*(?:dari|tua\s*dari)\s*|di\s*atas\s*|diatas\s*|>=?\s*)?(\d{1,4})\s*(minggu|mgg|hari)",
     # 26 minggu umur / 26 minggu atau lebih / 182 hari ke atas
     r"(\d{1,4})\s*(minggu|mgg|hari)\s*(?:umur|usia|atau\s*lebih|ke\s*atas|keatas|lebih\s*tua)",
     # lebih tua dari 26 minggu / di atas 182 hari
@@ -1079,8 +1079,28 @@ _CURRENT_STATE_TERMS = (
 )
 
 
+_PERIOD_WORDS_RE = re.compile(
+    r"\b(terakhir|sebelumnya|selama|dalam|sejak|riwayat|periode|historis|kemarin|belakangan)\b"
+    r"|\b(?:hari|minggu|bulan|tahun)\s+(?:ini|lalu)\b|sekarang|saat\s+ini"
+)
+# Penanda lemah: "di saat 26minggu", "pada 26 minggu", "ketika 182 hari".
+_WEAK_AGE_RE = re.compile(
+    r"(?:saat|pada|ketika)\s*(?:ayam\s*|kandang\s*|umur\s*|usia\s*)?(?:ke-?\s*)?(\d{1,4})\s*(minggu|mgg|hari)"
+)
+_BARE_WEEKS_RE = re.compile(r"(?<![\d.,/-])(\d{1,3})\s*(minggu|mgg)\b")
+
+
+def _age_days_from_match(value: int, unit: str) -> int:
+    return value * 7 if unit in {"minggu", "mgg"} else value
+
+
 def _requested_age_days(question: str) -> int | None:
-    """Ambil patokan umur (hari) dari pertanyaan: '26 minggu' -> 182, '182 hari' -> 182."""
+    """Patokan umur (hari) dari pertanyaan: '26 minggu' -> 182, '182 hari' -> 182.
+
+    Penanda kuat (umur/usia/lebih tua/atau lebih/ke atas) berlaku selalu. Penanda lemah
+    ("di saat 26minggu", "pada 26 minggu") dan angka minggu tanpa kata apa pun (>= 8 minggu)
+    hanya dianggap umur bila pertanyaan tidak membawa kata periode ("terakhir", "lalu", "dalam", ...).
+    """
     q = _normal(question)
     for pattern in _AGE_PATTERNS:
         match = re.search(pattern, q)
@@ -1090,9 +1110,20 @@ def _requested_age_days(question: str) -> int | None:
         if pattern.startswith("()minggu"):
             days = int(groups[0]) * 7
         else:
-            value, unit = int(groups[0]), groups[1]
-            days = value * 7 if unit in {"minggu", "mgg"} else value
+            days = _age_days_from_match(int(groups[0]), groups[1])
         if 7 <= days <= 1500:
+            return days
+    if _PERIOD_WORDS_RE.search(q):
+        return None
+    weak = _WEAK_AGE_RE.search(q)
+    if weak:
+        days = _age_days_from_match(int(weak.group(1)), weak.group(2))
+        if 56 <= days <= 1500:
+            return days
+    bare = _BARE_WEEKS_RE.search(q)
+    if bare:
+        days = int(bare.group(1)) * 7
+        if 56 <= days <= 1500:
             return days
     return None
 
@@ -1187,7 +1218,8 @@ def _build_age_aligned_comparison(
             "telur_butir": int(eggs),
         })
 
-    results.sort(key=lambda r: r["persen_rata"], reverse=True)
+    # Rumus pengguna: jumlahkan Telurpro.Persen pada jendela 7 hari lalu bagi 7.
+    results.sort(key=lambda r: r["jumlah_persen_dibagi_7"], reverse=True)
     for i, row in enumerate(results, 1):
         row["peringkat"] = i
     return {
@@ -1203,7 +1235,10 @@ def _build_age_aligned_comparison(
         "kandang_tanpa_catatan_pada_jendela": no_record,
         "kandang_gagal_dibaca": failed,
         "peringkat": results,
-        "catatan": "Hari tanpa catatan bukan nol. persen_rata = rata-rata Telurpro.Persen pada hari tercatat; jumlah_persen_dibagi_7 = jumlah persen / 7.",
+        "catatan": (
+            "Persen utama = jumlah_persen_dibagi_7 (total Telurpro.Persen 7 hari / 7, rumus pengguna) dan menjadi dasar peringkat. "
+            "persen_rata adalah rata-rata pada hari tercatat saja; bila hari_tercatat < 7 sebutkan bahwa jendela belum penuh. Hari tanpa catatan bukan nol."
+        ),
     }
 
 
