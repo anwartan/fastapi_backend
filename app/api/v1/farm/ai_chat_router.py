@@ -12,6 +12,7 @@ from app.auth import get_current_user_farm
 from app.database import SessionDB1
 from app.model.farm.ai_memory import FarmAIConversation, FarmAIMessage, FarmAIFeedback, FarmAIKnowledge
 from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question
+# Contoh jika nama di farm_prompt.py adalah SYSTEM_PROMPT:
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
