@@ -2,7 +2,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlmodel import Session, select
 
 from app.auth import get_current_user_farm
@@ -37,6 +37,11 @@ FEED_DECREASE_HIGH = 0.40
 
 # Selisih (%) dari tabel standard yang dianggap tidak sesuai.
 FEED_STANDARD_TOLERANCE_PCT = 20.0
+
+HOUSE_COMPARISON_DAYS = 7
+HOUSE_MORTALITY_MIN_INCREASE = 5
+HOUSE_EGG_DROP_MEDIUM = 0.20
+HOUSE_EGG_DROP_HIGH = 0.35
 
 
 # ============================================================
@@ -87,11 +92,34 @@ def _integer(value: Any) -> int:
 def _decimal(value: Any) -> float:
     try:
         result = float(value or 0)
-        if result < 0:
-            return 0.0
-        return result
+        return max(0.0, result)
     except (TypeError, ValueError, OverflowError):
         return 0.0
+
+
+def _safe_int_id(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _row_value(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    mapping = getattr(row, "_mapping", None)
+    if mapping is not None:
+        return mapping.get(key, default)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return getattr(row, key, default)
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
 
 
 def _daily_sum(
@@ -105,7 +133,6 @@ def _daily_sum(
 
     for row in rows:
         tanggal = _to_date(date_getter(row))
-
         if tanggal is None:
             continue
 
@@ -114,23 +141,15 @@ def _daily_sum(
             if decimal_value
             else _integer(value_getter(row))
         )
-
         result[tanggal] += value
 
     return dict(result)
 
 
-def _change_percent(
-    actual: float,
-    average: float,
-) -> float | None:
+def _change_percent(actual: float, average: float) -> float | None:
     if average <= 0:
         return None
-
-    return round(
-        ((actual - average) / average) * 100,
-        1,
-    )
+    return round(((actual - average) / average) * 100, 1)
 
 
 def _make_warning(
@@ -149,7 +168,6 @@ def _make_warning(
     baseline_days: int,
     direction: str,
 ) -> dict[str, Any]:
-
     return {
         "id": f"{key}-{tanggal.isoformat()}",
         "type": metric_type,
@@ -172,14 +190,14 @@ def _make_warning(
     }
 
 
-
-def get_scan_start_date():
+def get_scan_start_date() -> date:
     return date.today() - timedelta(days=MONITORING_DAYS - 1)
+
+
 def _previous_recorded_average(
     daily: dict[date, float],
     latest: date,
 ) -> tuple[float, int]:
-
     previous_dates = sorted(
         (tanggal for tanggal in daily if tanggal < latest),
         reverse=True,
@@ -188,11 +206,7 @@ def _previous_recorded_average(
     if len(previous_dates) < 5:
         return 0.0, len(previous_dates)
 
-    average = sum(
-        daily[tanggal]
-        for tanggal in previous_dates
-    ) / len(previous_dates)
-
+    average = sum(daily[tanggal] for tanggal in previous_dates) / len(previous_dates)
     return average, len(previous_dates)
 
 
@@ -211,7 +225,6 @@ def _detect_bird_events(
     session: Session,
     start: date,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-
     rows = session.exec(
         select(Ayamklr)
         .where(Ayamklr.Tgl >= start)
@@ -219,18 +232,13 @@ def _detect_bird_events(
     ).all()
 
     daily: dict[date, dict[str, int]] = defaultdict(
-        lambda: {
-            "mati": 0,
-            "sakit": 0,
-        }
+        lambda: {"mati": 0, "sakit": 0}
     )
 
     for row in rows:
         tanggal = _to_date(row.Tgl)
-
         if tanggal is None:
             continue
-
         daily[tanggal]["mati"] += _integer(row.mati)
         daily[tanggal]["sakit"] += _integer(row.sakit)
 
@@ -241,23 +249,18 @@ def _detect_bird_events(
         )
 
     latest = max(daily)
-
-    # Hanya hari yang benar-benar memiliki catatan yang boleh menjadi baseline.
-    # Hari tanpa baris bukan berarti nol kematian/ayam sakit.
     baseline_dates = sorted(
         (tanggal for tanggal in daily if tanggal < latest),
         reverse=True,
     )[:BASELINE_DAYS]
 
-    warnings = []
-
+    warnings: list[dict[str, Any]] = []
     metrics = (
         ("mati", "Kematian ayam meningkat", "kematian"),
         ("sakit", "Jumlah ayam sakit meningkat", "ayam sakit"),
     )
 
     for metric, title, label in metrics:
-
         if len(baseline_dates) < 5:
             continue
 
@@ -268,51 +271,44 @@ def _detect_bird_events(
         if actual <= 0:
             continue
 
-        if actual < max(
-            average * BIRD_MEDIUM_MULTIPLIER,
-            average + 5,
-        ):
+        if actual < max(average * BIRD_MEDIUM_MULTIPLIER, average + 5):
             continue
 
-        high = actual >= max(
-            average * BIRD_HIGH_MULTIPLIER,
-            average + 10,
-        )
-
+        high = actual >= max(average * BIRD_HIGH_MULTIPLIER, average + 10)
         risk = "tinggi" if high else "sedang"
 
-        warning = _make_warning(
-            key=metric,
-            title=title,
-            metric_type=metric,
-            tanggal=latest,
-            actual=actual,
-            average=average,
-            unit="ekor",
-            risk=risk,
-            direction="naik",
-            baseline_days=len(baseline_dates),
-            description=(
-                f"Tercatat {actual} ekor {label} pada "
-                f"{latest:%d-%m-%Y}; rata-rata {len(baseline_dates)} "
-                f"hari pencatatan sebelumnya {average:.1f} ekor per hari."
-            ),
-            analysis=(
-                "Jumlah hari terakhir melewati ambang "
-                "pemantauan statistik. Ini bukan diagnosis "
-                "penyakit. Periksa kondisi ayam dan pastikan "
-                "pencatatan hariannya benar."
-            ),
-            recommendations=[
-                "Periksa kondisi ayam dan catat gejala yang terlihat.",
-                "Periksa ketersediaan pakan dan air minum.",
-                "Periksa suhu dan ventilasi kandang.",
-                "Pisahkan ayam yang menunjukkan gejala sesuai prosedur.",
-                "Jika kondisi berlanjut, minta pemeriksaan petugas kesehatan hewan.",
-            ],
+        warnings.append(
+            _make_warning(
+                key=metric,
+                title=title,
+                metric_type=metric,
+                tanggal=latest,
+                actual=actual,
+                average=average,
+                unit="ekor",
+                risk=risk,
+                direction="naik",
+                baseline_days=len(baseline_dates),
+                description=(
+                    f"Tercatat {actual} ekor {label} pada "
+                    f"{latest:%d-%m-%Y}; rata-rata {len(baseline_dates)} "
+                    f"hari pencatatan sebelumnya {average:.1f} ekor per hari."
+                ),
+                analysis=(
+                    "Jumlah hari terakhir melewati ambang "
+                    "pemantauan statistik. Ini bukan diagnosis "
+                    "penyakit. Periksa kondisi ayam dan pastikan "
+                    "pencatatan hariannya benar."
+                ),
+                recommendations=[
+                    "Periksa kondisi ayam dan catat gejala yang terlihat.",
+                    "Periksa ketersediaan pakan dan air minum.",
+                    "Periksa suhu dan ventilasi kandang.",
+                    "Pisahkan ayam yang menunjukkan gejala sesuai prosedur.",
+                    "Jika kondisi berlanjut, minta pemeriksaan petugas kesehatan hewan.",
+                ],
+            )
         )
-
-        warnings.append(warning)
 
     return warnings, {
         "tanggal_terakhir": latest.isoformat(),
@@ -334,7 +330,6 @@ def _detect_egg_production(
     session: Session,
     start_iso: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-
     rows = session.exec(
         select(Telurpro)
         .where(Telurpro.Tgl >= start_iso)
@@ -353,11 +348,7 @@ def _detect_egg_production(
         )
 
     latest = max(daily)
-
-    average, count = _previous_recorded_average(
-        daily,
-        latest,
-    )
+    average, count = _previous_recorded_average(daily, latest)
 
     if count < 5 or average <= 0:
         return [], {
@@ -367,7 +358,6 @@ def _detect_egg_production(
         }
 
     actual = daily[latest]
-
     drop = (average - actual) / average
 
     if drop < EGG_DROP_MEDIUM:
@@ -378,7 +368,6 @@ def _detect_egg_production(
         }
 
     high = drop >= EGG_DROP_HIGH
-
     warning = _make_warning(
         key="produksi-telur",
         title="Produksi telur turun",
@@ -446,26 +435,6 @@ def _check_feed_factor(
 # ANALISIS PER KANDANG: KEMATIAN + PRODUKSI TELUR
 # ============================================================
 
-HOUSE_COMPARISON_DAYS = 7
-HOUSE_MORTALITY_MIN_INCREASE = 5
-HOUSE_EGG_DROP_MEDIUM = 0.20
-HOUSE_EGG_DROP_HIGH = 0.35
-
-
-def _row_value(row: Any, key: str, default: Any = None) -> Any:
-    try:
-        return row._mapping.get(key, default)
-    except Exception:
-        try:
-            return row[key]
-        except Exception:
-            return default
-
-
-def _mean(values: list[float]) -> float:
-    return sum(values) / len(values) if values else 0.0
-
-
 def _detect_house_anomalies(
     session: Session,
     start: date,
@@ -475,8 +444,6 @@ def _detect_house_anomalies(
     """Bandingkan kematian dan produksi per kandang dari konteks bersama Chat."""
     warnings: list[dict[str, Any]] = []
     try:
-        # Scan mengambil fakta dari mesin konteks yang sama dengan Chat.
-        # Ini memastikan relasi, periode, dan batas tabel konsisten.
         if shared_context is None:
             from app.services.farm.farm_query_engine import build_question_context
             shared_context = build_question_context(
@@ -486,8 +453,7 @@ def _detect_house_anomalies(
                 end_date=end,
                 planned_domains={"ayam", "telur", "pakan"},
             )
-        # Jangan meneruskan scan jika salah satu sumber wajib gagal atau terpotong.
-        # Jika dipaksakan, hasil parsial dapat terlihat seperti kandang normal.
+
         source_status = shared_context.get("source_status") or {}
         required_sources = ("ayam", "ayamklr", "telurpro")
         failed_sources = {
@@ -503,7 +469,10 @@ def _detect_house_anomalies(
         if failed_sources or truncated_sources:
             return [], {
                 "status": "error",
-                "keterangan": "Scan dibatalkan karena data sumber wajib gagal dibaca atau melewati batas baris. Hasil parsial tidak dianggap normal.",
+                "keterangan": (
+                    "Scan dibatalkan karena data sumber wajib gagal dibaca atau melewati batas baris. "
+                    "Hasil parsial tidak dianggap normal."
+                ),
                 "sumber_gagal": list(failed_sources.keys()),
                 "sumber_terpotong": list(truncated_sources.keys()),
             }
@@ -512,10 +481,10 @@ def _detect_house_anomalies(
         house_rows = context_data.get("data_ayam") or []
         id_to_house: dict[int, str] = {}
         for row in house_rows:
-            ayam_id = _row_value(row, "ID")
+            ayam_id = _safe_int_id(_row_value(row, "ID"))
             kandang = _row_value(row, "Kandang")
             if ayam_id is not None and kandang is not None and str(kandang).strip():
-                id_to_house[int(ayam_id)] = str(kandang).strip()
+                id_to_house[ayam_id] = str(kandang).strip()
 
         if not id_to_house:
             return [], {"status": "data_kandang_kosong", "keterangan": "Tidak ada relasi Ayam.ID ke Ayam.Kandang."}
@@ -551,8 +520,8 @@ def _detect_house_anomalies(
         lambda: defaultdict(lambda: {"mati": 0.0, "sakit": 0.0, "jual": 0.0})
     )
     for row in mortality_result:
-        ayam_id = _row_value(row, "ayam_id")
-        house = id_to_house.get(int(ayam_id)) if ayam_id is not None else None
+        ayam_id = _safe_int_id(_row_value(row, "ayam_id"))
+        house = id_to_house.get(ayam_id) if ayam_id is not None else None
         day = _to_date(_row_value(row, "tanggal"))
         if not house or not day or day < start or day > end:
             continue
@@ -564,8 +533,8 @@ def _detect_house_anomalies(
         lambda: defaultdict(lambda: {"jumlah": 0.0, "persen_values": [], "standard_values": [], "age_values": [], "rows": 0})
     )
     for row in egg_result:
-        ayam_id = _row_value(row, "ayam_id")
-        house = id_to_house.get(int(ayam_id)) if ayam_id is not None else None
+        ayam_id = _safe_int_id(_row_value(row, "ayam_id"))
+        house = id_to_house.get(ayam_id) if ayam_id is not None else None
         day = _to_date(_row_value(row, "tanggal"))
         if not house or not day or day < start or day > end:
             continue
@@ -579,10 +548,7 @@ def _detect_house_anomalies(
                 pass
         bucket["rows"] += 1
 
-    # Data pakan ayam dewasa tidak tersedia dalam tabel Farm yang disetujui.
-    # Faktor pakan akan diberi status belum cukup, bukan mengambil AyamMkn/TempLangsir.
     feed_records: list[dict[str, Any]] = []
-
     all_houses = sorted(set(id_to_house.values()), key=lambda value: value.casefold())
     summaries: list[dict[str, Any]] = []
     alerts_by_house: dict[str, dict[str, bool]] = defaultdict(lambda: {"mortality": False, "production": False})
@@ -594,8 +560,6 @@ def _detect_house_anomalies(
         mortality_detail: dict[str, Any] = {"status": "data_pembanding_belum_cukup"}
         production_detail: dict[str, Any] = {"status": "data_pembanding_belum_cukup"}
 
-        # Bandingkan 7 tanggal tercatat terakhir dengan 7 tanggal tercatat sebelumnya.
-        # Hari tanpa baris tidak diasumsikan bernilai nol.
         if len(death_days) >= HOUSE_COMPARISON_DAYS * 2:
             previous_days = death_days[-(HOUSE_COMPARISON_DAYS * 2):-HOUSE_COMPARISON_DAYS]
             recent_days = death_days[-HOUSE_COMPARISON_DAYS:]
@@ -626,10 +590,12 @@ def _detect_house_anomalies(
                 risk = "tinggi" if (
                     recent_deaths >= max(previous_deaths * BIRD_HIGH_MULTIPLIER, previous_deaths + 10)
                 ) else "sedang"
-                pct_text = f"naik {increase_pct:.1f}%" if increase_pct is not None else "meningkat dari periode sebelumnya yang tercatat 0 ekor"
-                previous_text = ""
-                if increase_pct is not None:
-                    previous_text = f" (sebelumnya {int(previous_deaths)} ekor)"
+                pct_text = (
+                    f"naik {increase_pct:.1f}%"
+                    if increase_pct is not None
+                    else "meningkat dari periode sebelumnya yang tercatat 0 ekor"
+                )
+                previous_text = f" (sebelumnya {int(previous_deaths)} ekor)" if increase_pct is not None else ""
                 warnings.append({
                     "id": f"kematian-{house}-{recent_days[-1].isoformat()}",
                     "type": "kematian_per_kandang",
@@ -647,8 +613,16 @@ def _detect_house_anomalies(
                         f"Kandang {house}: kematian {int(recent_deaths)} ekor pada 7 tanggal "
                         f"pencatatan terbaru, {pct_text}{previous_text}."
                     ),
-                    "analysis": "Peningkatan kematian merupakan sinyal kejanggalan operasional, bukan diagnosis penyakit. Periksa penyebab kematian, gejala, pakan, air, ventilasi, suhu, dan perubahan populasi kandang.",
-                    "recommendations": ["Periksa dan dokumentasikan ayam mati serta gejala sebelum mati.", "Periksa ayam sakit, konsumsi pakan dan air, suhu, serta ventilasi.", "Periksa catatan populasi kandang dan validasi jumlah kematian.", "Hubungi dokter hewan atau petugas kesehatan hewan jika kematian berlanjut atau terjadi mendadak."],
+                    "analysis": (
+                        "Peningkatan kematian merupakan sinyal kejanggalan operasional, bukan diagnosis penyakit. "
+                        "Periksa penyebab kematian, gejala, pakan, air, ventilasi, suhu, dan perubahan populasi kandang."
+                    ),
+                    "recommendations": [
+                        "Periksa dan dokumentasikan ayam mati serta gejala sebelum mati.",
+                        "Periksa ayam sakit, konsumsi pakan dan air, suhu, serta ventilasi.",
+                        "Periksa catatan populasi kandang dan validasi jumlah kematian.",
+                        "Hubungi dokter hewan atau petugas kesehatan hewan jika kematian berlanjut atau terjadi mendadak.",
+                    ],
                     "scope": "Per kandang; relasi Ayamklr.ID = Ayam.ID = Ayam.Kandang.",
                 })
 
@@ -706,10 +680,19 @@ def _detect_house_anomalies(
                     "risk": risk,
                     "direction": "turun",
                     "baseline_days": len(previous_days),
-                    "description": f"Kandang {house}: rata-rata produksi turun dari {previous_avg:.2f} menjadi {recent_avg:.2f} butir per hari pencatatan, turun {drop_pct:.1f}% dibandingkan 7 tanggal pencatatan sebelumnya.{persen_text} {feed_factor['kesimpulan']}",
+                    "description": (
+                        f"Kandang {house}: rata-rata produksi turun dari {previous_avg:.2f} menjadi "
+                        f"{recent_avg:.2f} butir per hari pencatatan, turun {drop_pct:.1f}% dibandingkan "
+                        f"7 tanggal pencatatan sebelumnya.{persen_text} {feed_factor['kesimpulan']}"
+                    ),
                     "analysis": f"{feed_factor['kesimpulan']} Ini indikasi untuk pemeriksaan, bukan bukti sebab-akibat.",
                     "faktor_pakan": feed_factor,
-                    "recommendations": ["Pastikan seluruh produksi pada tanggal pembanding sudah diinput.", "Periksa populasi aktif dan perubahan ayam di kandang.", "Periksa pakan, air minum, pencahayaan, suhu, ventilasi, dan kondisi kesehatan ayam.", "Bandingkan umur flock dan standar produksi sebelum menyimpulkan performa di bawah standar."],
+                    "recommendations": [
+                        "Pastikan seluruh produksi pada tanggal pembanding sudah diinput.",
+                        "Periksa populasi aktif dan perubahan ayam di kandang.",
+                        "Periksa pakan, air minum, pencahayaan, suhu, ventilasi, dan kondisi kesehatan ayam.",
+                        "Bandingkan umur flock dan standar produksi sebelum menyimpulkan performa di bawah standar.",
+                    ],
                     "scope": "Per kandang; relasi Telurpro.ID = Ayam.ID = Ayam.Kandang.",
                 })
 
@@ -735,9 +718,22 @@ def _detect_house_anomalies(
                 "risk": "tinggi",
                 "direction": "gabungan",
                 "baseline_days": HOUSE_COMPARISON_DAYS,
-                "description": f"Kandang {house} menunjukkan dua sinyal bersamaan: kematian ayam meningkat dan produksi telur menurun dibandingkan periode pencatatan sebelumnya. Ini perlu diprioritaskan untuk pemeriksaan langsung.",
-                "analysis": "Kedua perubahan dapat berkaitan, tetapi hubungan sebab-akibat belum dapat dipastikan dari data agregat. Periksa apakah keduanya terjadi pada flock/kelompok ayam yang sama, validasi data, dan lakukan pemeriksaan kesehatan.",
-                "recommendations": ["Prioritaskan pemeriksaan kandang ini.", "Cocokkan tanggal kematian dengan tanggal penurunan produksi.", "Periksa populasi aktif dan umur flock.", "Periksa gejala klinis dan konsultasikan dengan petugas kesehatan hewan."],
+                "description": (
+                    f"Kandang {house} menunjukkan dua sinyal bersamaan: kematian ayam meningkat "
+                    "dan produksi telur menurun dibandingkan periode pencatatan sebelumnya. "
+                    "Ini perlu diprioritaskan untuk pemeriksaan langsung."
+                ),
+                "analysis": (
+                    "Kedua perubahan dapat berkaitan, tetapi hubungan sebab-akibat belum dapat dipastikan "
+                    "dari data agregat. Periksa apakah keduanya terjadi pada flock/kelompok ayam yang sama, "
+                    "validasi data, dan lakukan pemeriksaan kesehatan."
+                ),
+                "recommendations": [
+                    "Prioritaskan pemeriksaan kandang ini.",
+                    "Cocokkan tanggal kematian dengan tanggal penurunan produksi.",
+                    "Periksa populasi aktif dan umur flock.",
+                    "Periksa gejala klinis dan konsultasikan dengan petugas kesehatan hewan.",
+                ],
                 "scope": "Indikasi gabungan per kandang; bukan diagnosis sebab-akibat.",
             })
 
@@ -751,7 +747,10 @@ def _detect_house_anomalies(
             x["kematian"].get("status") == "diperiksa" or x["produksi_telur"].get("status") == "diperiksa"
             for x in summaries
         ),
-        "metode_perbandingan": "7 tanggal pencatatan terbaru dibandingkan 7 tanggal pencatatan sebelumnya per kandang; tanggal tanpa catatan tidak dianggap nol.",
+        "metode_perbandingan": (
+            "7 tanggal pencatatan terbaru dibandingkan 7 tanggal pencatatan sebelumnya per kandang; "
+            "tanggal tanpa catatan tidak dianggap nol."
+        ),
         "kandang": summaries,
         "catatan": [
             "Kematian dihubungkan melalui Ayamklr.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
@@ -762,10 +761,10 @@ def _detect_house_anomalies(
         ],
     }
 
+
 def _vaccine_scan_summary(shared_context: dict[str, Any], start: date, end: date) -> dict[str, Any]:
     """Ringkasan vaksin/obat dari tiga jalur ID yang sama dengan Chat."""
     summary = shared_context.get("ringkasan_periode_historis") or {}
-    data = summary.get("data") or []
     per_house = summary.get("vaksin_obat_per_kandang") or []
     unmapped = summary.get("catatan_vaksin_obat_tidak_terpetakan")
     return {
@@ -782,7 +781,6 @@ def _vaccine_scan_summary(shared_context: dict[str, Any], start: date, end: date
 # ============================================================
 # ENDPOINT UTAMA
 # ============================================================
-
 
 def _mortality_population_context(shared_context: dict[str, Any], today: date) -> dict[str, Any]:
     """Population and mortality from the shared Farm context, not TempJmlhAyam."""
@@ -811,22 +809,22 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
     start = today - timedelta(days=MONITORING_DAYS - 1)
     warnings: list[dict[str, Any]] = []
     from app.services.farm.farm_query_engine import build_question_context
+
     shared_context = build_question_context(
         session=session,
         question="analisis seluruh kandang: kematian produksi pakan vaksin obat",
         start_date=start,
         end_date=today,
-        planned_domains={"ayam", "telur"},
+        planned_domains={"ayam", "telur", "vaksin"},
         preserve_detail=True,
     )
     house_warnings, house_meta = _detect_house_anomalies(session, start, today, shared_context)
-    # Pakan dewasa tidak tersedia pada allowlist. Jangan membaca AyamMkn/TempLangsir.
-    feed_warnings = []
+    feed_warnings: list[dict[str, Any]] = []
     feed_meta = {
         "status": "tidak_dinilai",
         "catatan": "Scan tidak memakai tabel AyamMkn atau TempLangsirMkn; pakan yang tersedia hanya InpAyamini dan InpHarAnakAyam.",
     }
-    feed_bird_warnings = []
+    feed_bird_warnings: list[dict[str, Any]] = []
     feed_bird_meta = {
         "status": "belum_dinilai",
         "catatan": "Perbandingan gram/ekor membutuhkan validasi populasi dan umur per flock pada data produksi aktual.",
@@ -840,17 +838,18 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
             population_date=mortality_context["population_date"],
         )
         if mortality_context["mortality_7d"] is not None
-        else {"status": "data_mortalitas_tidak_tercatat", "catatan": "Tidak ada catatan kematian pada periode pembanding; bukan berarti nol."}
+        else {
+            "status": "data_mortalitas_tidak_tercatat",
+            "catatan": "Tidak ada catatan kematian pada periode pembanding; bukan berarti nol.",
+        }
     )
 
-    # Warning card hanya berisi anomali yang memiliki kandang teridentifikasi.
-    # Pakan dewasa tidak dianalisis karena tidak ada tabelnya pada allowlist.
     warnings.extend(house_warnings)
     warnings.extend(feed_bird_warnings)
     warnings.sort(key=lambda item: (
-        item["risk"] != "tinggi",
-        item["tanggal"],
-        item["type"],
+        item.get("risk") != "tinggi",
+        item.get("tanggal") or "",
+        item.get("type") or "",
     ))
 
     return {
@@ -887,8 +886,10 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
 def _require_farm_ai_level(user: Any) -> None:
     tingkat = str(user.get("Tingkat", "") if isinstance(user, dict) else getattr(user, "Tingkat", "")).strip()
     if tingkat not in {"1", "2"}:
-        from fastapi import HTTPException
-        raise HTTPException(status_code=403, detail="Farm AI hanya dapat diakses oleh Tingkat 1 dan Tingkat 2.")
+        raise HTTPException(
+            status_code=403,
+            detail="Farm AI hanya dapat diakses oleh Tingkat 1 dan Tingkat 2.",
+        )
 
 
 @router.get("/anomalies")

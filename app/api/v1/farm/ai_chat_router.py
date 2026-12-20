@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from typing import Any, Literal
+import inspect
 import json
 import os
 import re
@@ -10,24 +11,36 @@ from sqlmodel import Session, select
 
 from app.auth import get_current_user_farm
 from app.database import SessionDB1
-from app.model.farm.ai_memory import FarmAIConversation, FarmAIMessage, FarmAIFeedback, FarmAIKnowledge
+from app.model.farm.ai_memory import (
+    FarmAIConversation,
+    FarmAIMessage,
+    FarmAIFeedback,
+    FarmAIKnowledge,
+)
 from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question
-# Contoh jika nama di farm_prompt.py adalah SYSTEM_PROMPT:
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
-    compact_farm_context, estimate_payload_tokens, estimate_text_tokens,
-    estimate_messages_tokens, fit_payload_to_token_budget,
+    compact_farm_context,
+    estimate_payload_tokens,
+    estimate_text_tokens,
+    estimate_messages_tokens,
+    fit_payload_to_token_budget,
 )
 from app.services.farm.external_research import (
-    research_farm_question, format_research_context, needs_external_research,
+    research_farm_question,
+    format_research_context,
+    needs_external_research,
 )
 from app.api.v1.farm.intelligence_router import _require_farm_ai_level
 from app.model.farm.ai_manual_scan import FarmAIManualScan
 from app.model.farm.ai_warning_state import FarmAIWarningAck
 from app.services.farm.scan_explanasion import add_ai_explanations
 from app.services.farm.learning import apply_notes, load_notes, CHAT_RULES
-from app.services.farm.global_learning import contribute_global_learning, global_knowledge_for_question
+from app.services.farm.global_learning import (
+    contribute_global_learning,
+    global_knowledge_for_question,
+)
 
 router = APIRouter()
 
@@ -87,9 +100,20 @@ def _knowledge_for_question(session: Session, question: str, user_key: str) -> l
         if score:
             scored.append((score, row))
     scored.sort(key=lambda x: x[0], reverse=True)
-    private_items = [f"[Pengetahuan pribadi] {row.Title}: {row.Content[:1000]}" for _, row in scored[:2]]
+    private_items = [
+        f"[Pengetahuan pribadi] {row.Title}: {row.Content[:1000]}"
+        for _, row in scored[:2]
+    ]
     global_items = global_knowledge_for_question(session, question, limit=3)
     return (global_items + private_items)[:5]
+
+
+def _call_farm_ai_safe(messages: list[dict[str, Any]], tier: str):
+    """Panggil ask_farm_ai dengan aman baik menerima parameter tier maupun tidak."""
+    sig = inspect.signature(ask_farm_ai)
+    if "tier" in sig.parameters:
+        return ask_farm_ai(messages, tier=tier)
+    return ask_farm_ai(messages)
 
 
 @router.post("/context/preview")
@@ -117,6 +141,7 @@ def preview_context(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         import logging
+
         logging.getLogger("farm_ai").exception("Farm AI context preview failed")
         raise HTTPException(
             status_code=500,
@@ -210,8 +235,7 @@ def chat(
                 except (TypeError, ValueError):
                     continue
             anomalies = [
-                item for item in persisted
-                if str(item.get("id")) == request.warning_id
+                item for item in persisted if str(item.get("id")) == request.warning_id
             ][:1]
             if not anomalies:
                 raise HTTPException(
@@ -262,6 +286,9 @@ def chat(
 
     try:
         notes = load_notes(session, user_key, question=request.message, limit=8)
+    except TypeError:
+        # Fallback jika load_notes masih versi lama tanpa argumen question
+        notes = load_notes(session, user_key, limit=8)
     except Exception:
         session.rollback()
         logger.exception("Gagal membaca catatan lapangan")
@@ -283,15 +310,25 @@ def chat(
             "kematian", "vaksin", "obat", "seumuran", "umur ayam",
         )) else 0
     )
-    system_estimate, token_method = estimate_text_tokens(FARM_SYSTEM_PROMPT, os.getenv("FARM_OPENAI_MODEL"))
-    payload_estimate, _ = estimate_payload_tokens(preflight_payload, os.getenv("FARM_OPENAI_MODEL"))
-    estimated_prompt_tokens = system_estimate + payload_estimate + research_reserve + planner_reserve
+    system_estimate, token_method = estimate_text_tokens(
+        FARM_SYSTEM_PROMPT, os.getenv("FARM_OPENAI_MODEL")
+    )
+    payload_estimate, _ = estimate_payload_tokens(
+        preflight_payload, os.getenv("FARM_OPENAI_MODEL")
+    )
+    estimated_prompt_tokens = (
+        system_estimate + payload_estimate + research_reserve + planner_reserve
+    )
     logger.info(
         "[FARM AI TOKENS] preflight=%s method=%s research_reserve=%s",
-        estimated_prompt_tokens, token_method, research_reserve + planner_reserve,
+        estimated_prompt_tokens,
+        token_method,
+        research_reserve + planner_reserve,
     )
     try:
-        confirmation_threshold = max(1000, int(os.getenv("FARM_CONFIRM_INPUT_TOKENS", "20000")))
+        confirmation_threshold = max(
+            1000, int(os.getenv("FARM_CONFIRM_INPUT_TOKENS", "20000"))
+        )
     except ValueError:
         confirmation_threshold = 20000
     if estimated_prompt_tokens > confirmation_threshold and not request.force_continue:
@@ -351,8 +388,15 @@ def chat(
         "notes": notes,
         "history": history_payload,
     }
-    post_plan_data_tokens, _ = estimate_payload_tokens(post_plan_payload, os.getenv("FARM_OPENAI_MODEL"))
-    post_plan_estimate = system_estimate + post_plan_data_tokens + research_reserve + (planner_reserve if query_plan.get("use_database") else 0)
+    post_plan_data_tokens, _ = estimate_payload_tokens(
+        post_plan_payload, os.getenv("FARM_OPENAI_MODEL")
+    )
+    post_plan_estimate = (
+        system_estimate
+        + post_plan_data_tokens
+        + research_reserve
+        + (planner_reserve if query_plan.get("use_database") else 0)
+    )
     if post_plan_estimate > confirmation_threshold and not request.force_continue:
         raise HTTPException(
             status_code=409,
@@ -382,8 +426,10 @@ def chat(
             planner_usage_summary = dict(planner_usage)
             logger.info(
                 "[FARM AI TEXT-TO-SQL] status=%s rows=%s model=%s cached_tokens=%s",
-                generated_sql_result.get("status"), generated_sql_result.get("row_count"),
-                generated_sql_result.get("model"), planner_usage.get("farm_cached_tokens", 0),
+                generated_sql_result.get("status"),
+                generated_sql_result.get("row_count"),
+                generated_sql_result.get("model"),
+                planner_usage.get("farm_cached_tokens", 0),
             )
             farm_context["text_to_sql"] = generated_sql_result
         except Exception as exc:
@@ -400,7 +446,10 @@ def chat(
     except Exception:
         session.rollback()
         logger.exception("Gagal menutup transaksi sebelum riset eksternal")
-        raise HTTPException(status_code=503, detail="Koneksi database Farm bermasalah. Silakan coba kembali.")
+        raise HTTPException(
+            status_code=503,
+            detail="Koneksi database Farm bermasalah. Silakan coba kembali.",
+        )
 
     if should_research_externally:
         external_research = research_farm_question(request.message)
@@ -425,7 +474,7 @@ def chat(
         "pengetahuan_disetujui": knowledge,
         "catatan_pembelajaran": {
             "tanggal_hari_ini": today_str,
-            "aturan": CHAT_RULES.format(today=today_str),
+            "aturan": CHAT_RULES.format(today=today_str, notes="lihat daftar catatan"),
             "catatan": notes,
         },
         "riset_eksternal": {
@@ -443,9 +492,13 @@ def chat(
         messages.append(item)
     messages.append({"role": "user", "content": dynamic_user_prompt})
 
-    estimated_prompt_tokens, token_method = estimate_messages_tokens(messages, os.getenv("FARM_OPENAI_MODEL"))
+    estimated_prompt_tokens, token_method = estimate_messages_tokens(
+        messages, os.getenv("FARM_OPENAI_MODEL")
+    )
     try:
-        hard_input_tokens = max(1000, int(os.getenv("FARM_HARD_INPUT_TOKENS", "100000")))
+        hard_input_tokens = max(
+            1000, int(os.getenv("FARM_HARD_INPUT_TOKENS", "100000"))
+        )
     except ValueError:
         hard_input_tokens = 100000
 
@@ -470,10 +523,13 @@ def chat(
         messages = [{"role": "system", "content": FARM_SYSTEM_PROMPT}]
         messages.extend(history_payload)
         messages.append({"role": "user", "content": dynamic_user_prompt})
-        estimated_prompt_tokens, token_method = estimate_messages_tokens(messages, os.getenv("FARM_OPENAI_MODEL"))
+        estimated_prompt_tokens, token_method = estimate_messages_tokens(
+            messages, os.getenv("FARM_OPENAI_MODEL")
+        )
         logger.info(
             "[FARM AI TOKENS] compaction_steps=%s payload_tokens=%s",
-            compaction_steps, fitted_payload_tokens,
+            compaction_steps,
+            fitted_payload_tokens,
         )
 
     if estimated_prompt_tokens > hard_input_tokens:
@@ -487,7 +543,9 @@ def chat(
 
     logger.info(
         "[FARM AI TOKENS] final_input=%s method=%s hard_limit=%s",
-        estimated_prompt_tokens, token_method, hard_input_tokens,
+        estimated_prompt_tokens,
+        token_method,
+        hard_input_tokens,
     )
 
     try:
@@ -496,7 +554,7 @@ def chat(
             has_warning=bool(anomalies),
             has_research=should_research_externally,
         )
-        reply, usage, model = ask_farm_ai(messages, tier=model_tier)
+        reply, usage, model = _call_farm_ai_safe(messages, tier=model_tier)
         logger.info(
             "[FARM AI CHAT] Provider selesai: %.2f detik (tier=%s)",
             time.perf_counter() - request_start,
@@ -506,22 +564,38 @@ def chat(
             raise RuntimeError("Model AI mengembalikan jawaban kosong.")
         reply_text = str(reply).strip()
         final_usage = dict(usage or {})
-        planner_prompt_tokens = int(planner_usage_summary.get("prompt_tokens") or planner_usage_summary.get("input_tokens") or 0)
-        planner_completion_tokens = int(planner_usage_summary.get("completion_tokens") or planner_usage_summary.get("output_tokens") or 0)
-        final_prompt_tokens = int(final_usage.get("prompt_tokens") or final_usage.get("input_tokens") or 0)
-        final_completion_tokens = int(final_usage.get("completion_tokens") or final_usage.get("output_tokens") or 0)
+        planner_prompt_tokens = int(
+            planner_usage_summary.get("prompt_tokens")
+            or planner_usage_summary.get("input_tokens")
+            or 0
+        )
+        planner_completion_tokens = int(
+            planner_usage_summary.get("completion_tokens")
+            or planner_usage_summary.get("output_tokens")
+            or 0
+        )
+        final_prompt_tokens = int(
+            final_usage.get("prompt_tokens") or final_usage.get("input_tokens") or 0
+        )
+        final_completion_tokens = int(
+            final_usage.get("completion_tokens")
+            or final_usage.get("output_tokens")
+            or 0
+        )
         final_cached_tokens = int(final_usage.get("farm_cached_tokens") or 0)
         planner_cached_tokens = int(planner_usage_summary.get("farm_cached_tokens") or 0)
+        total_prompt = final_prompt_tokens + planner_prompt_tokens
+        total_cached = final_cached_tokens + planner_cached_tokens
         usage = dict(final_usage)
         usage.update({
             "farm_planner_prompt_tokens": planner_prompt_tokens,
             "farm_planner_completion_tokens": planner_completion_tokens,
-            "farm_total_prompt_tokens": final_prompt_tokens + planner_prompt_tokens,
+            "farm_total_prompt_tokens": total_prompt,
             "farm_total_completion_tokens": final_completion_tokens + planner_completion_tokens,
-            "farm_total_cached_tokens": final_cached_tokens + planner_cached_tokens,
+            "farm_total_cached_tokens": total_cached,
             "farm_total_cache_hit_rate_percent": round(
-                ((final_cached_tokens + planner_cached_tokens) / (final_prompt_tokens + planner_prompt_tokens)) * 100, 2
-            ) if (final_prompt_tokens + planner_prompt_tokens) else 0.0,
+                (total_cached / total_prompt) * 100, 2
+            ) if total_prompt else 0.0,
         })
         research_sources = external_research.get("sources", [])
         if research_sources and "Referensi yang digunakan" not in reply_text:
@@ -534,7 +608,8 @@ def chat(
                 published = str(source.get("published_date") or "")
                 metadata = " • ".join(value for value in (journal, published) if value)
                 reference_lines.append(
-                    f"- [{source_id}] {title}" + (f" ({metadata})" if metadata else "")
+                    f"- [{source_id}] {title}"
+                    + (f" ({metadata})" if metadata else "")
                     + (f"\n  {url}" if url else "")
                 )
             reply_text += "\n".join(reference_lines)
@@ -543,7 +618,9 @@ def chat(
         error_message = str(exc)
         logger.exception("Provider Farm AI gagal")
 
-        if "Konteks Farm AI" in error_message and ("besar" in error_message or "melampaui" in error_message):
+        if "Konteks Farm AI" in error_message and (
+            "besar" in error_message or "melampaui" in error_message
+        ):
             raise HTTPException(status_code=413, detail=error_message) from exc
 
         raise HTTPException(
@@ -581,8 +658,16 @@ def chat(
             Role="assistant",
             Content=reply_text,
             Model=str(model)[:100] if model else None,
-            PromptTokens=int((usage or {}).get("farm_total_prompt_tokens") or (usage or {}).get("prompt_tokens") or 0),
-            CompletionTokens=int((usage or {}).get("farm_total_completion_tokens") or (usage or {}).get("completion_tokens") or 0),
+            PromptTokens=int(
+                (usage or {}).get("farm_total_prompt_tokens")
+                or (usage or {}).get("prompt_tokens")
+                or 0
+            ),
+            CompletionTokens=int(
+                (usage or {}).get("farm_total_completion_tokens")
+                or (usage or {}).get("completion_tokens")
+                or 0
+            ),
         )
         session.add(user_message)
         session.add(assistant_message)
@@ -691,7 +776,10 @@ def conversations(session: SessionDB1, current_user=Depends(get_current_user_far
     user_key = _user_key(current_user)
     rows = session.exec(
         select(FarmAIConversation)
-        .where(FarmAIConversation.UserKey == user_key, FarmAIConversation.IsArchived == False)
+        .where(
+            FarmAIConversation.UserKey == user_key,
+            FarmAIConversation.IsArchived == False,
+        )
         .order_by(FarmAIConversation.UpdatedAt.desc())
         .limit(100)
     ).all()
@@ -716,7 +804,10 @@ def conversation_messages(
         raise HTTPException(404, "Percakapan tidak ditemukan.")
     rows = session.exec(
         select(FarmAIMessage)
-        .where(FarmAIMessage.ConversationID == conversation_id, FarmAIMessage.UserKey == user_key)
+        .where(
+            FarmAIMessage.ConversationID == conversation_id,
+            FarmAIMessage.UserKey == user_key,
+        )
         .order_by(FarmAIMessage.CreatedAt.asc())
     ).all()
     return {"conversation_id": conversation_id, "data": rows}
@@ -768,7 +859,10 @@ def feedback(
     global_result = {"status": "not_eligible"}
     if not request.is_correct and request.correction and request.correction.strip():
         global_result = contribute_global_learning(
-            session, user_key=user_key, correction=request.correction, category="operasional"
+            session,
+            user_key=user_key,
+            correction=request.correction,
+            category="operasional",
         )
     session.commit()
     return {
