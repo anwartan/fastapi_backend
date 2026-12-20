@@ -49,6 +49,34 @@ def _get(row: Any, key: str, default: Any = None) -> Any:
 
 def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
     """Hitung metrik matang (siap analisis) dari konteks database Farm."""
+    # Jalur utama: perbandingan antar kandang yang dihitung dari data LENGKAP (belum dipotong).
+    cmp_ctx = farm_context.get("analisa_perbandingan_kandang")
+    if isinstance(cmp_ctx, dict) and cmp_ctx.get("kandang"):
+        totals = cmp_ctx.get("total_farm") or {}
+        return {
+            "sumber": "analisa_perbandingan_kandang (data lengkap, bukan sampel)",
+            "ringkasan_pasti": {
+                "total_kematian_ekor": totals.get("mati_ekor"),
+                "total_ayam_sakit_ekor": totals.get("sakit_ekor"),
+                "total_jual_ekor": totals.get("jual_ekor"),
+                "total_produksi_telur_butir": totals.get("telur_butir"),
+                "jumlah_hari_catat_telur": totals.get("hari_catat_telur"),
+                "rata_persen_telurpro_farm": cmp_ctx.get("rata_persen_telurpro_farm"),
+            },
+            "tren_produksi_telur": cmp_ctx.get("tren_produksi_farm"),
+            "kelengkapan_input_terakhir": cmp_ctx.get("kelengkapan_input_terakhir"),
+            "peringkat_persen_telurpro": cmp_ctx.get("peringkat_persen_telurpro"),
+            "kandang_kematian_tertinggi": cmp_ctx.get("kandang_kematian_tertinggi"),
+            "perbandingan_per_kandang": cmp_ctx.get("kandang"),
+            "kandang_fokus": cmp_ctx.get("fokus"),
+            "catatan_penting": (
+                "Semua angka sudah dihitung pasti oleh Python dari data lengkap. WAJIB dipakai langsung. "
+                "Nilai null berarti tidak ada catatan/data pendukung, bukan nol. Untuk naik/turun gunakan "
+                "'tren' (jendela hari tercatat) atau 'terakhir' vs 'sebelumnya', bukan 'hari ini' bila belum diinput. "
+                "Jika produksi turun / di bawah rata-rata seumuran, laporkan 'faktor_pakan' kandang tersebut."
+            ),
+        }
+
     data = farm_context.get("data") or {}
     ayam_rows = data.get("data_ayam") or []
     keluar_rows = data.get("ayam_keluar") or []

@@ -26,7 +26,7 @@ async def ask_farm_ai(session, question: str, days: int = 60):
         "Jangan mengarang angka, kandang, tanggal, satuan, atau relasi. "
         "Bedakan fakta database, perhitungan, indikasi, hipotesis, dan rekomendasi. "
         "Jika data tidak ditemukan atau sumber error, katakan dengan jelas; jangan menganggapnya nol. "
-        "Gunakan hanya 13 tabel yang tercantum pada konteks Farm AI. "
+        "Gunakan hanya 15 tabel yang tercantum pada konteks Farm AI. "
         "Relasi ayam: Ayam.ID_Mini = Ayammini.ID dan Ayammini.ID_kcl = Mskanakayam.ID. "
         "Relasi vaksin: ID_Kcl ke Mskanakayam.ID, ID_Mini ke Ayammini.ID, ID_Bsr ke Ayam.ID. "
         "Relasi pakan: InpAyammini.ID ke Ayammini.ID dan InpHarAnakAyam.ID ke Mskanakayam.ID. "

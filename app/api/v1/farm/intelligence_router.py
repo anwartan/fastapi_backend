@@ -413,22 +413,48 @@ def _detect_egg_production(
 # ============================================================
 
 def _check_feed_factor(
-    records: list[dict[str, Any]],
+    feed_info: dict[str, Any] | None,
     house: str,
     start: date,
     end: date,
 ) -> dict[str, Any]:
-    """Do not infer adult feed from tables outside the approved Farm schema."""
-    return {
-        "status": "data_belum_cukup",
-        "faktor_pakan": None,
-        "kesimpulan": (
-            f"Faktor pakan belum dapat dinilai secara andal untuk periode "
-            f"{start:%d-%m-%Y} s.d. {end:%d-%m-%Y}. Data pakan yang tersedia "
-            "hanya untuk Ayammini dan anak ayam; konsumsi pakan ayam dewasa "
-            "tidak tersedia pada tabel Farm yang disetujui."
-        ),
-    }
+    """Faktor pakan ayam dewasa: Ayammkn (kg) / populasi dibanding tabel Standard menurut umur.
+
+    Aturan: bila produksi tidak sesuai rata-rata, cek pakan; bila pakan tidak sesuai
+    tabel standar, laporkan pakan sebagai salah satu faktor penurunan.
+    """
+    period = f"{start:%d-%m-%Y} s.d. {end:%d-%m-%Y}"
+    info = feed_info or {}
+    verdict = info.get("penilaian")
+    if verdict is None:
+        reason = info.get("catatan") or info.get("status") or "data pakan tidak ditemukan"
+        return {
+            "status": "data_belum_cukup",
+            "faktor_pakan": None,
+            "kesimpulan": f"Faktor pakan kandang {house} belum dapat dinilai ({period}): {reason}.",
+        }
+    actual = info.get("gram_per_ekor_per_hari")
+    standard = info.get("standar_gram_per_ekor_per_hari")
+    deviation = info.get("selisih_vs_standar_persen")
+    if verdict == "di_bawah_standar":
+        text = (
+            f"Pakan kandang {house} {actual} g/ekor/hari, {abs(deviation)}% di bawah standar {standard} g. "
+            "Pakan menjadi salah satu faktor penurunan produksi."
+        )
+        factor = True
+    elif verdict == "di_atas_standar":
+        text = (
+            f"Pakan kandang {house} {actual} g/ekor/hari, {deviation}% di atas standar {standard} g; "
+            "periksa pemborosan atau kesalahan input. Bukan penjelasan penurunan produksi."
+        )
+        factor = False
+    else:
+        text = (
+            f"Pakan kandang {house} {actual} g/ekor/hari, sesuai standar {standard} g "
+            f"(selisih {deviation}%). Pakan bukan faktor utama penurunan produksi."
+        )
+        factor = False
+    return {"status": "diperiksa", "faktor_pakan": factor, "kesimpulan": text, "detail": info}
 
 
 # ============================================================
@@ -451,7 +477,8 @@ def _detect_house_anomalies(
                 question="analisis seluruh kandang: kematian dan produksi telur",
                 start_date=start,
                 end_date=end,
-                planned_domains={"ayam", "telur", "pakan"},
+                planned_domains={"ayam", "telur", "pakan", "referensi"},
+                preserve_detail=True,
             )
 
         source_status = shared_context.get("source_status") or {}
@@ -548,7 +575,11 @@ def _detect_house_anomalies(
                 pass
         bucket["rows"] += 1
 
-    feed_records: list[dict[str, Any]] = []
+    feed_by_house: dict[str, dict[str, Any]] = {}
+    comparison_ctx = shared_context.get("analisa_perbandingan_kandang") or {}
+    for house_row in comparison_ctx.get("kandang") or []:
+        if isinstance(house_row, dict) and house_row.get("kandang"):
+            feed_by_house[str(house_row["kandang"]).strip()] = house_row.get("pakan_dewasa") or {}
     all_houses = sorted(set(id_to_house.values()), key=lambda value: value.casefold())
     summaries: list[dict[str, Any]] = []
     alerts_by_house: dict[str, dict[str, bool]] = defaultdict(lambda: {"mortality": False, "production": False})
@@ -659,7 +690,7 @@ def _detect_house_anomalies(
                 alerts_by_house[house]["production"] = True
                 house_alerts.append("produksi_menurun")
                 risk = "tinggi" if drop_pct >= HOUSE_EGG_DROP_HIGH else "sedang"
-                feed_factor = _check_feed_factor(feed_records, house, recent_days[0], recent_days[-1])
+                feed_factor = _check_feed_factor(feed_by_house.get(house), house, recent_days[0], recent_days[-1])
                 production_detail["faktor_pakan"] = feed_factor
                 persen_text = ""
                 if prev_persen_avg is not None and recent_persen_avg is not None:
@@ -815,14 +846,14 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         question="analisis seluruh kandang: kematian produksi pakan vaksin obat",
         start_date=start,
         end_date=today,
-        planned_domains={"ayam", "telur", "vaksin"},
+        planned_domains={"ayam", "telur", "pakan", "referensi"},
         preserve_detail=True,
     )
     house_warnings, house_meta = _detect_house_anomalies(session, start, today, shared_context)
     feed_warnings: list[dict[str, Any]] = []
     feed_meta = {
         "status": "tidak_dinilai",
-        "catatan": "Scan tidak memakai tabel AyamMkn atau TempLangsirMkn; pakan yang tersedia hanya InpAyamini dan InpHarAnakAyam.",
+        "catatan": "Pakan ayam dewasa dinilai per kandang saat produksi turun (Ayammkn dibanding tabel Standard menurut umur).",
     }
     feed_bird_warnings: list[dict[str, Any]] = []
     feed_bird_meta = {

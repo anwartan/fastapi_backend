@@ -351,6 +351,7 @@ def chat(
     farm_operational_hint = any(term in question_lower for term in (
         "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
         "kematian", "vaksin", "obat", "seumuran", "umur ayam",
+        "naik", "turun", "banding", "tren", "rata-rata", "anjlok", "menurun", "meningkat",
     )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
     if not query_plan.get("use_database") and farm_operational_hint:
         query_plan = plan_farm_query(request.message, allow_model=True)
@@ -465,6 +466,8 @@ def chat(
 
     # Hitung metrik pasti di Python SEBELUM dikirim ke LLM
     analisa_terhitung = build_precomputed_analytics(farm_context)
+    # Sudah dibawa di analisa_terhitung; jangan kirim dua kali ke model.
+    farm_context.pop("analisa_perbandingan_kandang", None)
 
     farm_context = compact_farm_context(farm_context)
     today_str = datetime.now().strftime("%d-%m-%Y")

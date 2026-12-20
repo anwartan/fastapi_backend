@@ -12,6 +12,7 @@ from sqlalchemy import String, Float, and_, case, cast, func, or_, union_all
 from sqlmodel import Session, select
 
 from app.model.farm.ayam import Ayam
+from app.model.farm.ayammkn import Ayammkn
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.ayamklr import Ayamklr
 from app.model.farm.ayamvaksin import Ayamvaksin
@@ -22,8 +23,10 @@ from app.model.farm.inputhariananakayam import InpHarAnakAyam
 from app.model.farm.ketayammkn import KetAyamMkn
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
+from app.model.farm.standart import Standart
 from app.model.farm.standartpro import StandartPro
 from app.model.farm.telurpro import Telurpro
+from app.services.farm.farm_compare import build_house_comparison
 
 CONTEXT_DAYS = 14
 MAX_ROWS = 50000
@@ -98,9 +101,31 @@ def _normal(value: Any) -> str:
 def _is_comparison_question(question: str) -> bool:
     q = _normal(question)
     return any(k in q for k in (
-        "bandingkan", "perbandingan", "seumuran", "vs", "versus",
-        "sama umur", "dibanding", "beda kandang", "semua kandang",
+        "banding", "perbandingan", "seumuran", " vs ", "versus",
+        "sama umur", "beda kandang", "semua kandang", "seluruh kandang",
+        "kandang lain", "kandang yang lain", "per kandang", "antar kandang",
+        "rata-rata farm", "rata rata farm", "dibanding",
     ))
+
+
+_ANALYSIS_TERMS = (
+    "naik", "turun", "menurun", "meningkat", "anjlok", "drop", "tren", "trend",
+    "banding", "kenapa", "mengapa", "penyebab", "faktor", "rata-rata", "rata rata",
+    "di bawah", "dibawah", "performa", "evaluasi", "analisis", "analisa",
+)
+
+
+def _expand_domains(question: str, domains: set[str]) -> set[str]:
+    """Pertanyaan analitik/perbandingan selalu butuh ayam + telur + pakan + standar.
+
+    Sebelumnya pertanyaan 'produksi naik atau turun?' hanya memuat domain telur,
+    sehingga pakan, populasi, dan kematian selalu 'tidak tersedia'.
+    """
+    q = _normal(question)
+    if _is_comparison_question(question) or any(t in q for t in _ANALYSIS_TERMS):
+        if domains & {"telur", "ayam", "pakan"} or _is_comparison_question(question):
+            return set(domains) | {"ayam", "telur", "pakan", "referensi"}
+    return set(domains)
 
 
 def _select_query_domains(question: str) -> set[str]:
@@ -532,6 +557,7 @@ def _build_dataset(
             "perubahandataayam", "inpayamini",
             "inpharanakayam", "ketayammkn",
             "standardpro", "harga", "datakandang",
+            "ayammkn", "standart",
         )
     }
     status: dict[str, Any] = {}
@@ -599,6 +625,9 @@ def _build_dataset(
             ("inpayamini", mini_feed_query.order_by(InpAyammini.Tgl.desc()).limit(MAX_ROWS + 1)),
             ("inpharanakayam", chick_feed_query.order_by(InpHarAnakAyam.Tgl.desc()).limit(MAX_ROWS + 1)),
             ("ketayammkn", note_query.order_by(KetAyamMkn.Tgl.desc()).limit(MAX_ROWS + 1)),
+            # Pakan ayam dewasa (kg) dan standar pakan menurut umur (gram).
+            ("ayammkn", select(Ayammkn.__table__).where(_sql_date_filter(Ayammkn.Tgl, query_start, end)).order_by(Ayammkn.Tgl.desc()).limit(MAX_ROWS + 1)),
+            ("standart", select(Standart.__table__).order_by(Standart.Day1.asc()).limit(200)),
         ]
 
     if "referensi" in domains:
@@ -618,7 +647,7 @@ def _build_dataset(
             if name in {
                 "ayamklr", "ayamvaksin", "telurpro",
                 "inpayamini", "inpharanakayam",
-                "ketayammkn",
+                "ketayammkn", "ayammkn",
             }:
                 rows = [row for row in rows if _in_period(row.Tgl, start, end)]
 
@@ -1264,7 +1293,13 @@ def build_question_context(
     end_date: date | None = None,
     planned_domains: set[str] | None = None,
     query_plan: dict[str, Any] | None = None,
+    preserve_detail: bool = False,
 ) -> dict[str, Any]:
+    """Susun konteks Farm.
+
+    preserve_detail=True dipakai pemindai mingguan (tidak dikirim ke LLM): baris detail
+    tidak dipotong sehingga deret 14+ hari per kandang tetap lengkap.
+    """
     if not question or not question.strip():
         raise ValueError("Pertanyaan tidak boleh kosong.")
     start, end = _resolve_analysis_period(question, days, start_date, end_date)
@@ -1278,6 +1313,7 @@ def build_question_context(
     domains = domains.intersection(allowed_domains)
     if not domains:
         domains = _select_query_domains(question)
+    domains = _expand_domains(question, domains)
 
     long_range = period_days > LONG_RANGE_DAYS
     detail_start = max(start, end - timedelta(days=DETAIL_DAYS_FOR_LONG_RANGE - 1)) if long_range else start
@@ -1294,16 +1330,31 @@ def build_question_context(
         data, houses, selected, detail_start, end, is_comparison=is_comparison,
     )
 
-    default_limit = 30
-    per_house_limit = 7 if is_comparison else 3
-    for key, value in list(composed.items()):
-        if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
-            if key == "umur_semua_kandang":
-                composed[key] = value[:300]
-            elif key in {"produksi_telur"}:
-                composed[key] = _limit_per_house(value, per_house=per_house_limit)
-            else:
-                composed[key] = value[:default_limit]
+    # Perbandingan antar kandang dihitung dari data LENGKAP sebelum detail dipotong untuk LLM.
+    house_comparison: dict[str, Any] | None = None
+    if domains & {"telur", "ayam"}:
+        try:
+            house_comparison = build_house_comparison(
+                data, detail_start, end, selected,
+                only_selected=bool(selected and not is_comparison),
+            )
+        except Exception as exc:  # jangan sampai perbandingan menggagalkan seluruh konteks
+            house_comparison = {"status": "gagal", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+    if not preserve_detail:
+        default_limit = 30
+        per_house_limit = 14 if is_comparison else 7
+        # Daftar ini dipakai untuk memetakan ID->kandang dan menghitung total; jangan dipotong
+        # serendah 30 baris (penyebab 'tidak terpetakan' / data tidak cukup).
+        large_limits = {"data_ayam": 600, "ayam_keluar": 400, "perubahan_data_ayam": 600}
+        for key, value in list(composed.items()):
+            if isinstance(value, list) and key != "benchmark_eksternal_isa_brown":
+                if key == "umur_semua_kandang":
+                    composed[key] = value[:300]
+                elif key in {"produksi_telur"}:
+                    composed[key] = _limit_per_house(value, per_house=per_house_limit)
+                else:
+                    composed[key] = value[:large_limits.get(key, default_limit)]
 
     if long_range:
         historical_summary = _build_monthly_sql_summary(
@@ -1346,6 +1397,7 @@ def build_question_context(
         "mode_perbandingan": is_comparison,
         "perbandingan_hari_ini_vs_kemarin": _build_today_vs_yesterday_summary(data, end, selected, is_comparison),
         "ringkasan_tren_14_hari": trend_summary,
+        "analisa_perbandingan_kandang": house_comparison,
         "ringkasan_periode_historis": historical_summary,
         "data": composed,
         "source_status": {"directory": directory_status, **statuses},
