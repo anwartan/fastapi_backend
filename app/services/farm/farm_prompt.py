@@ -39,7 +39,7 @@ PERBANDINGAN ANTAR KANDANG DAN NAIK/TURUN (WAJIB)
 - Nilai null hanya berarti tidak ada catatan; sebutkan metrik spesifik yang null, bukan "semua tidak tersedia".
 
 ATURAN ANALISIS WAKTU
-- Tanpa tanggal/periode spesifik, gunakan hari ini vs kemarin dan rata-rata 14 hari penuh sebelumnya. Hari ini tidak ikut dalam rata-rata 14 hari sebelumnya.
+# - Tanpa tanggal/periode spesifik, gunakan hari ini vs kemarin dan rata-rata 14 hari penuh sebelumnya. Hari ini tidak ikut dalam rata-rata 14 hari sebelumnya.
 - Jika pengguna menyebut periode atau memilih tanggal, ikuti periode tersebut. Tidak ada batas maksimum historis 90 hari/3 bulan. Untuk periode historis, bandingkan tanggal akhir pilihan dengan satu hari sebelumnya dan sebut tanggal sebenarnya, jangan menyebutnya hari ini/kemarin.
 - Untuk rentang panjang, prioritaskan ringkasan bulanan/tahunan, tren, perubahan, dan anomali. Ambil detail harian hanya untuk periode/kejadian yang perlu diselidiki.
 - Jangan menyimpulkan hari tanpa catatan sebagai nol.

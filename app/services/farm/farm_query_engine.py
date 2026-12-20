@@ -1370,11 +1370,11 @@ def build_question_context(
             data, None if is_comparison else selected, start, end,
         )
 
-    trend_start = max(start, end - timedelta(days=14))
-    trend_end = end - timedelta(days=1)
-    trend_summary = _build_14day_trend_summary(data, trend_start, trend_end) if trend_start <= trend_end else {
-        "catatan": "Tidak tersedia 14 hari penuh sebelum tanggal akhir dalam periode yang dipilih."
-    }
+    # trend_start = max(start, end - timedelta(days=14))
+    # trend_end = end - timedelta(days=1)
+    # trend_summary = _build_14day_trend_summary(data, trend_start, trend_end) if trend_start <= trend_end else {
+    #     "catatan": "Tidak tersedia 14 hari penuh sebelum tanggal akhir dalam periode yang dipilih."
+    # }
 
     return {
         "generated_at": datetime.now().isoformat(timespec="seconds"),

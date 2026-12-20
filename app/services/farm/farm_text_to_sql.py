@@ -151,6 +151,14 @@ def _local_plan(question: str) -> dict[str, Any]:
     if any(x in q for x in ("telur", "produksi", "butir", "papan", "ikat", "persen produksi")):
         domains.add("telur")
         metrics.add("produksi_telur")
+    # Kata analitik/perbandingan juga pertanyaan operasional (termasuk pertanyaan lanjutan
+    # singkat seperti "naik atau turun?" atau "bandingkan dengan yang lain").
+    if any(x in q for x in (
+        "naik", "turun", "menurun", "meningkat", "anjlok", "tren", "banding",
+        "rata-rata", "rata rata", "di bawah", "dibawah", "kenapa", "mengapa",
+    )) and not general_knowledge:
+        domains.update({"telur", "ayam", "pakan"})
+        metrics.update({"produksi_telur", "populasi_kesehatan_siklus", "konsumsi_pakan"})
     if any(x in q for x in ("pakan", "makan", "konsumsi", "feed", "gram per ekor")):
         domains.add("pakan")
         metrics.add("konsumsi_pakan")
@@ -391,8 +399,9 @@ def execute_generated_farm_sql(session: Any, question: str, period: dict[str, An
     house_name = str((selected_house or {}).get("kandang") or "").strip() or None
     q = re.sub(r"\s+", " ", (question or "").lower())
     comparison_intent = any(term in q for term in (
-        "seumuran", "sama umur", "bandingkan", "perbandingan", "dibandingkan",
-        "semua kandang", "seluruh kandang", "per kandang", "vs", "versus",
+        "seumuran", "sama umur", "banding", "perbandingan",
+        "semua kandang", "seluruh kandang", "per kandang", "antar kandang",
+        "kandang lain", "kandang yang lain", " vs ", "versus", "rata-rata farm", "rata rata farm",
     ))
     if comparison_intent:
         house_name = None
