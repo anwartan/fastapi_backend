@@ -472,74 +472,74 @@ def _build_today_vs_yesterday_summary(
     }
 
 
-def _build_14day_trend_summary(
-    data: dict[str, list[Any]],
-    start: date,
-    end: date,
-) -> dict[str, Any]:
-    """14 hari penuh sebelum tanggal akhir; rata-rata hanya dari hari yang tercatat."""
-    daily: dict[date, dict[str, float]] = defaultdict(
-        lambda: {"telur_butir": 0.0, "mati": 0.0, "sakit": 0.0, "pakan_kg": 0.0}
-    )
-    egg_days: set[date] = set()
-    exit_days: set[date] = set()
-    feed_days: set[date] = set()
-    for r in data.get("telurpro", []):
-        dt = _to_date(getattr(r, "Tgl", None))
-        if dt and start <= dt <= end:
-            daily[dt]["telur_butir"] += float(getattr(r, "Jmlh", 0) or 0)
-            egg_days.add(dt)
-    for r in data.get("ayamklr", []):
-        dt = _to_date(getattr(r, "Tgl", None))
-        if dt and start <= dt <= end:
-            daily[dt]["mati"] += float(getattr(r, "mati", 0) or 0)
-            daily[dt]["sakit"] += float(getattr(r, "sakit", 0) or 0)
-            exit_days.add(dt)
-    for source_name, amount_fields in (
-        ("inpayamini", ("JmlhMkn", "Jmlh2")),
-        ("inpharanakayam", ("Makanan", "Jmlh2")),
-    ):
-        for row in data.get(source_name, []):
-            dt = _to_date(getattr(row, "Tgl", None))
-            if dt and start <= dt <= end:
-                daily[dt]["pakan_kg"] += sum(float(getattr(row, field, 0) or 0) for field in amount_fields)
-                feed_days.add(dt)
+# def _build_14day_trend_summary(
+#     data: dict[str, list[Any]],
+#     start: date,
+#     end: date,
+# ) -> dict[str, Any]:
+#     """14 hari penuh sebelum tanggal akhir; rata-rata hanya dari hari yang tercatat."""
+#     daily: dict[date, dict[str, float]] = defaultdict(
+#         lambda: {"telur_butir": 0.0, "mati": 0.0, "sakit": 0.0, "pakan_kg": 0.0}
+#     )
+#     egg_days: set[date] = set()
+#     exit_days: set[date] = set()
+#     feed_days: set[date] = set()
+#     for r in data.get("telurpro", []):
+#         dt = _to_date(getattr(r, "Tgl", None))
+#         if dt and start <= dt <= end:
+#             daily[dt]["telur_butir"] += float(getattr(r, "Jmlh", 0) or 0)
+#             egg_days.add(dt)
+#     for r in data.get("ayamklr", []):
+#         dt = _to_date(getattr(r, "Tgl", None))
+#         if dt and start <= dt <= end:
+#             daily[dt]["mati"] += float(getattr(r, "mati", 0) or 0)
+#             daily[dt]["sakit"] += float(getattr(r, "sakit", 0) or 0)
+#             exit_days.add(dt)
+#     for source_name, amount_fields in (
+#         ("inpayamini", ("JmlhMkn", "Jmlh2")),
+#         ("inpharanakayam", ("Makanan", "Jmlh2")),
+#     ):
+#         for row in data.get(source_name, []):
+#             dt = _to_date(getattr(row, "Tgl", None))
+#             if dt and start <= dt <= end:
+#                 daily[dt]["pakan_kg"] += sum(float(getattr(row, field, 0) or 0) for field in amount_fields)
+#                 feed_days.add(dt)
 
-    out = [{
-        "tanggal": dt.isoformat(),
-        "telur_butir": round(values["telur_butir"], 2),
-        "mati": int(values["mati"]),
-        "sakit": int(values["sakit"]),
-        "pakan_kg": round(values["pakan_kg"], 2),
-    } for dt, values in sorted(daily.items())]
+#     out = [{
+#         "tanggal": dt.isoformat(),
+#         "telur_butir": round(values["telur_butir"], 2),
+#         "mati": int(values["mati"]),
+#         "sakit": int(values["sakit"]),
+#         "pakan_kg": round(values["pakan_kg"], 2),
+#     } for dt, values in sorted(daily.items())]
 
-    def average(field: str, recorded_days: set[date]) -> float | None:
-        if not recorded_days:
-            return None
-        total = sum(daily[dt][field] for dt in recorded_days)
-        return round(total / len(recorded_days), 2)
+#     def average(field: str, recorded_days: set[date]) -> float | None:
+#         if not recorded_days:
+#             return None
+#         total = sum(daily[dt][field] for dt in recorded_days)
+#         return round(total / len(recorded_days), 2)
 
-    return {
-        "periode_tren_sebelum_tanggal_akhir": {"mulai": start.isoformat(), "sampai": end.isoformat()},
-        "jumlah_hari_kalender": max(0, (end - start).days + 1),
-        "jumlah_hari_dengan_catatan": {
-            "produksi": len(egg_days), "kematian_sakit": len(exit_days), "pakan_tercatat": len(feed_days),
-        },
-        "rata_rata_per_hari_tercatat": {
-            "produksi_telur_butir": average("telur_butir", egg_days),
-            "kematian_ekor": average("mati", exit_days),
-            "ayam_sakit_ekor": average("sakit", exit_days),
-            "pakan_tercatat_kg": average("pakan_kg", feed_days),
-        },
-        "total_periode": {
-            "produksi_telur_butir": round(sum(daily[d]["telur_butir"] for d in egg_days), 2),
-            "kematian_ekor": int(sum(daily[d]["mati"] for d in exit_days)),
-            "ayam_sakit_ekor": int(sum(daily[d]["sakit"] for d in exit_days)),
-            "pakan_tercatat_kg": round(sum(daily[d]["pakan_kg"] for d in feed_days), 2),
-        },
-        "data_harian_tercatat": out,
-        "catatan": "Rata-rata dihitung dari hari yang memiliki catatan; hari tanpa catatan tidak dianggap nol.",
-    }
+#     return {
+#         "periode_tren_sebelum_tanggal_akhir": {"mulai": start.isoformat(), "sampai": end.isoformat()},
+#         "jumlah_hari_kalender": max(0, (end - start).days + 1),
+#         "jumlah_hari_dengan_catatan": {
+#             "produksi": len(egg_days), "kematian_sakit": len(exit_days), "pakan_tercatat": len(feed_days),
+#         },
+#         "rata_rata_per_hari_tercatat": {
+#             "produksi_telur_butir": average("telur_butir", egg_days),
+#             "kematian_ekor": average("mati", exit_days),
+#             "ayam_sakit_ekor": average("sakit", exit_days),
+#             "pakan_tercatat_kg": average("pakan_kg", feed_days),
+#         },
+#         "total_periode": {
+#             "produksi_telur_butir": round(sum(daily[d]["telur_butir"] for d in egg_days), 2),
+#             "kematian_ekor": int(sum(daily[d]["mati"] for d in exit_days)),
+#             "ayam_sakit_ekor": int(sum(daily[d]["sakit"] for d in exit_days)),
+#             "pakan_tercatat_kg": round(sum(daily[d]["pakan_kg"] for d in feed_days), 2),
+#         },
+#         "data_harian_tercatat": out,
+#         "catatan": "Rata-rata dihitung dari hari yang memiliki catatan; hari tanpa catatan tidak dianggap nol.",
+#     }
 
 
 def _build_dataset(
