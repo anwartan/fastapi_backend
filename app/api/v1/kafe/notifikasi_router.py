@@ -6,6 +6,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from sqlmodel import select
+from sqlalchemy import func, case, or_
 
 from app.auth import get_current_user
 from app.database import SessionDBKafe, SessionDBKafeLogin
@@ -91,139 +92,107 @@ def _is_checked(header):
 # NOTIFIKASI PENERIMAAN
 # ============================================================
 
+def _pending_orders_query(parent_model, parent_order_id, received_qty, receiver_id, divisi_user, is_admin):
+    received_flag = case(
+        (
+            or_(
+                func.coalesce(received_qty, 0) != 0,
+                func.coalesce(receiver_id, 0) != 0,
+            ),
+            1,
+        ),
+        else_=0,
+    )
+
+    aggregate = (
+        select(
+            parent_order_id.label("id_order"),
+            func.max(parent_model.Divisi).label("divisi"),
+            func.count(parent_order_id).label("total_items"),
+            func.sum(received_flag).label("received_items"),
+        )
+    )
+
+    if not is_admin:
+        aggregate = aggregate.where(parent_model.Divisi == divisi_user)
+
+    aggregate = (
+        aggregate
+        .group_by(parent_order_id)
+        .having(func.sum(received_flag) == 0)
+        .subquery()
+    )
+
+    return (
+        select(
+            Bborder,
+            aggregate.c.divisi,
+            aggregate.c.total_items,
+        )
+        .join(aggregate, aggregate.c.id_order == Bborder.IDOrder)
+        .where(Bborder.Checked == 0)
+        .order_by(Bborder.Tgl.desc(), Bborder.IDOrder.desc())
+    )
+
+
 @router.get("/penerimaan")
 def get_notifikasi_penerimaan(
     session: SessionDBKafe,
     current_user: Member = Depends(get_current_user),
 ):
     divisi_user = str(current_user.Divisi or "").strip()
-
     is_admin = (
         divisi_user.lower() == "admin"
         or str(current_user.Status or "").strip().lower() == "spv"
     )
 
-    grouped = {}
-
-    # ========================================================
-    # ORDER BELANJA
-    # ========================================================
-
-    belanja_query = (
-        select(Belanja, Bborder)
-        .join(
-            Bborder,
-            Belanja.ID == Bborder.IDOrder,
+    # Hanya ambil order yang belum menerima satu item pun.
+    # Agregasi dikerjakan di database agar tidak memuat seluruh detail ke Python.
+    belanja_rows = session.exec(
+        _pending_orders_query(
+            Belanja,
+            Belanja.ID,
+            Belanja.JmlhPenerima,
+            Belanja.ID_Penerima,
+            divisi_user,
+            is_admin,
         )
-    )
+    ).all()
 
-    if not is_admin:
-        belanja_query = belanja_query.where(
-            Belanja.Divisi == divisi_user
+    stock_rows = session.exec(
+        _pending_orders_query(
+            Orderstock,
+            Orderstock.IDOrder,
+            Orderstock.JmlhInp,
+            Orderstock.ID_Penerimaan,
+            divisi_user,
+            is_admin,
         )
+    ).all()
 
-    belanja_rows = session.exec(belanja_query).all()
+    result = []
 
-    for item, header in belanja_rows:
+    for item, divisi, total_items in belanja_rows:
+        result.append({
+            "type": "order_belanja",
+            "IDOrder": item.IDOrder,
+            "Tgl": _date_to_string(item.Tgl),
+            "Divisi": divisi,
+            "Ket": item.Ket,
+            "PendingItems": int(total_items or 0),
+            "TotalItems": int(total_items or 0),
+        })
 
-        # Jika header sudah checked, jangan tampilkan
-        if _is_checked(header):
-            continue
-
-        order_id = header.IDOrder
-        key = ("order_belanja", order_id)
-
-        if key not in grouped:
-            grouped[key] = {
-                "type": "order_belanja",
-                "IDOrder": order_id,
-                "Tgl": _date_to_string(header.Tgl),
-                "Divisi": item.Divisi,
-                "Ket": header.Ket,
-                "PendingItems": 0,
-                "TotalItems": 0,
-                "HasReception": False,
-            }
-
-        grouped[key]["TotalItems"] += 1
-
-        # Satu kolom penerimaan terisi saja sudah dianggap diterima
-        sudah_diterima = (
-            not _is_zero_or_none(item.JmlhPenerima)
-            or not _is_zero_or_none(item.ID_Penerima)
-        )
-
-        if sudah_diterima:
-            grouped[key]["HasReception"] = True
-        else:
-            grouped[key]["PendingItems"] += 1
-
-    # ========================================================
-    # ORDER STOCK
-    # ========================================================
-
-    stock_query = (
-        select(Orderstock, Bborder)
-        .join(
-            Bborder,
-            Orderstock.IDOrder == Bborder.IDOrder,
-        )
-    )
-
-    if not is_admin:
-        stock_query = stock_query.where(
-            Orderstock.Divisi == divisi_user
-        )
-
-    stock_rows = session.exec(stock_query).all()
-
-    for item, header in stock_rows:
-
-        # Jika header sudah checked, jangan tampilkan
-        if _is_checked(header):
-            continue
-
-        order_id = header.IDOrder
-        key = ("order_stock", order_id)
-
-        if key not in grouped:
-            grouped[key] = {
-                "type": "order_stock",
-                "IDOrder": order_id,
-                "Tgl": _date_to_string(header.Tgl),
-                "Divisi": item.Divisi,
-                "Ket": header.Ket,
-                "PendingItems": 0,
-                "TotalItems": 0,
-                "HasReception": False,
-            }
-
-        grouped[key]["TotalItems"] += 1
-
-        # Satu kolom penerimaan terisi saja sudah dianggap diterima
-        sudah_diterima = (
-            not _is_zero_or_none(item.JmlhInp)
-            or not _is_zero_or_none(item.ID_Penerimaan)
-        )
-
-        if sudah_diterima:
-            grouped[key]["HasReception"] = True
-        else:
-            grouped[key]["PendingItems"] += 1
-
-    # ========================================================
-    # HASIL AKHIR
-    # ========================================================
-
-    result = [
-        {
-            key: value
-            for key, value in order.items()
-            if key != "HasReception"
-        }
-        for order in grouped.values()
-        if not order["HasReception"]
-    ]
+    for item, divisi, total_items in stock_rows:
+        result.append({
+            "type": "order_stock",
+            "IDOrder": item.IDOrder,
+            "Tgl": _date_to_string(item.Tgl),
+            "Divisi": divisi,
+            "Ket": item.Ket,
+            "PendingItems": int(total_items or 0),
+            "TotalItems": int(total_items or 0),
+        })
 
     result.sort(
         key=lambda x: (
@@ -233,7 +202,4 @@ def get_notifikasi_penerimaan(
         reverse=True,
     )
 
-    return {
-        "data": result,
-        "total": len(result),
-    }
+    return {"data": result, "total": len(result)}

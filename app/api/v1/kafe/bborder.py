@@ -18,6 +18,26 @@ router = APIRouter()
 
 
 # ============================================================
+# GET ORDER BELUM DICEK BERDASARKAN TANGGAL
+# Route ini harus didefinisikan sebelum route dinamis /{Category}.
+# ============================================================
+
+@router.get("/getbytanggal/{tanggal}")
+def get_bborder_by_tanggal_pending(
+    tanggal: date,
+    session: SessionDBKafe,
+    current_user: dict = Depends(get_current_user),
+):
+    query = (
+        select(Bborder)
+        .where(Bborder.Tgl == tanggal)
+        .where(Bborder.Checked == 0)
+        .order_by(Bborder.IDOrder.desc())
+    )
+    return {"data": session.exec(query).all()}
+
+
+# ============================================================
 # HELPER: QUERY PENERIMAAN (belum selesai di atas)
 # ============================================================
 

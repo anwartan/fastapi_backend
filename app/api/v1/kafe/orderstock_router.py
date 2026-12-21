@@ -20,6 +20,7 @@ from app.model.kafe.orderstock import Orderstock
 from app.request import orderStockItemRequest
 from app.request.penerimaan_orderstock_request import InputPenerimaanOrderstockRequest
 from app.request.pengiriman_order_stock import PengirimanOrderStock
+from app.services.notification_ws import broadcast
 from app.services.cafe_file_service import CafeFileService
 from app.services.firebase_service import FirebaseService
 from app.services.media_service import MediaService
@@ -247,6 +248,7 @@ async def penerimaan_orderstock(
     print(f"Input Orderstock ID after commit: {input_orderstock.ID_OrderStock}")
 
     mediaService.createMany(uploaded_files,Orderstock.subject_type(), input_orderstock.ID_OrderStock)
+    await broadcast({"event": "reception_updated"})
 
     return {
         "message": "Data berhasil diupdate",

@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 from sqlmodel import select
 from app.request.penerimaan_belanja_request import InputPenerimaanBelanjaRequest
 from app.services import firebase_service
+from app.services.notification_ws import broadcast
 from app.services.firebase_service import FirebaseService
 from app.services.cafe_file_service import CafeFileService
 from app.services.media_service import MediaService
@@ -420,6 +421,7 @@ async def penerimaan_belanja(
     print(f"Input Orderstock ID after commit: {input_Belanja.ID_Belanja}")
 
     mediaService.createMany(uploaded_files,Belanja.subject_type(), input_Belanja.ID_Belanja)
+    await broadcast({"event": "reception_updated"})
 
     return {
         "message": "Data berhasil diupdate",
