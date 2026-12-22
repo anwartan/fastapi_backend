@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from app.services.farm.farm_ai_service import ask_farm_ai
+from app.services.farm import self_learning as belajar
 
 logger = logging.getLogger("farm_ai.text_to_sql")
 ALLOWED_DOMAINS = {"ayam", "telur", "pakan", "referensi"}
@@ -35,8 +36,8 @@ BATAS KEAMANAN WAJIB:
 9. Populasi sekarang memakai JmlhSkrg terbaru dari perubahandataayam per ayam.ID, bukan JmlhAwal.
 10. Telurpro.Jmlh adalah butir; Telurpro.Persen adalah persen dari database.
 11. InpAyamini.JmlhMkn, InpHarAnakAyam.Makanan, dan Ayammkn.Jmlh/Jmlh1 dinyatakan kg.
-12. StandartPro.Day1-Day2 adalah rentang umur sejak Mskanakayam.TglMsk; Pro1 adalah standar produksi telur persen. Pro2 tidak digunakan.
-13. Standard.Day1-Day2 adalah rentang umur pakan; Makan1 dan Makan2 adalah standar pakan gram. Jangan mencampur Standard dengan StandartPro.
+12. Standar produksi telur ada di datapebanding: Week umur (minggu), Day umur (hari), Egg telur per 1 ekor, Persen persentase produksi. Butir standar = populasi x Persen / 100.
+13. Standard.Day1-Day2 adalah rentang umur pakan; Makan1 dan Makan2 adalah standar pakan gram. Jangan mencampur Standard (pakan) dengan datapebanding (produksi).
 14. Jika tidak ada query aman dari skema ini, keluarkan persis: SELECT 1 AS query_not_supported LIMIT 1.
 
 ALLOWLIST TABEL DAN KOLOM:
@@ -49,7 +50,7 @@ ALLOWLIST TABEL DAN KOLOM:
 - inpayamini(ID, Tgl, JmlhMkn, JmlhKlr, Ket, JmlhJual, Makanan2, Jmlh2)
 - inpharanakayam(ID, Tgl, Mati, Jenis2, Ket, Makanan, Jmlh2)
 - ketayammkn(ID_ayam, Tgl, Jenis)
-- standardpro(No, Day1, Day2, Pro1, Pro2, minggu) -- Pro1 persen produksi telur; Pro2 tidak dipakai
+- datapebanding(Week, Day, Egg, Persen) -- standar produksi telur menurut umur
 - standard(No, Day1, Day2, Makan1, Makan2) -- standar pakan gram
 - ayammkn(ID, Tgl, Bulan, Jmlh, Jns1, Jmlh1) -- ID ke ayam.ID; jumlah pakan dalam kg
 - harga(Tgl, Harga, Ket, Jenis)
@@ -95,13 +96,16 @@ FARM_SQL_TABLES: dict[str, set[str]] = {
     "inpayamini": {"id", "tgl", "jmlhmkn", "jmlhklr", "ket", "jmlhjual", "makanan2", "jmlh2"},
     "inpharanakayam": {"id", "tgl", "mati", "jenis2", "ket", "makanan", "jmlh2"},
     "ketayammkn": {"id_ayam", "tgl", "jenis"},
-    "standardpro": {"no", "day1", "day2", "pro1", "minggu"},
+    "datapebanding": {"week", "day", "egg", "persen"},
     "standard": {"no", "day1", "day2", "makan1", "makan2"},
     "ayammkn": {"id", "tgl", "bulan", "jmlh", "jns1", "jmlh1"},
     "harga": {"tgl", "harga", "ket", "jenis"},
     "datakandang": {"id", "kandang", "kapasitas"},
     "perubahandataayam": {"id", "tgl", "bulan", "jmlhawal", "jmlhskrg", "ket", "bulan1"},
 }
+
+_BUILTIN_TABLES = frozenset(FARM_SQL_TABLES)
+_KEY_COLUMNS = {"id", "kandang", "id_ayam", "id_mini", "id_kcl", "id_bsr"}
 
 FARM_SQL_ALLOWED_JOIN_EDGES = {
     frozenset((("ayam", "id_mini"), ("ayammini", "id"))),
@@ -202,7 +206,7 @@ def plan_farm_query(question: str, *, allow_model: bool = True) -> dict[str, Any
     if plan.get("use_database") or not allow_model or plan.get("planner") == "local_general_knowledge":
         return plan
     q = (question or "").lower()
-    farm_terms = ("kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi", "vaksin", "obat", "seumuran", "umur")
+    farm_terms = ("kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi", "vaksin", "obat", "seumuran", "umur", "stok", "gudang", "data", "jumlah", "total")
     if any(term in q for term in farm_terms) or re.search(r"\b\d{1,3}[a-z]?\b", q):
         plan.update({
             "use_database": True,
@@ -215,7 +219,8 @@ def plan_farm_query(question: str, *, allow_model: bool = True) -> dict[str, Any
     return plan
 
 
-def generate_farm_sql(question: str, start_date: str, end_date: str, selected_house: str | None = None) -> tuple[str, dict[str, Any], str]:
+def generate_farm_sql(question: str, start_date: str, end_date: str, selected_house: str | None = None,
+                      extra_schema: str = "", rules: list[str] | None = None, error: str = "") -> tuple[str, dict[str, Any], str]:
     """Ask the configured Farm provider for a real SQL SELECT statement."""
     if not os.getenv("FARM_OPENAI_API_KEY") or not os.getenv("FARM_OPENAI_MODEL"):
         raise RuntimeError("Konfigurasi provider Farm AI belum tersedia untuk Text-to-SQL.")
@@ -225,9 +230,12 @@ def generate_farm_sql(question: str, start_date: str, end_date: str, selected_ho
         "kandang_terpilih": selected_house,
         "instruksi_parameter": "Gunakan :start_date dan :end_date; :kandang hanya jika kandang terpilih tidak null.",
     }
-    from app.services.farm.farm_ai_service import ask_farm_ai
+    if rules:
+        dynamic["aturan_dari_pengguna"] = rules
+    if error:
+        dynamic["perbaiki_query_gagal"] = error[:400]
     raw, usage, model = ask_farm_ai([
-        {"role": "system", "content": FARM_SQL_PLANNER_PROMPT + "\n\n" + FARM_SQL_PROMPT},
+        {"role": "system", "content": FARM_SQL_PLANNER_PROMPT + "\n\n" + FARM_SQL_PROMPT + extra_schema},
         {"role": "user", "content": json.dumps(dynamic, ensure_ascii=False)},
     ])
     sql = (raw or "").strip()
@@ -346,7 +354,12 @@ def validate_farm_sql(sql: str) -> tuple[str, set[str]]:
             if not left_table or not right_table:
                 raise ValueError("Kolom JOIN harus memakai alias tabel yang jelas.")
             edge = frozenset(((left_table, left_expr.name.lower()), (right_table, right_expr.name.lower())))
-            if edge not in FARM_SQL_ALLOWED_JOIN_EDGES:
+            # Tabel yang ditemukan otomatis boleh di-JOIN lewat kolom kunci.
+            dynamic_edge = (
+                (left_table not in _BUILTIN_TABLES or right_table not in _BUILTIN_TABLES)
+                and {left_expr.name.lower(), right_expr.name.lower()} <= _KEY_COLUMNS
+            )
+            if edge not in FARM_SQL_ALLOWED_JOIN_EDGES and not dynamic_edge:
                 raise ValueError("JOIN memuat relasi yang tidak terdaftar di database Farm.")
 
         validate_join_node(on_expression)
@@ -382,7 +395,8 @@ def validate_farm_sql(sql: str) -> tuple[str, set[str]]:
     return normalized, params
 
 
-def execute_generated_farm_sql(session: Any, question: str, period: dict[str, Any], selected_house: dict[str, Any] | None = None) -> dict[str, Any]:
+def execute_generated_farm_sql(session: Any, question: str, period: dict[str, Any], selected_house: dict[str, Any] | None = None,
+                             user_key: str = "") -> dict[str, Any]:
     """Generate, validate, and execute SQL using bound values on Farm's session."""
     from sqlalchemy import text
     try:
@@ -400,40 +414,63 @@ def execute_generated_farm_sql(session: Any, question: str, period: dict[str, An
     ))
     if comparison_intent:
         house_name = None
-    sql, planner_usage, planner_model = generate_farm_sql(question, start, end, house_name)
-    if re.fullmatch(r"SELECT\s+1\s+AS\s+query_not_supported(?:\s+LIMIT\s+1)?\s*;?", sql, flags=re.IGNORECASE):
-        return {
-            "status": "not_supported",
-            "engine": "llm_generated_sql_validated",
-            "model": planner_model,
-            "planner_usage": planner_usage,
-            "row_count": 0,
-            "rows": [],
-            "truncated": False,
-            "read_only": True,
-            "note": "Model tidak menemukan query yang aman dari skema Farm yang diizinkan.",
-        }
-    validated_sql, names = validate_farm_sql(sql)
-    params: dict[str, Any] = {}
-    if "start_date" in names:
-        params["start_date"] = start
-    if "end_date" in names:
-        params["end_date"] = end
-    if "kandang" in names:
-        if not house_name:
+    found = belajar.discover_tables(session, set(_BUILTIN_TABLES))
+    for name, (_, columns) in found.items():
+        FARM_SQL_TABLES[name] = {column.lower() for column in columns}
+    rules = belajar.load_rules(session, user_key) if user_key else []
+    # Aturan pribadi ikut menjadi bagian kunci, agar resep tidak tertukar antar aturan.
+    key = belajar.question_key(question, house_name, " ".join(rules))
+
+    def run(sql: str) -> tuple[str, list[dict[str, Any]]]:
+        validated_sql, names = validate_farm_sql(sql)
+        values = {"start_date": start, "end_date": end, "kandang": house_name}
+        if "kandang" in names and not house_name:
             raise ValueError("SQL meminta filter kandang, tetapi nama kandang belum terverifikasi.")
-        params["kandang"] = house_name
-    result = session.execute(text(validated_sql), params)
-    fetched_rows = [dict(row) for row in result.mappings().fetchmany(1001)]
-    rows = fetched_rows[:300]
-    return {
-        "status": "ok",
-        "engine": "llm_generated_sql_validated",
-        "model": planner_model,
-        "planner_usage": planner_usage,
-        "sql": validated_sql,
-        "row_count": len(rows),
-        "rows": rows,
-        "truncated": len(fetched_rows) > len(rows),
-        "read_only": True,
-    }
+        result = session.execute(text(validated_sql), {name: values[name] for name in names})
+        return validated_sql, [dict(row) for row in result.mappings().fetchmany(1001)]
+
+    def done(validated_sql, fetched, usage, model, engine) -> dict[str, Any]:
+        rows = fetched[:300]
+        return {
+            "status": "ok", "engine": engine, "model": model, "planner_usage": usage,
+            "sql": validated_sql, "row_count": len(rows), "rows": rows,
+            "truncated": len(fetched) > len(rows), "read_only": True,
+        }
+
+    recipe = belajar.find_recipe(session, key)
+    if recipe:
+        try:
+            return done(*run(recipe), {}, "resep-tersimpan", "learned_recipe")
+        except Exception:
+            session.rollback()
+            belajar.forget_recipe(session, key)
+
+    error, usage_total = "", {}
+    for attempt in (1, 2):  # percobaan kedua: model memperbaiki query yang gagal
+        session.commit()
+        sql, usage, model = generate_farm_sql(
+            question, start, end, house_name, belajar.schema_prompt(found), rules, error)
+        for name, value in usage.items():
+            if isinstance(value, (int, float)):
+                usage_total[name] = usage_total.get(name, 0) + value
+        if re.fullmatch(r"SELECT\s+1\s+AS\s+query_not_supported(?:\s+LIMIT\s+1)?\s*;?", sql, flags=re.IGNORECASE):
+            return {
+                "status": "not_supported", "engine": "llm_generated_sql_validated", "model": model,
+                "planner_usage": usage_total, "row_count": 0, "rows": [], "truncated": False,
+                "read_only": True, "note": "Tidak ada query aman dari skema Farm. Tanyakan data yang kurang kepada pengguna.",
+            }
+        try:
+            validated_sql, fetched = run(sql)
+        except Exception as exc:
+            session.rollback()
+            if attempt == 2:
+                raise
+            error = f"SQL: {sql[:200]} | Error: {str(exc)[:180]}"
+            continue
+        if fetched:
+            try:
+                belajar.save_recipe(session, key, question, validated_sql, user_key)
+            except Exception:
+                session.rollback()
+                logger.exception("Gagal menyimpan resep query")
+        return done(validated_sql, fetched, usage_total, model, "llm_generated_sql_validated")

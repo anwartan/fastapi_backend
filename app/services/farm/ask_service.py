@@ -32,7 +32,7 @@ async def ask_farm_ai(session, question: str, days: int = 60):
         "Relasi pakan: InpAyammini.ID ke Ayammini.ID dan InpHarAnakAyam.ID ke Mskanakayam.ID. "
         "Pakan dalam kg; jangan campur dengan jumlah ekor. JmlhKlr ayammini adalah mati, JmlhJual adalah dijual. "
         "Telurpro.Jmlh adalah butir, Telurpro.Persen gunakan apa adanya. 30 butir = 1 papan dan 300 butir = 1 ikat. "
-        "Umur dihitung dari Mskanakayam.TglMsk; cocokkan StandartPro.Day1-Day2 dan gunakan Pro1 persen. "
+        "Umur dihitung dari Mskanakayam.TglMsk; cocokkan datapebanding.Day/Week dan gunakan Persen sebagai standar produksi. "
         "Populasi gunakan JmlhSkrg terbaru per Ayam.ID dari PerubahanDataAyam, jangan jumlahkan histori. "
         "Jangan memberikan diagnosis penyakit hewan. "
         "Jangan menampilkan JSON mentah. Berikan jawaban langsung, bukti angka dan tanggal, "
@@ -55,3 +55,4 @@ async def ask_farm_ai(session, question: str, days: int = 60):
         "selected_kandang": context.get("selected_kandang"),
         "sources_checked": context.get("source_status", {}),
     }
+    

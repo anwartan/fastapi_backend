@@ -787,7 +787,7 @@ def _detect_house_anomalies(
             "Kematian dihubungkan melalui Ayamklr.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
             "Produksi dihubungkan melalui Telurpro.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
             "Penurunan butir dihitung per hari pencatatan; Telurpro.Persen ditampilkan sebagai pendukung.",
-            "Standar makanan tidak digunakan untuk menilai persentase produksi telur. Tabel standardpro tidak digunakan sebagai standar produksi telur.",
+            "Standar makanan tidak digunakan untuk menilai persentase produksi telur. Tabel datapebanding tidak digunakan sebagai standar produksi telur.",
             "Hari tanpa baris tidak dianggap nol; jika kurang dari 14 tanggal pencatatan, hasil diberi status data pembanding belum cukup.",
         ],
     }

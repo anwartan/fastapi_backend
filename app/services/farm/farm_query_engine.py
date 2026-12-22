@@ -23,7 +23,6 @@ from app.model.farm.ketayammkn import KetAyamMkn
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
 from app.model.farm.standart import Standart
-from app.model.farm.standartpro import StandartPro
 from app.services.farm.pakan_dewasa import baca_pakan_dewasa
 from app.model.farm.telurpro import Telurpro
 from app.services.farm.farm_compare import build_house_comparison
@@ -654,7 +653,7 @@ def _build_dataset(
             "ayamklr", "ayamvaksin", "telurpro",
             "perubahandataayam", "inpayamini",
             "inpharanakayam", "ketayammkn",
-            "standardpro", "harga", "datakandang",
+            "harga", "datakandang",
             "ayammkn", "standart",
         )
     }
@@ -731,11 +730,6 @@ def _build_dataset(
         specs += [
             ("harga", select(Harga.__table__).order_by(Harga.Tgl.desc()).limit(200)),
             ("datakandang", select(Datakandang.__table__).limit(200)),
-        ]
-
-    if "pakan" in domains or "referensi" in domains:
-        specs += [
-            ("standardpro", select(StandartPro.__table__).order_by(StandartPro.Day1.asc()).limit(200)),
         ]
 
     for name, statement in specs:
@@ -861,11 +855,6 @@ def _compose_context(
         if change_dt and (population_date is None or change_dt > population_date):
             population_date = change_dt
 
-    food_standard_rows = sorted(
-        data["standardpro"],
-        key=lambda x: (int(x.Day1 or 0), int(x.Day2 or 0)),
-    )
-
     egg_rows = []
     for egg in eggs:
         ayam = ayam_by_id.get(int(egg.ID))
@@ -937,7 +926,6 @@ def _compose_context(
         "pakan_anak_ayam": [_row_dict(x, ("ID", "Tgl", "Mati", "Jenis2", "Ket", "Makanan", "Jmlh2")) for x in feed_chick],
         "pakan_ayam_dewasa": adult_feed,
         "catatan_jenis_pakan": [_row_dict(x, ("ID_ayam", "Tgl", "Jenis")) for x in food_notes],
-        "standar_pakan_internal": [_row_dict(x, ("Day1", "Day2", "Pro1")) for x in food_standard_rows],
         "benchmark_eksternal_isa_brown": ISA_BROWN_FEED_BENCHMARK,
         "sumber_benchmark_isa_brown": ISA_BROWN_SOURCE,
         "harga": [_row_dict(x, ("Tgl", "Harga", "Ket", "Jenis")) for x in data["harga"]],
@@ -953,12 +941,11 @@ def _compose_context(
             "Ayamvaksin.ID_Kcl = Mskanakayam.ID; Ayamvaksin.ID_Mini = Ayammini.ID; Ayamvaksin.ID_Bsr = Ayam.ID. Catatan hanya dipetakan jika gabungan tiga jalur ID menunjuk tepat satu kandang.",
             "Ayamklr.ID = Ayam.ID; mati, sakit, jual dibaca terpisah.",
             "Pakan ayam dewasa dari Ayammkn (ID = Ayam.ID; Jmlh + Jmlh1, kg). Pakan ayam mini/anak dari InpAyamini dan InpHarAnakAyam (kg). KetAyamMkn hanya jenis pakan.",
-            "StandartPro.Day1-Day2 adalah rentang umur hari; Pro1 adalah standar pakan gram/ekor/hari. Pro2 tidak digunakan.",
             "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis (int) kode jenis pakan.",
         ],
         "scope_tabel": [
             "Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini",
-            "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "StandartPro",
+            "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "datapebanding",
             "KetAyamMkn", "Ayammkn", "Standard", "Harga", "Datakandang", "PerubahanDataAyam",
         ],
     }

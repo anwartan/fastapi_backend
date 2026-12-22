@@ -21,6 +21,8 @@ from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_questio
 from app.services.farm.farm_analytics import build_precomputed_analytics
 from app.services.farm.farm_metrics import tambah_pakan_vaksin
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
+from app.services.farm import self_learning as belajar
+from app.services.farm.produksi_standar import hitung, ringkas, is_standard_question, jawab_standar, target_date
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
     compact_farm_context,
@@ -238,6 +240,55 @@ def chat(
         conversation = None
         conversation_id = None
 
+    # Produksi sesuai standar: dihitung langsung dari database (0 token).
+    try:
+        previous = ""
+        if conversation is not None:
+            recent = session.exec(
+                select(FarmAIMessage.Content)
+                .where(
+                    FarmAIMessage.ConversationID == conversation.ID,
+                    FarmAIMessage.UserKey == user_key,
+                    FarmAIMessage.Role == "user",
+                )
+                .order_by(FarmAIMessage.ID.desc())
+                .limit(6)
+            ).all()
+            previous = next((text for text in recent if is_standard_question(text)), "")
+        direct_reply = (
+            belajar.handle_teaching(session, request.message, user_key)
+            or jawab_standar(session, request.message, user_key, previous)
+        )
+    except Exception:
+        session.rollback()
+        logger.exception("Gagal menghitung produksi standar")
+        direct_reply = None
+
+    if direct_reply:
+        if conversation is None:
+            conversation = FarmAIConversation(UserKey=user_key, Title=request.message.strip()[:100])
+            session.add(conversation)
+            session.commit()
+            session.refresh(conversation)
+        conversation_id = int(conversation.ID)
+        assistant_message = None
+        for role, content in (("user", request.message.strip()), ("assistant", direct_reply)):
+            assistant_message = FarmAIMessage(
+                ConversationID=conversation_id, UserKey=user_key, Role=role, Content=content,
+            )
+            session.add(assistant_message)
+        conversation.UpdatedAt = datetime.now()
+        session.add(conversation)
+        session.commit()
+        session.refresh(assistant_message)
+        return {
+            "conversation_id": conversation_id,
+            "message_id": assistant_message.ID,
+            "reply": direct_reply,
+            "model": "tanpa-token",
+            "usage": {},
+        }
+
     try:
         from app.services.farm.farm_query_engine import build_question_context
 
@@ -411,6 +462,7 @@ def chat(
         "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
         "kematian", "vaksin", "obat", "seumuran", "umur ayam",
         "naik", "turun", "banding", "tren", "rata-rata", "anjlok", "menurun", "meningkat",
+        "stok", "gudang", "data", "jumlah", "total",
     )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
     if not query_plan.get("use_database") and farm_operational_hint:
         session.commit()  # lepas koneksi DB selama menunggu model AI
@@ -485,6 +537,7 @@ def chat(
                 question=request.message,
                 period=farm_context["period"],
                 selected_house=farm_context.get("selected_kandang"),
+                user_key=user_key,
             )
             generated_sql_result.pop("sql", None)
             planner_usage = generated_sql_result.pop("planner_usage", {}) or {}
@@ -531,6 +584,14 @@ def chat(
     # Hitung metrik pasti di Python SEBELUM dikirim ke LLM
     analisa_terhitung = build_precomputed_analytics(farm_context)
     tambah_pakan_vaksin(session, request.message, farm_context, analisa_terhitung, history_payload)
+    # Standar produksi (datapebanding) selalu ikut untuk pertanyaan telur/produksi.
+    if re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
+        try:
+            standar = hitung(session, target_date(request.message, date.today()), user_key)
+            analisa_terhitung["standar_produksi_per_kandang"] = ringkas(standar)
+        except Exception:
+            session.rollback()
+            logger.exception("Gagal menambahkan standar produksi")
     # Sudah dibawa di analisa_terhitung; jangan kirim dua kali ke model.
     farm_context.pop("analisa_perbandingan_kandang", None)
     farm_context.pop("perbandingan_umur_sama", None)
@@ -545,6 +606,7 @@ def chat(
         "konteks_database_farm": farm_context,
         "warning_dipilih": anomalies,
         "pengetahuan_disetujui": knowledge,
+        "aturan_dari_pengguna": belajar.load_rules(session, user_key),
         "catatan_pembelajaran": {
             "tanggal_hari_ini": today_str,
             "aturan": CHAT_RULES.format(today=today_str, notes="lihat daftar catatan"),
@@ -935,6 +997,21 @@ def feedback(
         )
         session.add(feedback_row)
     session.flush()
+    # Jawaban salah -> resep query untuk pertanyaan itu dibuang agar dipelajari ulang.
+    if not request.is_correct or request.rating <= 2:
+        asked = session.exec(
+            select(FarmAIMessage.Content).where(
+                FarmAIMessage.ConversationID == message.ConversationID,
+                FarmAIMessage.Role == "user",
+                FarmAIMessage.ID < message.ID,
+            ).order_by(FarmAIMessage.ID.desc()).limit(1)
+        ).first()
+        if asked:
+            from app.services.farm.farm_query_engine import _find_house, _house_directory
+
+            house = _find_house(asked, _house_directory(session)[0])
+            rules = " ".join(belajar.load_rules(session, user_key))
+            belajar.forget_recipe(session, belajar.question_key(asked, (house or {}).get("kandang"), rules))
     global_result = {"status": "not_eligible"}
     if not request.is_correct and request.correction and request.correction.strip():
         global_result = contribute_global_learning(
