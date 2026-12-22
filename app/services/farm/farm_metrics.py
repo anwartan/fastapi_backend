@@ -57,8 +57,25 @@ _KATA_SEMUA_KANDANG = (
 def _num(value: Any) -> float:
     try:
         return float(str(value or 0).strip().replace(",", "."))
-    except ValueError:
+    except (TypeError, ValueError):
         return 0.0
+
+
+def _id_key(value: Any) -> str | None:
+    """Normalisasi ID lintas tipe DB (INT, DECIMAL, dan VARCHAR) tanpa mengubah relasi."""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    # ID numerik seperti 30, '30', dan '30.0' harus cocok; ID alfanumerik tetap utuh.
+    try:
+        number = float(raw.replace(",", "."))
+        if number.is_integer():
+            return str(int(number))
+    except (TypeError, ValueError):
+        pass
+    return raw.casefold()
 
 
 def _rows(session: Session, model: Any, *where: Any) -> list[Any]:
@@ -80,32 +97,40 @@ class _Dasar:
     def __init__(self, session: Session, end: date):
         ayam = _rows(session, Ayam)
         self.ayam = [r for r in ayam if r.Kandang and str(r.Kandang).strip()]
-        self.house = {r.ID: str(r.Kandang).strip() for r in self.ayam}
-        self.mini = {r.ID: r for r in _rows(session, Ayammini)}
-        self.batch = {r.ID: r for r in _rows(session, Mskanakayam)}
+        # Semua kunci relasi dinormalisasi. MariaDB dapat mengembalikan satu sisi
+        # relasi sebagai INT dan sisi lain sebagai VARCHAR; perbandingan Python
+        # langsung (30 != "30") sebelumnya membuat sebagian kandang hilang.
+        self.house = {_id_key(r.ID): str(r.Kandang).strip() for r in self.ayam if _id_key(r.ID)}
+        self.mini = {_id_key(r.ID): r for r in _rows(session, Ayammini) if _id_key(r.ID)}
+        self.batch = {_id_key(r.ID): r for r in _rows(session, Mskanakayam) if _id_key(r.ID)}
 
-        # Tanggal masuk bibit (Mskanakayam.TglMsk) per Ayam.ID: Ayam -> Ayammini -> Mskanakayam
-        self.masuk: dict[int, date] = {}
+        # Relasi sesuai model Farm: Ayam.ID_Mini -> Ayammini.ID -> Ayammini.ID_kcl
+        # -> Mskanakayam.ID. Tidak memakai Indexing sebagai foreign key.
+        self.masuk: dict[str, date] = {}
         for r in self.ayam:
-            m = self.mini.get(r.ID_Mini)
-            b = self.batch.get(m.ID_kcl) if m else None
+            ayam_id = _id_key(r.ID)
+            m = self.mini.get(_id_key(r.ID_Mini))
+            b = self.batch.get(_id_key(m.ID_kcl)) if m else None
             tgl = _to_date(b.TglMsk) if b else None
-            if tgl:
-                self.masuk[r.ID] = tgl
+            if ayam_id and tgl:
+                self.masuk[ayam_id] = tgl
 
-        # Populasi: catatan perubahan dan ayam keluar per Ayam.ID
-        self.ubah: dict[int, list[tuple[date, float]]] = defaultdict(list)
+        # Populasi historis per Ayam.ID. ID dari PerubahanDataAyam dan Ayamklr
+        # juga dinormalisasi agar tidak gagal hanya karena tipe kolom berbeda.
+        self.ubah: dict[str, list[tuple[date, float]]] = defaultdict(list)
         for r in _rows(session, PerubahanDataAyam, _sql_date_at_or_before(PerubahanDataAyam.Tgl, end)):
             tgl = _to_date(r.Tgl)
-            if r.ID in self.house and tgl:
-                self.ubah[r.ID].append((tgl, _num(r.JmlhSkrg)))
+            rid = _id_key(r.ID)
+            if rid in self.house and tgl:
+                self.ubah[rid].append((tgl, _num(r.JmlhSkrg)))
         for catatan in self.ubah.values():
             catatan.sort()
-        self.keluar: dict[int, list[tuple[date, float]]] = defaultdict(list)
+        self.keluar: dict[str, list[tuple[date, float]]] = defaultdict(list)
         for r in _rows(session, Ayamklr, _sql_date_at_or_before(Ayamklr.Tgl, end)):
             tgl = _to_date(r.Tgl)
-            if tgl:
-                self.keluar[r.ID].append((tgl, _num(r.mati) + _num(r.sakit) + _num(r.jual)))
+            rid = _id_key(r.ID)
+            if rid and tgl:
+                self.keluar[rid].append((tgl, _num(r.mati) + _num(r.sakit) + _num(r.jual)))
 
         self.standar = [s for s in _rows(session, Standart) if s.Day1 is not None]
 
@@ -113,14 +138,15 @@ class _Dasar:
         tgl = [self.masuk[i] for i, h in self.house.items() if h == nama and i in self.masuk]
         return min(tgl) if tgl else None
 
-    def populasi_id(self, ayam_id: int, hari: date) -> float | None:
+    def populasi_id(self, ayam_id: Any, hari: date) -> float | None:
         """Ekor pada tanggal `hari` untuk satu Ayam.ID; None bila belum ada catatan populasi."""
-        sebelum = [c for c in self.ubah.get(ayam_id, []) if c[0] <= hari]
+        key = _id_key(ayam_id)
+        sebelum = [c for c in self.ubah.get(key, []) if c[0] <= hari]
         if not sebelum:
             return None
         tgl, jumlah = sebelum[-1]
         batas = hari if KELUARAN_HARI_PAKAN_IKUT else hari - timedelta(days=1)
-        keluar = sum(v for d, v in self.keluar.get(ayam_id, []) if tgl < d <= batas)
+        keluar = sum(v for d, v in self.keluar.get(key, []) if tgl < d <= batas)
         return max(0.0, jumlah - keluar)
 
     def populasi_kandang(self, nama: str, hari: date) -> float:
@@ -142,20 +168,24 @@ class _Dasar:
     def kandang_catatan_vaksin(self, r: Any) -> tuple[str | None, date | None]:
         """(nama kandang atau None bila ambigu/tidak terpetakan, tanggal masuk bibit catatan itu)."""
         # 1) ID_Bsr menunjuk langsung satu Ayam.ID: paling pasti, mengalahkan jalur lain.
-        if r.ID_Bsr in self.house:
-            return self.house[r.ID_Bsr], self.masuk.get(r.ID_Bsr)
+        id_besar = _id_key(r.ID_Bsr)
+        if id_besar in self.house:
+            return self.house[id_besar], self.masuk.get(id_besar)
         # 2) jalur anak ayam (ID_Mini / ID_Kcl): hanya bila ujungnya satu kandang.
         kena: set[str] = set()
         for a in self.ayam:
-            m = self.mini.get(a.ID_Mini)
-            if m and ((r.ID_Mini and m.ID == r.ID_Mini) or (r.ID_Kcl and m.ID_kcl == r.ID_Kcl)):
-                kena.add(self.house[a.ID])
+            m = self.mini.get(_id_key(a.ID_Mini))
+            if m and ((_id_key(r.ID_Mini) and _id_key(m.ID) == _id_key(r.ID_Mini))
+                      or (_id_key(r.ID_Kcl) and _id_key(m.ID_kcl) == _id_key(r.ID_Kcl))):
+                kena.add(self.house[_id_key(a.ID)])
         masuk = None
-        if r.ID_Mini and r.ID_Mini in self.mini:
-            b = self.batch.get(self.mini[r.ID_Mini].ID_kcl)
+        mini_key = _id_key(r.ID_Mini)
+        batch_key = _id_key(r.ID_Kcl)
+        if mini_key and mini_key in self.mini:
+            b = self.batch.get(_id_key(self.mini[mini_key].ID_kcl))
             masuk = _to_date(b.TglMsk) if b else None
-        if masuk is None and r.ID_Kcl and r.ID_Kcl in self.batch:
-            masuk = _to_date(self.batch[r.ID_Kcl].TglMsk)
+        if masuk is None and batch_key and batch_key in self.batch:
+            masuk = _to_date(self.batch[batch_key].TglMsk)
         return (next(iter(kena)) if len(kena) == 1 else None), masuk
 
 
@@ -275,65 +305,57 @@ def hitung_pakan_vaksin_umur(
     dari, sampai = umur_hari, umur_hari + lebar - 1
     wanted = str(kandang or "").strip().casefold()
 
-    # Ayam.ID per kandang (dengan tanggal masuk tiap ID; cadangan: tanggal masuk kandang)
-    ids: dict[str, list[tuple[int, date]]] = defaultdict(list)
+    # Ayam.ID per kandang, masing-masing memakai tanggal masuk kelompoknya.
+    ids: dict[str, list[tuple[str, date]]] = defaultdict(list)
     for rid, nama in d.house.items():
         if wanted and nama.casefold() != wanted:
             continue
-        masuk = d.masuk.get(rid) or d.tanggal_masuk_kandang(nama)
+        masuk = d.masuk.get(rid)
         if masuk:
             ids[nama].append((rid, masuk))
-    kandang_tanpa_masuk = sorted({n for n in set(d.house.values())
-                                  if (not wanted or n.casefold() == wanted) and n not in ids})
 
-    aktif: dict[str, list[tuple[int, date]]] = {}
+    kandang_tanpa_masuk = sorted(
+        {n for n in set(d.house.values())
+         if (not wanted or n.casefold() == wanted) and n not in ids},
+        key=str.casefold,
+    )
+
+    aktif: dict[str, list[tuple[str, date]]] = {}
     belum_cukup_umur: list[str] = []
     for nama, daftar in ids.items():
+        # Kandang dianggap telah mencapai usia target bila minimal satu kelompok
+        # yang tanggal masuknya diketahui sudah mencapai hari target.
         if (end - min(m for _, m in daftar)).days < dari:
             belum_cukup_umur.append(nama)
         else:
             aktif[nama] = daftar
 
-    # ---- pakan: satu query, lalu disaring per Ayam.ID menurut jendela umurnya
-    # Penting: jangan menghilangkan kandang hanya karena ID pakan belum cocok.
-    # Ayammkn.ID memang harus dipetakan ke Ayam.ID sesuai kontrak model saat ini;
-    # ID yang tidak cocok dilaporkan sebagai diagnostik, bukan ditebak melalui Indexing.
-    jendela: dict[int, tuple[date, date]] = {}
+    # Pakan: cocokkan Ayammkn.ID ke Ayam.ID setelah normalisasi tipe ID.
+    # Tanggal pakan harus jatuh pada jendela umur masing-masing kelompok.
+    jendela: dict[str, tuple[date, date]] = {}
     for nama, daftar in aktif.items():
         for rid, masuk in daftar:
             jendela[rid] = (
                 masuk + timedelta(days=dari),
                 min(masuk + timedelta(days=sampai), end),
             )
-
-    pakan_id: dict[int, dict[date, float]] = defaultdict(lambda: defaultdict(float))
-    pakan_id_raw: dict[int, set[str]] = defaultdict(set)
-    unmatched_feed_rows: list[dict[str, Any]] = []
-    feed_rows_read = 0
-    feed_rows_in_age_window = 0
+    pakan_id: dict[str, dict[date, float]] = defaultdict(lambda: defaultdict(float))
+    pakan_rows = 0
+    pakan_id_cocok: set[str] = set()
+    pakan_id_tidak_cocok: set[str] = set()
     if jendela:
         awal = min(w[0] for w in jendela.values())
         for r in baca_pakan_dewasa(session, awal, end):
-            feed_rows_read += 1
-            rid, tgl = r.ID, r.Tgl
-            if not tgl:
+            rid, tgl = _id_key(r.ID), r.Tgl
+            if not rid or not tgl:
                 continue
-            # Hanya baris yang berada pada salah satu jendela umur target yang relevan.
-            berada_di_jendela = any(a <= tgl <= b for a, b in jendela.values())
-            if not berada_di_jendela:
-                continue
-            feed_rows_in_age_window += 1
             if rid in jendela and jendela[rid][0] <= tgl <= jendela[rid][1]:
                 pakan_id[rid][tgl] += _num(r.Jmlh) + _num(r.Jmlh1)
-                if getattr(r, "ID_RAW", None):
-                    pakan_id_raw[rid].add(str(r.ID_RAW))
-            else:
-                unmatched_feed_rows.append({
-                    "id_pakan_raw": getattr(r, "ID_RAW", None),
-                    "id_pakan_normalisasi": rid,
-                    "tanggal": tgl.isoformat(),
-                    "alasan": "ID Ayammkn tidak cocok dengan Ayam.ID atau tanggal di luar jendela umur ID tersebut",
-                })
+                pakan_rows += 1
+                pakan_id_cocok.add(rid)
+            elif any(mulai <= tgl <= selesai for mulai, selesai in jendela.values()):
+                # Hanya diagnostik: jangan paksa ID yang tidak cocok masuk ke kandang.
+                pakan_id_tidak_cocok.add(rid)
 
     hasil_pakan: list[dict[str, Any]] = []
     tanpa_pakan: list[str] = []
@@ -342,15 +364,12 @@ def hitung_pakan_vaksin_umur(
         harian: dict[date, dict[str, float]] = defaultdict(lambda: {"kg": 0.0, "ekor": 0.0})
         hari_tanpa_populasi: set[date] = set()
         std_list: list[float] = []
-        jumlah_id_dengan_pakan = 0
-        id_ayam_kandang = [rid for rid, _ in daftar]
+        ada_catatan_pakan = False
         for rid, masuk in daftar:
-            catatan_id = pakan_id.get(rid, {})
-            if catatan_id:
-                jumlah_id_dengan_pakan += 1
-            for hari, kg in catatan_id.items():
+            for hari, kg in pakan_id.get(rid, {}).items():
+                ada_catatan_pakan = True
                 pop = d.populasi_id(rid, hari)
-                if not pop or pop <= 0:
+                if pop is None or pop <= 0:
                     hari_tanpa_populasi.add(hari)
                     continue
                 gram += kg * 1000
@@ -361,51 +380,39 @@ def hitung_pakan_vaksin_umur(
                 if std:
                     std_list.append(std)
 
+        if not ada_catatan_pakan:
+            tanpa_pakan.append(nama)
         rincian = [
-            {
-                "tanggal": h.isoformat(),
-                "kg": round(v["kg"], 2),
-                "ekor": int(v["ekor"]),
-                "gram_per_ekor": round(v["kg"] * 1000 / v["ekor"], 1) if v["ekor"] > 0 else None,
-            }
+            {"tanggal": h.isoformat(), "kg": round(v["kg"], 2), "ekor": int(v["ekor"]),
+             "gram_per_ekor": round(v["kg"] * 1000 / v["ekor"], 1)}
             for h, v in sorted(harian.items())
         ]
         fi = round(gram / ekor_hari, 1) if ekor_hari else None
         std = round(sum(std_list) / len(std_list), 1) if std_list else None
         masuk_awal = min(m for _, m in daftar)
-        punya_catatan_pakan = any(pakan_id.get(rid) for rid, _ in daftar)
-        if not punya_catatan_pakan:
-            tanpa_pakan.append(nama)
-
-        if fi is not None:
-            status_hasil = "terhitung"
-        elif punya_catatan_pakan:
-            status_hasil = "catatan_pakan_ada_tetapi_populasi_tidak_tersedia"
-        else:
-            status_hasil = "catatan_pakan_tidak_terpetakan_atau_tidak_ada"
-
         hasil_pakan.append({
             "kandang": nama,
-            "status": status_hasil,
-            "jumlah_id_ayam_dalam_kandang": len(id_ayam_kandang),
-            "jumlah_id_ayam_dengan_catatan_pakan": jumlah_id_dengan_pakan,
-            "id_ayam": id_ayam_kandang,
+            "status_data": (
+                "berhasil_dihitung" if fi is not None else
+                "pakan_ada_populasi_tidak_tersedia" if ada_catatan_pakan else
+                "tidak_ada_baris_pakan_yang_cocok_dengan_id_ayam"
+            ),
+            "jumlah_kelompok_ayam": len(daftar),
+            "jumlah_id_ayam_dengan_pakan": sum(1 for rid, _ in daftar if rid in pakan_id_cocok),
             "umur_hari_sekarang": (end - masuk_awal).days,
             "jendela_tanggal": f"{(masuk_awal + timedelta(days=dari)).isoformat()} s.d. "
                                f"{(masuk_awal + timedelta(days=sampai)).isoformat()}",
             "hari_pakan_tercatat": len(harian),
-            "total_pakan_kg": round(sum(v["kg"] for v in harian.values()), 2) if harian else None,
+            "total_pakan_kg": round(sum(v["kg"] for v in harian.values()), 2),
             "feed_intake_gram_per_ekor_per_hari": fi,
             "standar_gram": std,
             "selisih_vs_standar_persen": round((fi - std) / std * 100, 1) if fi is not None and std else None,
             "hari_pakan_tanpa_data_populasi": len(hari_tanpa_populasi),
             "rincian_harian": rincian,
         })
-
     hasil_pakan.sort(key=lambda x: (
         x["feed_intake_gram_per_ekor_per_hari"] is None,
         -(x["feed_intake_gram_per_ekor_per_hari"] or 0),
-        str(x["kandang"]).casefold(),
     ))
 
     # ---- vaksin dan obat menurut umur catatan (TglMsk jalur catatan itu sendiri)
@@ -457,21 +464,13 @@ def hitung_pakan_vaksin_umur(
         "tanggal_acuan": end.isoformat(),
         "definisi": (f"Tiap kandang dihitung pada umur hari {dari}-{sampai} sejak Mskanakayam.TglMsk, "
                      "tanpa batas kalender. Kandang yang belum mencapai umur itu dilewati."),
-        "jumlah_kandang_sudah_mencapai_umur": len(aktif),
-        "jumlah_kandang_dengan_feed_intake_terhitung": sum(
-            1 for x in hasil_pakan if x["feed_intake_gram_per_ekor_per_hari"] is not None
-        ),
-        "jumlah_kandang_tanpa_feed_intake_terhitung": sum(
-            1 for x in hasil_pakan if x["feed_intake_gram_per_ekor_per_hari"] is None
-        ),
-        "diagnostik_pemetaan_pakan": {
-            "aturan_relasi": "Ayammkn.ID -> Ayam.ID (normalisasi angka); tidak menggunakan Indexing sebagai FK.",
-            "baris_pakan_dibaca": feed_rows_read,
-            "baris_pakan_yang_masuk_salah_satu_jendela_umur": feed_rows_in_age_window,
-            "baris_pakan_tidak_terpetakan": len(unmatched_feed_rows),
-            "contoh_id_pakan_tidak_terpetakan": unmatched_feed_rows[:30],
-        },
         "jumlah_kandang_dihitung": len(aktif),
+        "jumlah_kandang_berhasil_dihitung_fi": sum(1 for x in hasil_pakan if x["feed_intake_gram_per_ekor_per_hari"] is not None),
+        "jumlah_kandang_tanpa_fi_valid": sum(1 for x in hasil_pakan if x["feed_intake_gram_per_ekor_per_hari"] is None),
+        "jumlah_baris_pakan_cocok_jendela_umur": pakan_rows,
+        "jumlah_id_ayam_dengan_pakan_cocok": len(pakan_id_cocok),
+        "jumlah_id_pakan_tidak_cocok_dengan_ayam_pada_jendela": len(pakan_id_tidak_cocok),
+        "contoh_id_pakan_tidak_cocok": sorted(pakan_id_tidak_cocok)[:30],
         "kandang_belum_mencapai_umur_dilewati": sorted(belum_cukup_umur, key=str.casefold),
         "kandang_tanpa_tanggal_masuk": kandang_tanpa_masuk,
         "kandang_tanpa_catatan_pakan_pada_jendela": tanpa_pakan,
