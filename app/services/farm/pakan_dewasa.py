@@ -93,3 +93,18 @@ def diagnosa_pakan(session: Session) -> dict[str, Any]:
             for r in rows[-5:]
         ],
     }
+
+
+def rentang_standar(makan1: Any, makan2: Any) -> tuple[float, float] | None:
+    """Standard.Makan1 dan Makan2 dibaca sebagai batas bawah-atas (gram), bukan dijumlahkan."""
+    nilai = [v for v in (_angka(makan1), _angka(makan2)) if v > 0]
+    return (min(nilai), max(nilai)) if nilai else None
+
+
+def selisih_persen(fi: float, bawah: float, atas: float) -> float:
+    """0 bila di dalam rentang; selain itu selisih terhadap batas terdekat."""
+    if fi < bawah:
+        return round((fi - bawah) / bawah * 100, 1)
+    if fi > atas:
+        return round((fi - atas) / atas * 100, 1)
+    return 0.0

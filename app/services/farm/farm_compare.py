@@ -24,6 +24,7 @@ TREND_WINDOW = 7                     # jendela tren (hari tercatat)
 STABLE_BAND_PCT = 2.0                # |perubahan| <= 2% dianggap stabil
 PRODUCTION_DROP_FLAG_PCT = 10.0      # turun >= 10% -> ditandai
 COHORT_GAP_FLAG_POINTS = 5.0         # di bawah rata-rata seumuran >= 5 poin -> ditandai
+from app.services.farm.pakan_dewasa import rentang_standar, selisih_persen
 FEED_TOLERANCE_PCT = 20.0            # sama dengan FEED_STANDARD_TOLERANCE_PCT di intelligence_router
 COMPLETE_DAY_COVERAGE = 0.8          # hari dianggap lengkap jika >= 80% kandang sudah input
 
@@ -217,8 +218,8 @@ def build_house_comparison(
             return None
         for r in standard_rows:
             if int(_num(_g(r, "Day1"))) <= age <= int(_num(_g(r, "Day2"))):
-                m1, m2 = _num(_g(r, "Makan1")), _num(_g(r, "Makan2"))
-                return {"makan1_g": m1, "makan2_g": m2, "total_g": m1 + m2}
+                rentang = rentang_standar(_g(r, "Makan1"), _g(r, "Makan2"))
+                return {"bawah_g": rentang[0], "atas_g": rentang[1]} if rentang else None
         return None
 
     houses = sorted(
@@ -257,11 +258,9 @@ def build_house_comparison(
                 g_per_bird = round(feed_stats["rata_per_hari_tercatat"] * 1000 / pop, 1)
                 feed_info["gram_per_ekor_per_hari"] = g_per_bird
                 std = standard_for_age(house_age.get(house))
-                if std and std["total_g"] > 0:
-                    deviation = round((g_per_bird - std["total_g"]) / std["total_g"] * 100, 1)
-                    feed_info["standar_gram_per_ekor_per_hari"] = std["total_g"]
-                    feed_info["standar_makan1_g"] = std["makan1_g"]
-                    feed_info["standar_makan2_g"] = std["makan2_g"]
+                if std:
+                    deviation = selisih_persen(g_per_bird, std["bawah_g"], std["atas_g"])
+                    feed_info["standar_gram_per_ekor_per_hari"] = f"{std['bawah_g']:g}-{std['atas_g']:g}"
                     feed_info["selisih_vs_standar_persen"] = deviation
                     if deviation <= -FEED_TOLERANCE_PCT:
                         feed_info["penilaian"] = "di_bawah_standar"
@@ -419,7 +418,7 @@ def build_house_comparison(
             "Semua angka dihitung pasti oleh Python dari data lengkap periode ini; jangan dihitung ulang.",
             "Hari tanpa catatan BUKAN nol. Naik/turun dibandingkan antar tanggal pencatatan, bukan 'hari ini vs kemarin' bila hari ini belum diinput.",
             "Seumuran = selisih umur paling banyak 7 hari. Telurpro.Persen adalah persen dari database; hdp_persen_terhitung memakai populasi terkini (perkiraan).",
-            "Pakan dewasa: Ayammkn (Jmlh + Jmlh1, kg) dibagi populasi terkini, dibandingkan tabel Standard (Makan1 + Makan2, gram) menurut umur. Penjumlahan Makan1+Makan2 adalah asumsi; validasi dengan peternak.",
+            "Pakan dewasa: Ayammkn (Jmlh + Jmlh1, kg) dibagi populasi terkini, dibandingkan rentang Standard Makan1 sampai Makan2 (gram) menurut umur.",
         ],
     }
     if selected and selected.get("kandang"):

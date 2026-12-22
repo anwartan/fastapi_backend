@@ -29,7 +29,7 @@ from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
 from app.model.farm.standart import Standart
 from app.model.farm.telurpro import Telurpro
-from app.services.farm.pakan_dewasa import baca_pakan_dewasa, diagnosa_pakan
+from app.services.farm.pakan_dewasa import baca_pakan_dewasa, diagnosa_pakan, rentang_standar, selisih_persen
 from app.services.farm.farm_query_engine import (
     _asks_current_state,
     _period_from_question,
@@ -133,6 +133,7 @@ class _Dasar:
                 self.keluar[rid].append((tgl, _num(r.mati) + _num(r.sakit) + _num(r.jual)))
 
         self.standar = [s for s in _rows(session, Standart) if s.Day1 is not None]
+        self.perkiraan: set[tuple[Any, date]] = set()
 
     def tanggal_masuk_kandang(self, nama: str) -> date | None:
         tgl = [self.masuk[i] for i, h in self.house.items() if h == nama and i in self.masuk]
@@ -143,11 +144,24 @@ class _Dasar:
         key = _id_key(ayam_id)
         sebelum = [c for c in self.ubah.get(key, []) if c[0] <= hari]
         if not sebelum:
-            return None
+            # Belum ada catatan sebelum tanggal ini: hitung mundur dari catatan sesudahnya.
+            sesudah = next((c for c in self.ubah.get(key, []) if c[0] > hari and c[1] > 0), None)
+            if not sesudah:
+                return None
+            self.perkiraan.add((key, hari))
+            return sesudah[1] + sum(v for d, v in self.keluar.get(key, []) if hari <= d <= sesudah[0])
         tgl, jumlah = sebelum[-1]
         batas = hari if KELUARAN_HARI_PAKAN_IKUT else hari - timedelta(days=1)
         keluar = sum(v for d, v in self.keluar.get(key, []) if tgl < d <= batas)
         return max(0.0, jumlah - keluar)
+
+    def standar_rentang(self, umur: int | None) -> tuple[float, float] | None:
+        if umur is None:
+            return None
+        for s in self.standar:
+            if s.Day1 <= umur <= (s.Day2 if s.Day2 is not None else s.Day1):
+                return rentang_standar(s.Makan1, s.Makan2)
+        return None
 
     def populasi_kandang(self, nama: str, hari: date) -> float:
         total = 0.0
@@ -233,7 +247,7 @@ def hitung_pakan_vaksin(session: Session, start: date, end: date, kandang: str |
         intake = round(gram / ekor_hari, 1) if ekor_hari else None
         tgl_masuk = d.tanggal_masuk_kandang(nama)
         umur_akhir = (max(harian) - tgl_masuk).days if tgl_masuk else None
-        std = d.standar_gram(umur_akhir)
+        std = d.standar_rentang(umur_akhir)
         hari_sama = set(harian) & set(telur.get(nama, {}))
         butir = sum(telur[nama][h] for h in hari_sama) if hari_sama else 0
         per_kandang.append({
@@ -243,8 +257,8 @@ def hitung_pakan_vaksin(session: Session, start: date, end: date, kandang: str |
             "rata_kg_per_hari": round(sum(harian.values()) / len(harian), 2),
             "feed_intake_gram_per_ekor_per_hari": intake,
             "umur_hari": umur_akhir,
-            "standar_gram": std,
-            "selisih_vs_standar_persen": round((intake - std) / std * 100, 1) if intake and std else None,
+            "standar_gram_rentang": list(std) if std else None,
+            "selisih_vs_standar_persen": selisih_persen(intake, *std) if intake and std else None,
             "gram_pakan_per_butir_telur": round(sum(harian[h] for h in hari_sama) * 1000 / butir, 1) if butir else None,
             "rincian_harian": rincian[-(31 if wanted else 3):],
         })
@@ -291,7 +305,7 @@ RUMUS = (
     "FI (gram/ekor/hari) = pakan (kg, Ayammkn.Jmlh + Jmlh1) x 1000 / populasi pada tanggal pakan. "
     "Populasi = PerubahanDataAyam.JmlhSkrg terbaru - (mati + sakit + jual dari Ayamklr yang tercatat "
     "setelah tanggal perubahan sampai sehari sebelum tanggal pakan). "
-    "FI jendela = total gram pakan / total ekor-hari. Standar = Standard.Makan1 + Makan2 menurut umur."
+    "FI jendela = total gram pakan / total ekor-hari. Standar = rentang Standard.Makan1 sampai Makan2 menurut umur (tidak dijumlahkan)."
 )
 
 
@@ -345,7 +359,8 @@ def hitung_pakan_vaksin_umur(
     pakan_id_tidak_cocok: set[str] = set()
     if jendela:
         awal = min(w[0] for w in jendela.values())
-        for r in baca_pakan_dewasa(session, awal, end):
+        semua_pakan = baca_pakan_dewasa(session, date(2000, 1, 1), end)
+        for r in (x for x in semua_pakan if x.Tgl >= awal):
             rid, tgl = _id_key(r.ID), r.Tgl
             if not rid or not tgl:
                 continue
@@ -357,13 +372,17 @@ def hitung_pakan_vaksin_umur(
                 # Hanya diagnostik: jangan paksa ID yang tidak cocok masuk ke kandang.
                 pakan_id_tidak_cocok.add(rid)
 
+    riwayat_pakan: dict[Any, list[date]] = defaultdict(list)
+    for r in (semua_pakan if jendela else []):
+        riwayat_pakan[_id_key(r.ID)].append(r.Tgl)
+
     hasil_pakan: list[dict[str, Any]] = []
     tanpa_pakan: list[str] = []
     for nama, daftar in sorted(aktif.items(), key=lambda kv: kv[0].casefold()):
         gram = ekor_hari = 0.0
         harian: dict[date, dict[str, float]] = defaultdict(lambda: {"kg": 0.0, "ekor": 0.0})
         hari_tanpa_populasi: set[date] = set()
-        std_list: list[float] = []
+        std_list: list[tuple[float, float]] = []
         ada_catatan_pakan = False
         for rid, masuk in daftar:
             for hari, kg in pakan_id.get(rid, {}).items():
@@ -376,7 +395,7 @@ def hitung_pakan_vaksin_umur(
                 ekor_hari += pop
                 harian[hari]["kg"] += kg
                 harian[hari]["ekor"] += pop
-                std = d.standar_gram((hari - masuk).days)
+                std = d.standar_rentang((hari - masuk).days)
                 if std:
                     std_list.append(std)
 
@@ -388,7 +407,21 @@ def hitung_pakan_vaksin_umur(
             for h, v in sorted(harian.items())
         ]
         fi = round(gram / ekor_hari, 1) if ekor_hari else None
-        std = round(sum(std_list) / len(std_list), 1) if std_list else None
+        std = tuple(round(sum(x[i] for x in std_list) / len(std_list), 1) for i in (0, 1)) if std_list else None
+        tercatat = sorted(t for rid, _ in daftar for t in riwayat_pakan.get(rid, []))
+        hari_perkiraan = sum(1 for rid, _ in daftar for h in harian if (rid, h) in d.perkiraan)
+        awal_jendela = min(jendela[rid][0] for rid, _ in daftar)
+        akhir_jendela = max(jendela[rid][1] for rid, _ in daftar)
+        if fi is not None:
+            alasan = "terhitung" + (" (populasi diperkirakan mundur)" if hari_perkiraan else "")
+        elif ada_catatan_pakan:
+            alasan = "pakan ada, tetapi catatan populasi (perubahandataayam) tidak ada"
+        elif not tercatat:
+            alasan = "tidak ada satu pun baris ayammkn untuk ID ayam kandang ini"
+        elif tercatat[0] > akhir_jendela:
+            alasan = f"pencatatan pakan baru mulai {tercatat[0].isoformat()}, sesudah umur itu lewat"
+        else:
+            alasan = f"tidak ada baris pakan pada {awal_jendela.isoformat()} s.d. {akhir_jendela.isoformat()}"
         masuk_awal = min(m for _, m in daftar)
         hasil_pakan.append({
             "kandang": nama,
@@ -397,6 +430,11 @@ def hitung_pakan_vaksin_umur(
                 "pakan_ada_populasi_tidak_tersedia" if ada_catatan_pakan else
                 "tidak_ada_baris_pakan_yang_cocok_dengan_id_ayam"
             ),
+            "alasan": alasan,
+            "id_ayam": [rid for rid, _ in daftar],
+            "pakan_tercatat_dari": tercatat[0].isoformat() if tercatat else None,
+            "pakan_tercatat_sampai": tercatat[-1].isoformat() if tercatat else None,
+            "hari_populasi_perkiraan": hari_perkiraan,
             "jumlah_kelompok_ayam": len(daftar),
             "jumlah_id_ayam_dengan_pakan": sum(1 for rid, _ in daftar if rid in pakan_id_cocok),
             "umur_hari_sekarang": (end - masuk_awal).days,
@@ -405,8 +443,8 @@ def hitung_pakan_vaksin_umur(
             "hari_pakan_tercatat": len(harian),
             "total_pakan_kg": round(sum(v["kg"] for v in harian.values()), 2),
             "feed_intake_gram_per_ekor_per_hari": fi,
-            "standar_gram": std,
-            "selisih_vs_standar_persen": round((fi - std) / std * 100, 1) if fi is not None and std else None,
+            "standar_gram_rentang": list(std) if std else None,
+            "selisih_vs_standar_persen": selisih_persen(fi, *std) if fi is not None and std else None,
             "hari_pakan_tanpa_data_populasi": len(hari_tanpa_populasi),
             "rincian_harian": rincian,
         })
@@ -539,7 +577,7 @@ def tambah_pakan_vaksin(
         analisa["catatan_penting"] = (
             "Pertanyaan ini tentang pakan (feed intake) dan/atau vaksin/obat pada UMUR tertentu. Jawab dari "
             "`pakan_dan_vaksin_umur`: urutkan kandang menurut feed_intake_gram_per_ekor_per_hari, sebut jendela umur "
-            "dan tanggalnya, bandingkan dengan standar_gram, dan sebut kandang yang belum mencapai umur itu cukup "
+            "dan tanggalnya, bandingkan dengan standar_gram_rentang, tampilkan SEMUA kandang di `feed_intake_per_kandang` dalam tabel (yang FI-nya kosong tulis `alasan`-nya apa adanya), dan sebut kandang yang belum mencapai umur itu cukup "
             "jumlahnya. Untuk vaksin/obat sebut jumlah dan nama pada jendela umur per kandang; bila kosong, "
             "tulis tidak ada catatan pada jendela itu (bukan berarti tidak diberikan) dan tampilkan "
             "`catatan_terakhir_sebelum_jendela`. Jangan beralih ke produksi telur dan jangan menyatakan data tidak tersedia."
