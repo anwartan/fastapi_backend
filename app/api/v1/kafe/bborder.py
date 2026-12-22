@@ -250,82 +250,47 @@ def pengecekaan(
     session: SessionDBKafe,
     current_user: dict = Depends(get_current_user)
 ):
-
     if req.category == "OB":
-
-        query = select(Belanja).where(
-            Belanja.ID == req.id,
-            Belanja.Jenis == req.jenis
-        )
-
+        Model, id_col = Belanja, Belanja.ID
     elif req.category == "OS":
-
-        query = select(Orderstock).where(
-            Orderstock.IDOrder == req.id,
-            Orderstock.Jenis == req.jenis
-        )
-
+        Model, id_col = Orderstock, Orderstock.IDOrder
     else:
-        raise HTTPException(
-            status_code=400,
-            detail="Category tidak valid"
-        )
+        raise HTTPException(status_code=400, detail="Category tidak valid")
 
-    data = session.exec(query).first()
-
-    header = session.exec(
-        select(Bborder).where(
-            Bborder.IDOrder == req.id
-        )
+    data = session.exec(
+        select(Model).where(id_col == req.id, Model.Jenis == req.jenis)
     ).first()
 
     if data is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Item tidak ditemukan"
-        )
+        raise HTTPException(status_code=404, detail="Item tidak ditemukan")
+
+    # dikunci supaya dua user yang menyimpan bersamaan tidak saling menimpa
+    header = session.exec(
+        select(Bborder).where(Bborder.IDOrder == req.id).with_for_update()
+    ).first()
 
     if header is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Header order tidak ditemukan"
-        )
+        raise HTTPException(status_code=404, detail="Header order tidak ditemukan")
+
+    session.refresh(data)
+    sudah_dicek = bool(data.Checked)
 
     data.Checked = 1
-
     session.add(data)
 
-    if req.category == "OB":
-
-        all_items = session.exec(
-            select(Belanja).where(
-                Belanja.ID == req.id
-            )
-        ).all()
-
-    else:
-
-        all_items = session.exec(
-            select(Orderstock).where(
-                Orderstock.IDOrder == req.id
-            )
-        ).all()
-
+    all_items = session.exec(select(Model).where(id_col == req.id)).all()
     total_item = len(all_items)
+    total_checked = sum(1 for item in all_items if bool(item.Checked))
+    semua_checked = total_item > 0 and total_checked == total_item
 
-    total_checked = sum(
-        1 for item in all_items
-        if bool(item.Checked)
-    )
-
-    semua_checked = (
-        total_item > 0
-        and total_checked == total_item
-    )
+    # item yang sama dikirim ulang tidak dijumlahkan dua kali
+    if not sudah_dicek:
+        if total_checked == 1:
+            header.Total = req.total  # item pertama: mulai dari awal
+        else:
+            header.Total = (header.Total or 0) + req.total
 
     header.Checked = semua_checked
-    header.Total = req.total
-
     session.add(header)
 
     session.commit()
