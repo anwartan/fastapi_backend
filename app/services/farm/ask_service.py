@@ -41,6 +41,7 @@ async def ask_farm_ai(session, question: str, days: int = 60):
         + json.dumps(context, ensure_ascii=False, default=str)
     )
 
+    session.commit()  # lepas koneksi DB selama menunggu model AI
     reply, usage, model = _provider_ask([
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": question.strip()},

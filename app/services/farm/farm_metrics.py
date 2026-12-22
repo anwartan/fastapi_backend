@@ -24,12 +24,12 @@ from sqlmodel import Session, select
 from app.model.farm.ayam import Ayam
 from app.model.farm.ayamklr import Ayamklr
 from app.model.farm.ayammini import Ayammini
-from app.model.farm.ayammkn import Ayammkn
 from app.model.farm.ayamvaksin import Ayamvaksin
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
 from app.model.farm.standart import Standart
 from app.model.farm.telurpro import Telurpro
+from app.services.farm.pakan_dewasa import baca_pakan_dewasa, diagnosa_pakan
 from app.services.farm.farm_query_engine import (
     _asks_current_state,
     _period_from_question,
@@ -180,8 +180,8 @@ def hitung_pakan_vaksin(session: Session, start: date, end: date, kandang: str |
     pilih = lambda h: not wanted or h.casefold() == wanted
 
     pakan: dict[str, dict[date, float]] = defaultdict(lambda: defaultdict(float))
-    for r in _rows(session, Ayammkn, _sql_date_filter(Ayammkn.Tgl, start, end)):
-        rid, tgl = int(_num(r.ID)), _to_date(r.Tgl)
+    for r in baca_pakan_dewasa(session, start, end):
+        rid, tgl = r.ID, r.Tgl
         if rid in d.house and tgl and pilih(d.house[rid]):
             pakan[d.house[rid]][tgl] += _num(r.Jmlh) + _num(r.Jmlh1)
 
@@ -302,8 +302,8 @@ def hitung_pakan_vaksin_umur(
     pakan_id: dict[int, dict[date, float]] = defaultdict(lambda: defaultdict(float))
     if jendela:
         awal = min(w[0] for w in jendela.values())
-        for r in _rows(session, Ayammkn, _sql_date_filter(Ayammkn.Tgl, awal, end)):
-            rid, tgl = int(_num(r.ID)), _to_date(r.Tgl)
+        for r in baca_pakan_dewasa(session, awal, end):
+            rid, tgl = r.ID, r.Tgl
             if rid in jendela and tgl and jendela[rid][0] <= tgl <= jendela[rid][1]:
                 pakan_id[rid][tgl] += _num(r.Jmlh) + _num(r.Jmlh1)
 
@@ -412,6 +412,20 @@ def hitung_pakan_vaksin_umur(
 
 
 # ----------------------------------------------------------- dipanggil router
+def _lampirkan_diagnosa(
+    session: Session, analisa: dict[str, Any], kunci: str, daftar: str, minta_pakan: bool,
+) -> None:
+    """Pakan ditanya tetapi hasilnya kosong: sertakan alasan yang bisa diperiksa."""
+    hasil = analisa.get(kunci) or {}
+    if not minta_pakan or hasil.get(daftar) or hasil.get("status") == "gagal":
+        return
+    try:
+        analisa["diagnosa_pakan"] = diagnosa_pakan(session)
+    except Exception as exc:
+        session.rollback()
+        analisa["diagnosa_pakan"] = {"error": str(exc)[:200]}
+
+
 def _umur_dari_riwayat(riwayat: list[dict[str, Any]] | None) -> int | None:
     """Pertanyaan lanjutan ('hitung manual...') tanpa umur: pakai umur dari pertanyaan pengguna sebelumnya."""
     for item in reversed(riwayat or []):
@@ -460,6 +474,7 @@ def tambah_pakan_vaksin(
             "tulis tidak ada catatan pada jendela itu (bukan berarti tidak diberikan) dan tampilkan "
             "`catatan_terakhir_sebelum_jendela`. Jangan beralih ke produksi telur dan jangan menyatakan data tidak tersedia."
         )
+        _lampirkan_diagnosa(session, analisa, "pakan_dan_vaksin_umur", "feed_intake_per_kandang", minta_pakan)
         return
 
     # ---- periode kalender
@@ -469,3 +484,4 @@ def tambah_pakan_vaksin(
     except Exception as exc:
         session.rollback()
         analisa["pakan_dan_vaksin"] = {"status": "gagal", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    _lampirkan_diagnosa(session, analisa, "pakan_dan_vaksin", "pakan_dewasa_per_kandang", minta_pakan)

@@ -12,7 +12,6 @@ from sqlalchemy import String, Float, and_, case, cast, func, or_, union_all
 from sqlmodel import Session, select
 
 from app.model.farm.ayam import Ayam
-from app.model.farm.ayammkn import Ayammkn
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.ayamklr import Ayamklr
 from app.model.farm.ayamvaksin import Ayamvaksin
@@ -25,6 +24,7 @@ from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
 from app.model.farm.standart import Standart
 from app.model.farm.standartpro import StandartPro
+from app.services.farm.pakan_dewasa import baca_pakan_dewasa
 from app.model.farm.telurpro import Telurpro
 from app.services.farm.farm_compare import build_house_comparison
 
@@ -478,6 +478,7 @@ def _build_today_vs_yesterday_summary(
     )
     pakan_rows = []
     for source_name, amount_fields, id_field in (
+        ("ayammkn", ("Jmlh", "Jmlh1"), "ID"),
         ("inpayamini", ("JmlhMkn", "Jmlh2"), "ID"),
         ("inpharanakayam", ("Makanan", "Jmlh2"), "ID"),
     ):
@@ -592,6 +593,7 @@ def _build_14day_trend_summary(
             daily[dt]["sakit"] += float(getattr(r, "sakit", 0) or 0)
             exit_days.add(dt)
     for source_name, amount_fields in (
+        ("ayammkn", ("Jmlh", "Jmlh1")),
         ("inpayamini", ("JmlhMkn", "Jmlh2")),
         ("inpharanakayam", ("Makanan", "Jmlh2")),
     ):
@@ -721,8 +723,7 @@ def _build_dataset(
             ("inpayamini", mini_feed_query.order_by(InpAyammini.Tgl.desc()).limit(MAX_ROWS + 1)),
             ("inpharanakayam", chick_feed_query.order_by(InpHarAnakAyam.Tgl.desc()).limit(MAX_ROWS + 1)),
             ("ketayammkn", note_query.order_by(KetAyamMkn.Tgl.desc()).limit(MAX_ROWS + 1)),
-            # Pakan ayam dewasa (kg) dan standar pakan menurut umur (gram).
-            ("ayammkn", select(Ayammkn.__table__).where(_sql_date_filter(Ayammkn.Tgl, query_start, end)).order_by(Ayammkn.Tgl.desc()).limit(MAX_ROWS + 1)),
+            # Standar pakan ayam dewasa menurut umur (gram).
             ("standart", select(Standart.__table__).order_by(Standart.Day1.asc()).limit(200)),
         ]
 
@@ -743,13 +744,23 @@ def _build_dataset(
             if name in {
                 "ayamklr", "ayamvaksin", "telurpro",
                 "inpayamini", "inpharanakayam",
-                "ketayammkn", "ayammkn",
+                "ketayammkn",
             }:
                 rows = [row for row in rows if _in_period(row.Tgl, start, end)]
 
         data[name] = rows
         state["rows_in_period"] = len(rows)
         status[name] = state
+
+    # Pakan ayam dewasa: ayammkn.Tgl bertipe INT, dibaca lewat pembaca khusus.
+    if "pakan" in domains:
+        try:
+            ids = session.execute(house_ayam_ids).scalars().all() if selected_kandang else None
+            data["ayammkn"] = baca_pakan_dewasa(session, query_start, end, ids)
+            status["ayammkn"] = {"status": "ok", "rows_in_period": len(data["ayammkn"])}
+        except Exception as exc:
+            session.rollback()
+            status["ayammkn"] = {"status": "error", "rows": 0, "message": str(exc)[:300]}
 
     return data, status
 
@@ -876,7 +887,10 @@ def _compose_context(
             "umur_ayam_hari": age_days,
         })
 
-    # Tidak ada tabel konsumsi pakan ayam dewasa pada allowlist Farm; jangan mengarang angkanya.
+    adult_feed = [
+        {"ID_ayam": x.ID, "Tgl": x.Tgl.isoformat(), "kg": round(x.Jmlh + x.Jmlh1, 2)}
+        for x in data.get("ayammkn", []) if x.ID in ayam_ids
+    ]
 
     house_ages = []
     for ayam in data["ayam"]:
@@ -921,6 +935,7 @@ def _compose_context(
         "vaksin": vaccine_context_rows,
         "pakan_ayammini": [_row_dict(x, ("ID", "Tgl", "JmlhMkn", "JmlhKlr", "Ket", "JmlhJual", "Makanan2", "Jmlh2")) for x in feed_mini],
         "pakan_anak_ayam": [_row_dict(x, ("ID", "Tgl", "Mati", "Jenis2", "Ket", "Makanan", "Jmlh2")) for x in feed_chick],
+        "pakan_ayam_dewasa": adult_feed,
         "catatan_jenis_pakan": [_row_dict(x, ("ID_ayam", "Tgl", "Jenis")) for x in food_notes],
         "standar_pakan_internal": [_row_dict(x, ("Day1", "Day2", "Pro1")) for x in food_standard_rows],
         "benchmark_eksternal_isa_brown": ISA_BROWN_FEED_BENCHMARK,
@@ -937,14 +952,14 @@ def _compose_context(
             "Telurpro.ID = Ayam.ID; Telurpro.Jmlh dalam butir dan Telurpro.Persen adalah persen database.",
             "Ayamvaksin.ID_Kcl = Mskanakayam.ID; Ayamvaksin.ID_Mini = Ayammini.ID; Ayamvaksin.ID_Bsr = Ayam.ID. Catatan hanya dipetakan jika gabungan tiga jalur ID menunjuk tepat satu kandang.",
             "Ayamklr.ID = Ayam.ID; mati, sakit, jual dibaca terpisah.",
-            "Pakan yang tersedia berasal dari InpAyamini dan InpHarAnakAyam dalam kg; KetAyamMkn adalah catatan jenis pakan.",
+            "Pakan ayam dewasa dari Ayammkn (ID = Ayam.ID; Jmlh + Jmlh1, kg). Pakan ayam mini/anak dari InpAyamini dan InpHarAnakAyam (kg). KetAyamMkn hanya jenis pakan.",
             "StandartPro.Day1-Day2 adalah rentang umur hari; Pro1 adalah standar pakan gram/ekor/hari. Pro2 tidak digunakan.",
             "KetAyamMkn.ID_ayam = Ayam.ID; Tgl tanggal makan dan Jenis (int) kode jenis pakan.",
         ],
         "scope_tabel": [
             "Telurpro", "Ayamvaksin", "Ayamklr", "Ayam", "Ayammini",
             "InpAyamini", "InpHarAnakAyam", "Mskanakayam", "StandartPro",
-            "KetAyamMkn", "Harga", "Datakandang", "PerubahanDataAyam",
+            "KetAyamMkn", "Ayammkn", "Standard", "Harga", "Datakandang", "PerubahanDataAyam",
         ],
     }
 
@@ -967,7 +982,7 @@ def _build_period_summary(data: dict[str, list[Any]], selected: dict[str, Any] |
             "produksi_telur_butir": 0.0, "catatan_produksi": 0.0,
             "mati_ekor": 0.0, "sakit_ekor": 0.0, "jual_ekor": 0.0,
             "pakan_ayammini_utama_kg": 0.0, "pakan_ayammini_kedua_kg": 0.0,
-            "pakan_anak_ayam_kg": 0.0, "catatan_vaksin": 0.0, "catatan_obat": 0.0,
+            "pakan_anak_ayam_kg": 0.0, "pakan_ayam_dewasa_kg": 0.0, "catatan_vaksin": 0.0, "catatan_obat": 0.0,
         })
 
     for row in data.get("telurpro", []):
@@ -982,6 +997,11 @@ def _build_period_summary(data: dict[str, list[Any]], selected: dict[str, Any] |
         if item is not None:
             for field in ("mati", "sakit", "jual"):
                 item[f"{field}_ekor"] += float(getattr(row, field, 0) or 0)
+    for row in data.get("ayammkn", []):
+        if str(row.ID) not in selected_ids: continue
+        item = bucket(row.Tgl)
+        if item is not None:
+            item["pakan_ayam_dewasa_kg"] += row.Jmlh + row.Jmlh1
     for row in data.get("inpayamini", []):
         if str(getattr(row, "ID", "")) not in selected_mini_ids: continue
         item = bucket(getattr(row, "Tgl", None))
@@ -1345,6 +1365,16 @@ def _build_monthly_sql_summary(
         run("monthly_vaksin_obat", vaccine, ("jumlah_catatan_vaksin", "jumlah_catatan_obat", "catatan_vaksin_obat"))
 
     if "pakan" in selected_domains:
+        try:
+            ids = session.execute(ayam_ids).scalars().all() if selected_kandang else None
+            for row in baca_pakan_dewasa(session, start, end, ids):
+                month = row.Tgl.strftime("%Y-%m")
+                item = month_rows.setdefault(month, {"bulan": month})
+                item["pakan_ayam_dewasa_kg"] = round(item.get("pakan_ayam_dewasa_kg", 0) + row.Jmlh + row.Jmlh1, 3)
+            status["monthly_pakan_ayam_dewasa"] = {"status": "ok"}
+        except Exception as exc:
+            session.rollback()
+            status["monthly_pakan_ayam_dewasa"] = {"status": "error", "message": str(exc)[:300]}
         mini_ids = select(Ayammini.ID)
         batch_ids = select(Mskanakayam.ID).join(Ayammini, Ayammini.ID_kcl == Mskanakayam.ID)
         if selected_kandang:
@@ -1724,4 +1754,4 @@ def build_question_context(
                 "Pisahkan fakta database, perhitungan, indikasi, hipotesis, dan rekomendasi."
             ),
         },
-    }
+    }   

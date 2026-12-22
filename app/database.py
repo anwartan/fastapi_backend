@@ -18,9 +18,28 @@ mysql_url_kafe_login = f"mysql+pymysql://{mysql_user}:{mysql_password}@{mysql_ho
 # engine_db = create_engine(mysql_url , echo=True, pool_pre_ping=True, pool_recycle=3600,max_overflow=1000)
 # engine_db_kafe = create_engine(mysql_url_kafe, echo=True, pool_pre_ping=True, pool_recycle=3600,max_overflow=1000)
 # engine_db_kafe_login = create_engine(mysql_url_kafe_login, echo=True, pool_pre_ping=True, pool_recycle=3600,max_overflow=1000)
-engine_db = create_engine(mysql_url , echo=True, pool_pre_ping=True, pool_recycle=3600)
-engine_db_kafe = create_engine(mysql_url_kafe, echo=True, pool_pre_ping=True, pool_recycle=3600)
-engine_db_kafe_login = create_engine(mysql_url_kafe_login, echo=True, pool_pre_ping=True, pool_recycle=3600)
+
+
+def _buat_engine(url: str):
+    return create_engine(
+        url,
+        echo=os.getenv("SQL_ECHO", "false").lower() == "true",
+        pool_pre_ping=True,   # cek koneksi sebelum dipakai
+        pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "280")),  # buang koneksi tua sebelum diputus server
+        pool_use_lifo=True,
+        connect_args={
+            "connect_timeout": 10,
+            "read_timeout": 120,
+            "write_timeout": 120,
+            # minta server tidak memutus koneksi yang diam sebentar
+            "init_command": "SET SESSION wait_timeout=600",
+        },
+    )
+
+
+engine_db = _buat_engine(mysql_url)
+engine_db_kafe = _buat_engine(mysql_url_kafe)
+engine_db_kafe_login = _buat_engine(mysql_url_kafe_login)
 def get_session():
     session = Session(engine_db)
     try:

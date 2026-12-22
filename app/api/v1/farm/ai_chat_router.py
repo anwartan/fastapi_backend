@@ -355,6 +355,7 @@ def chat(
         "naik", "turun", "banding", "tren", "rata-rata", "anjlok", "menurun", "meningkat",
     )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
     if not query_plan.get("use_database") and farm_operational_hint:
+        session.commit()  # lepas koneksi DB selama menunggu model AI
         query_plan = plan_farm_query(request.message, allow_model=True)
         if query_plan.get("use_database") and query_plan.get("domains"):
             try:
@@ -563,6 +564,10 @@ def chat(
         token_method,
         hard_input_tokens,
     )
+
+    # Query pakan di atas membuka transaksi lagi. Lepas koneksinya sebelum menunggu AI,
+    # supaya server MySQL tidak memutusnya ("MySQL server has gone away").
+    session.commit()
 
     try:
         model_tier = pick_tier_for_question(
@@ -963,6 +968,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     except Exception:
         session.rollback()
         notes = []
+    session.commit()  # lepas koneksi DB selama menunggu model AI
     ai_status = analysis_meta.get("ai_scan_status") or add_ai_explanations(warnings, notes)
 
     row = FarmAIManualScan(
