@@ -288,24 +288,43 @@ def hitung_pakan_vaksin_umur(
 
     aktif: dict[str, list[tuple[int, date]]] = {}
     belum_cukup_umur: list[str] = []
+    kelompok_belum_cukup: dict[str, int] = {}
     for nama, daftar in ids.items():
-        if (end - min(m for _, m in daftar)).days < dari:
-            belum_cukup_umur.append(nama)
+        # Kelayakan harus diperiksa per kelompok/ID, bukan hanya memakai umur
+        # kelompok paling tua di kandang. Ini mencegah kelompok baru ikut dihitung
+        # pada tanggal umur yang belum pernah dicapainya.
+        layak = [(rid, masuk) for rid, masuk in daftar if (end - masuk).days >= dari]
+        belum = len(daftar) - len(layak)
+        if belum:
+            kelompok_belum_cukup[nama] = belum
+        if layak:
+            aktif[nama] = layak
         else:
-            aktif[nama] = daftar
+            belum_cukup_umur.append(nama)
 
     # ---- pakan: satu query, lalu disaring per Ayam.ID menurut jendela umurnya
     jendela: dict[int, tuple[date, date]] = {}
     for nama, daftar in aktif.items():
         for rid, masuk in daftar:
-            jendela[rid] = (masuk + timedelta(days=dari), min(masuk + timedelta(days=sampai), end))
+            awal_jendela = masuk + timedelta(days=dari)
+            akhir_jendela = min(masuk + timedelta(days=sampai), end)
+            if awal_jendela <= akhir_jendela:
+                jendela[rid] = (awal_jendela, akhir_jendela)
     pakan_id: dict[int, dict[date, float]] = defaultdict(lambda: defaultdict(float))
+    jumlah_baris_pakan_dibaca = 0
+    jumlah_baris_pakan_cocok_jendela = 0
+    jumlah_baris_pakan_id_tidak_dikenal = 0
     if jendela:
         awal = min(w[0] for w in jendela.values())
-        for r in baca_pakan_dewasa(session, awal, end):
+        feed_rows = baca_pakan_dewasa(session, awal, end)
+        jumlah_baris_pakan_dibaca = len(feed_rows)
+        for r in feed_rows:
             rid, tgl = r.ID, r.Tgl
             if rid in jendela and tgl and jendela[rid][0] <= tgl <= jendela[rid][1]:
                 pakan_id[rid][tgl] += _num(r.Jmlh) + _num(r.Jmlh1)
+                jumlah_baris_pakan_cocok_jendela += 1
+            elif rid not in d.house:
+                jumlah_baris_pakan_id_tidak_dikenal += 1
 
     hasil_pakan: list[dict[str, Any]] = []
     tanpa_pakan: list[str] = []
@@ -329,6 +348,21 @@ def hitung_pakan_vaksin_umur(
                     std_list.append(std)
         if not harian and not hari_tanpa_populasi:
             tanpa_pakan.append(nama)
+            masuk_awal = min(m for _, m in daftar)
+            hasil_pakan.append({
+                "kandang": nama,
+                "umur_hari_sekarang": (end - masuk_awal).days,
+                "jendela_tanggal": f"{(masuk_awal + timedelta(days=dari)).isoformat()} s.d. "
+                                   f"{(masuk_awal + timedelta(days=sampai)).isoformat()}",
+                "hari_pakan_tercatat": 0,
+                "total_pakan_kg": None,
+                "feed_intake_gram_per_ekor_per_hari": None,
+                "standar_gram": None,
+                "selisih_vs_standar_persen": None,
+                "hari_pakan_tanpa_data_populasi": 0,
+                "rincian_harian": [],
+                "status": "tidak_ada_catatan_pakan_pada_jendela_umur",
+            })
             continue
         rincian = [{"tanggal": h.isoformat(), "kg": round(v["kg"], 2), "ekor": int(v["ekor"]),
                     "gram_per_ekor": round(v["kg"] * 1000 / v["ekor"], 1)} for h, v in sorted(harian.items())]
@@ -348,6 +382,30 @@ def hitung_pakan_vaksin_umur(
             "hari_pakan_tanpa_data_populasi": len(hari_tanpa_populasi),
             "rincian_harian": rincian,
         })
+    sudah_ada = {str(x.get("kandang", "")).casefold() for x in hasil_pakan}
+    for nama in sorted(set(d.house.values()), key=str.casefold):
+        if nama.casefold() in sudah_ada:
+            continue
+        if nama in belum_cukup_umur:
+            status_nama = "belum_mencapai_umur_target"
+        elif nama in kandang_tanpa_masuk:
+            status_nama = "tanggal_masuk_tidak_tersedia"
+        else:
+            status_nama = "tidak_ada_kelompok_terpetakan"
+        hasil_pakan.append({
+            "kandang": nama,
+            "umur_hari_sekarang": None,
+            "jendela_tanggal": None,
+            "hari_pakan_tercatat": 0,
+            "total_pakan_kg": None,
+            "feed_intake_gram_per_ekor_per_hari": None,
+            "standar_gram": None,
+            "selisih_vs_standar_persen": None,
+            "hari_pakan_tanpa_data_populasi": 0,
+            "rincian_harian": [],
+            "status": status_nama,
+        })
+
     hasil_pakan.sort(key=lambda x: (x["feed_intake_gram_per_ekor_per_hari"] is None,
                                     -(x["feed_intake_gram_per_ekor_per_hari"] or 0)))
 
@@ -402,8 +460,17 @@ def hitung_pakan_vaksin_umur(
                      "tanpa batas kalender. Kandang yang belum mencapai umur itu dilewati."),
         "jumlah_kandang_dihitung": len(aktif),
         "kandang_belum_mencapai_umur_dilewati": sorted(belum_cukup_umur, key=str.casefold),
+        "kelompok_belum_mencapai_umur_per_kandang": kelompok_belum_cukup,
         "kandang_tanpa_tanggal_masuk": kandang_tanpa_masuk,
         "kandang_tanpa_catatan_pakan_pada_jendela": tanpa_pakan,
+        "diagnostik_pemetaan_pakan": {
+            "jumlah_id_ayam_terdaftar": len(d.house),
+            "jumlah_id_ayam_dengan_tanggal_masuk": len(d.masuk),
+            "jumlah_id_ayam_mencapai_umur_target": len(jendela),
+            "jumlah_baris_pakan_dibaca": jumlah_baris_pakan_dibaca,
+            "jumlah_baris_pakan_cocok_jendela_umur": jumlah_baris_pakan_cocok_jendela,
+            "jumlah_baris_pakan_dengan_id_tidak_dikenal": jumlah_baris_pakan_id_tidak_dikenal,
+        },
         "feed_intake_per_kandang": hasil_pakan,
         "vaksin_obat_per_kandang": hasil_vaksin,
         "catatan_vaksin_obat_tidak_terpetakan_pada_jendela": tak_terpetakan[:10],

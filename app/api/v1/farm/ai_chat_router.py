@@ -80,6 +80,61 @@ def _user_key(user: dict) -> str:
     return str(user.get("Username") or user.get("IDMember") or user.get("User") or "")
 
 
+def _farm_topic_signature(text: str) -> tuple[set[str], int | None, str | None]:
+    q = re.sub(r"\s+", " ", str(text or "").lower())
+    topics = set()
+    topic_terms = {
+        "pakan": ("pakan", "makan", "feed", "feed intake", "konsumsi"),
+        "produksi": ("telur", "produksi", "persen", "butir", "papan", "ikat"),
+        "populasi": ("populasi", "jumlah ayam", "ayam keluar", "mati", "kematian", "sakit", "jual"),
+        "vaksin": ("vaksin", "obat", "pengobatan"),
+        "harga": ("harga", "rupiah", "biaya"),
+        "kandang": ("kandang",),
+    }
+    for topic, terms in topic_terms.items():
+        if any(term in q for term in terms):
+            topics.add(topic)
+    age = None
+    match = re.search(r"(?:umur|usia|pada|saat|ketika)?\s*(\d{1,3})\s*(minggu|mgg|hari)\b", q)
+    if match:
+        age = int(match.group(1)) * (7 if match.group(2) in {"minggu", "mgg"} else 1)
+    house_match = re.search(
+        r"\bkandang\s+(?!pada\b|ini\b|itu\b|tersebut\b|ayam\b|yang\b|lain\b|semua\b|setiap\b|tiap\b|per\b)([a-z0-9-]+)",
+        q,
+    )
+    house = house_match.group(1) if house_match else None
+    return topics, age, house
+
+
+def _filter_unrelated_history(history: list[dict[str, str]], question: str) -> list[dict[str, str]]:
+    """Jangan teruskan riwayat yang jelas membahas topik/umur/kandang berbeda."""
+    if not history:
+        return history
+    current_topics, current_age, current_house = _farm_topic_signature(question)
+    latest_user = next((item.get("content", "") for item in reversed(history) if item.get("role") == "user"), "")
+    if not latest_user:
+        return history
+    previous_topics, previous_age, previous_house = _farm_topic_signature(latest_user)
+    if current_age is not None and previous_age is not None and current_age != previous_age:
+        return []
+    if current_house and previous_house and current_house != previous_house:
+        return []
+    if current_topics and previous_topics and not (current_topics & previous_topics):
+        return []
+    # Pertanyaan baru yang tidak menyebut domain Farm dan bukan bentuk follow-up
+    # tidak boleh mewarisi konteks operasional dari pesan sebelumnya.
+    q_lower = question.lower().strip()
+    short_followups = {"itu?", "bagaimana?", "kenapa?", "mengapa?", "hasilnya?", "lanjut", "lanjutkan"}
+    followup_starts = (
+        "hitungkan juga", "buat tabel", "bandingkan", "jelaskan", "lebih detail",
+        "tambahkan", "yang mana", "hasilnya", "lanjutkan",
+    )
+    is_followup = q_lower in short_followups or q_lower.startswith(followup_starts)
+    if previous_topics and not current_topics and not is_followup and len(question.split()) >= 4:
+        return []
+    return history
+
+
 def _is_admin(user: dict) -> bool:
     return (
         str(user.get("User") or "").strip().lower() == "admin"
@@ -303,6 +358,9 @@ def chat(
         "notes": notes,
         "history": history_payload,
     }
+    # History hanya dibawa bila topik, umur, dan kandang masih relevan.
+    history_payload = _filter_unrelated_history(history_payload, request.message)
+
     should_research_externally = needs_external_research(request.message)
     research_reserve = 6500 if should_research_externally else 300
     planner_reserve = 2500 if local_query_plan.get("use_database") else (
