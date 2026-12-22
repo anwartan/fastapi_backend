@@ -261,18 +261,18 @@ def format_answer(data: dict[str, Any]) -> str:
         "|---|---|---|---|---|---|",
     ]
     for r in rows:
-        tanda = " †" if r["sumber_populasi"] else ""
+        tanda = " (p)" if r["sumber_populasi"] else ""
         aktual = "belum input" if r["aktual"] is None else _fmt(r["aktual"])
         out.append(
             f"| {r['kandang']} | {r['umur_minggu']} / {r['umur_hari']} | {_fmt(r['populasi'])}{tanda} "
             f"| {_desimal(r['persen'])}% | {_fmt(r['butir_standar'])} | {aktual} |")
-    out += ["", "Rumus: butir = ekor × Persen (datapebanding)."]
+    out += ["", "Rumus: butir = ekor x Persen (datapebanding)."]
 
     eggs = [r for r in rows if r["egg_per_ekor"] is not None]
     if eggs:
         jenis = "kumulatif sampai umur tersebut" if data["egg_kumulatif"] else "sesuai kolom Egg"
         out += ["", f"**Telur menurut kolom Egg** ({jenis}):",
-                "", "| Kandang | Egg/ekor | Ekor × Egg |", "|---|---|---|"]
+                "", "| Kandang | Egg/ekor | Ekor x Egg |", "|---|---|---|"]
         out += [f"| {r['kandang']} | {_desimal(r['egg_per_ekor'])} | {_fmt(r['egg_x_populasi'])} |" for r in eggs]
         out.append(f"| **Total** | | **{_fmt(sum(r['egg_x_populasi'] for r in eggs))}** |")
 
@@ -292,10 +292,10 @@ def format_answer(data: dict[str, Any]) -> str:
         else:
             out += ["", f"Semua kandang yang sudah input ({len(dicek)}) sesuai standar."]
 
-    notes = [f"† Kandang {r['kandang']}: ekor {r['sumber_populasi']}." for r in rows if r["sumber_populasi"]]
+    notes = [f"(p) Kandang {r['kandang']}: ekor {r['sumber_populasi']}." for r in rows if r["sumber_populasi"]]
     notes += [f"Kandang {r['kandang']}: {r['catatan']}." for r in rows if r["catatan"]]
     if notes:
-        out += [""] + [f"- {n.lstrip("† ")}" for n in notes]
+        out += [""] + [f"- {n.removeprefix('(p) ')}" for n in notes]
     if data["kurang"]:
         out += ["", "**Belum masuk total**, mohon beri tahu saya:"]
         out += [f"- Kandang {k['kandang']}: {k['data']}" for k in data["kurang"]]
