@@ -52,12 +52,12 @@ def compact_farm_context(context: dict[str, Any], max_chars: int = 180_000) -> d
     priority = {"umur_semua_kandang", "benchmark_eksternal_isa_brown"}
     for key, value in list(data.items()):
         if isinstance(value, list) and key not in priority:
-            data[key] = value[:12]
+            data[key] = value[:200]
     compact["data"] = data
     text_to_sql = compact.get("text_to_sql")
     if isinstance(text_to_sql, dict) and isinstance(text_to_sql.get("rows"), list):
         text_to_sql = dict(text_to_sql)
-        text_to_sql["rows"] = text_to_sql["rows"][:60]
+        text_to_sql["rows"] = text_to_sql["rows"][:300]
         compact["text_to_sql"] = text_to_sql
 
     def size() -> int:
@@ -66,7 +66,7 @@ def compact_farm_context(context: dict[str, Any], max_chars: int = 180_000) -> d
     if size() > max_chars:
         for key, value in list(data.items()):
             if isinstance(value, list) and key not in priority:
-                data[key] = value[:4]
+                data[key] = value[:40]
         compact["data"] = data
 
     if size() > max_chars:

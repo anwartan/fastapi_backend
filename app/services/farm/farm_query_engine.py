@@ -796,7 +796,8 @@ def _compose_context(
         candidates: set[str] = set()
         direct = ayam_by_id.get(int(row.ID_Bsr)) if getattr(row, "ID_Bsr", None) is not None else None
         if direct and getattr(direct, "Kandang", None):
-            candidates.add(str(direct.Kandang).strip())
+            # ID_Bsr menunjuk langsung satu Ayam.ID: paling pasti, jalur batch/mini tidak membuatnya ambigu.
+            return {str(direct.Kandang).strip()}
         if getattr(row, "ID_Mini", None) is not None:
             candidates.update(house_by_mini.get(str(row.ID_Mini), set()))
         if getattr(row, "ID_Kcl", None) is not None:
@@ -1007,7 +1008,8 @@ def _build_period_summary(data: dict[str, list[Any]], selected: dict[str, Any] |
         candidates: set[str] = set()
         direct = ayam_by_id.get(str(row.ID_Bsr)) if getattr(row, "ID_Bsr", None) is not None else None
         if direct and getattr(direct, "Kandang", None):
-            candidates.add(str(direct.Kandang).strip())
+            # ID_Bsr menunjuk langsung satu Ayam.ID: paling pasti, jalur batch/mini tidak membuatnya ambigu.
+            return {str(direct.Kandang).strip()}
         if getattr(row, "ID_Mini", None) is not None:
             candidates.update(house_by_mini.get(str(row.ID_Mini), set()))
         if getattr(row, "ID_Kcl", None) is not None:
@@ -1723,4 +1725,3 @@ def build_question_context(
             ),
         },
     }
-

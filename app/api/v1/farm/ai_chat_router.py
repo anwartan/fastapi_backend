@@ -19,6 +19,7 @@ from app.model.farm.ai_memory import (
 )
 from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question
 from app.services.farm.farm_analytics import build_precomputed_analytics
+from app.services.farm.farm_metrics import tambah_pakan_vaksin
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
@@ -470,6 +471,7 @@ def chat(
 
     # Hitung metrik pasti di Python SEBELUM dikirim ke LLM
     analisa_terhitung = build_precomputed_analytics(farm_context)
+    tambah_pakan_vaksin(session, request.message, farm_context, analisa_terhitung, history_payload)
     # Sudah dibawa di analisa_terhitung; jangan kirim dua kali ke model.
     farm_context.pop("analisa_perbandingan_kandang", None)
     farm_context.pop("perbandingan_umur_sama", None)
@@ -496,7 +498,7 @@ def chat(
     }
     dynamic_user_prompt = (
         "Jawab pertanyaan pengguna berdasarkan data dan referensi yang tersedia. "
-        "WAJIB gunakan angka pasti dari `analisa_terhitung` tanpa menghitung ulang dari baris mentah. "
+        "Utamakan angka dari `analisa_terhitung` (pakan dan vaksin/obat per periode ada di `pakan_dan_vaksin`; pada umur tertentu, mis. 30 minggu, ada di `pakan_dan_vaksin_umur`). Jika angka yang diminta belum ada, HITUNG sendiri dari data yang tersedia dan tunjukkan rumusnya; jangan menolak. "
         "Pilih format yang paling membantu; jangan tampilkan data mentah.\n\n"
         + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
     )

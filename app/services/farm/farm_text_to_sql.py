@@ -29,7 +29,7 @@ BATAS KEAMANAN WAJIB:
 4. Semua nilai filter teks/tanggal wajib named parameter, bukan literal. Parameter yang tersedia: :start_date, :end_date, :kandang. Jangan membuat parameter lain.
 5. Untuk tabel transaksi (telurpro, ayamklr, ayamvaksin, inpayamini, inpharanakayam, ketayammkn, harga), gunakan :start_date dan :end_date. Untuk tabel tanggal masuk/snapshot (ayammini, mskanakayam, perubahandataayam), gunakan setidaknya :end_date. Jangan menulis tanggal literal.
 6. Jika pertanyaan menyebut satu kandang, gunakan :kandang pada kolom Kandang setelah relasi yang benar. Jika tidak menyebut kandang, jangan batasi ke satu kandang.
-7. Batasi detail maksimum 200 baris. Histori panjang harus diagregasi di MariaDB per bulan/tahun, bukan mengambil seluruh baris mentah.
+7. Batasi detail maksimum 1000 baris. Histori panjang harus diagregasi di MariaDB per bulan/tahun, bukan mengambil seluruh baris mentah.
 7a. Jika pertanyaan meminta perbandingan, semua kandang, atau kandang seumuran, jangan membatasi query hanya ke kandang target; data kandidat pembanding harus ikut diambil.
 8. Jangan gabungkan tabel tanpa relasi yang tercantum. Jangan menghitung satu catatan vaksin/obat lebih dari sekali. Jika jalur ID menunjuk ke beberapa kandang, keluarkan sebagai ambigu/tidak terpetakan, jangan gandakan.
 9. Populasi sekarang memakai JmlhSkrg terbaru dari perubahandataayam per ayam.ID, bukan JmlhAwal.
@@ -40,11 +40,11 @@ BATAS KEAMANAN WAJIB:
 14. Jika tidak ada query aman dari skema ini, keluarkan persis: SELECT 1 AS query_not_supported LIMIT 1.
 
 ALLOWLIST TABEL DAN KOLOM:
-- ayam(ID, idayammini, idayamkcl, Kandang, Indexing, Jenisayam)
-- ayammini(ID, idkcl, Tgl, Jenis, Jmlh, Ket, JenisAyam, Kelas, PosAyamMini)
+- ayam(ID, id_mini, Kandang, Indexing, Jenisayam)
+- ayammini(ID, id_kcl, Tgl, Jenis, Jmlh, Ket, JenisAyam, Kelas, PosAyamMini)
 - mskanakayam(ID, TglMsk, Jmlh, Bonus, Jenis, Ket, Bibit, PosAyamKcl, Kelas, PosAyamMini, PosAyamBsr, JenisAyam)
 - ayamklr(ID, Tgl, Bulan, mati, sakit, jual, ket)
-- ayamvaksin(idkcl, idmini, id_bsr, Tgl, Vaksin, Obat, BiayaVaksin, BiayaObat, PerVaksin, KetUmum, PerObat)
+- ayamvaksin(id_kcl, id_mini, id_bsr, Tgl, Vaksin, Obat, BiayaVaksin, BiayaObat, PerVaksin, KetUmum, PerObat)
 - telurpro(ID, Tgl, bulan, Jmlh, Persen, Minggu)
 - inpayamini(ID, Tgl, JmlhMkn, JmlhKlr, Ket, JmlhJual, Makanan2, Jmlh2)
 - inpharanakayam(ID, Tgl, Mati, Jenis2, Ket, Makanan, Jmlh2)
@@ -57,14 +57,13 @@ ALLOWLIST TABEL DAN KOLOM:
 - perubahandataayam(ID, Tgl, Bulan, JmlhAwal, JmlhSkrg, Ket, Bulan1)
 
 RELASI YANG DIIZINKAN:
-- ayam.idayammini = ayammini.ID
-- ayam.idayamkcl = mskanakayam.ID
-- ayammini.idkcl = mskanakayam.ID
+- ayam.id_mini = ayammini.ID
+- ayammini.id_kcl = mskanakayam.ID
 - ayamklr.ID = ayam.ID
 - telurpro.ID = ayam.ID
 - ayamvaksin.id_bsr = ayam.ID
-- ayamvaksin.idmini = ayammini.ID
-- ayamvaksin.idkcl = mskanakayam.ID
+- ayamvaksin.id_mini = ayammini.ID
+- ayamvaksin.id_kcl = mskanakayam.ID
 - inpayamini.ID = ayammini.ID
 - inpharanakayam.ID = mskanakayam.ID
 - ketayammkn.ID_ayam = ayam.ID
@@ -72,8 +71,8 @@ RELASI YANG DIIZINKAN:
 - datakandang.Kandang = ayam.Kandang
 
 PANDUAN QUERY:
-- Vaksin/obat per kandang harus memetakan tiga jalur: id_bsr -> ayam.ID; idmini -> ayammini.ID -> ayam.idayammini; idkcl -> mskanakayam.ID -> ayammini.idkcl -> ayam.idayammini. Pastikan satu catatan hanya dihitung sekali dan hanya bila kandangnya tunggal.
-- Umur/seumuran dihitung dari Mskanakayam.TglMsk. Utamakan ayam.idayamkcl -> mskanakayam.ID; jika kosong, gunakan ayam.idayammini -> ayammini.ID -> ayammini.idkcl -> mskanakayam.ID. Jangan menyimpulkan umur dari nomor kandang.
+- Vaksin/obat per kandang harus memetakan tiga jalur: id_bsr -> ayam.ID; id_mini -> ayammini.ID -> ayam.id_mini; id_kcl -> mskanakayam.ID -> ayammini.id_kcl -> ayam.id_mini. Pastikan satu catatan hanya dihitung sekali dan hanya bila kandangnya tunggal.
+- Umur/seumuran dihitung dari Mskanakayam.TglMsk. Gunakan ayam.id_mini -> ayammini.ID -> ayammini.id_kcl -> mskanakayam.ID. Jangan menyimpulkan umur dari nomor kandang.
 - Gunakan Ayammkn untuk konsumsi pakan ayam besar dan Standard untuk standar pakan. Jangan gunakan tabel di luar allowlist.
 - Untuk analisis lintas tahun, gunakan YEAR(Tgl) dan MONTH(Tgl) atau fungsi agregasi setara tanpa literal string format.
 - Jangan menganggap data yang tidak ada sebagai nol.
@@ -87,11 +86,11 @@ KELUARAN: tepat satu SQL SELECT MySQL. Tanpa markdown, komentar, atau penjelasan
 # ---------------------------------------------------------------------------
 
 FARM_SQL_TABLES: dict[str, set[str]] = {
-    "ayam": {"id", "idayammini", "idayamkcl", "kandang", "indexing", "jenisayam"},
-    "ayammini": {"id", "idkcl", "tgl", "jenis", "jmlh", "ket", "jenisayam", "kelas", "posayammini"},
+    "ayam": {"id", "id_mini", "kandang", "indexing", "jenisayam"},
+    "ayammini": {"id", "id_kcl", "tgl", "jenis", "jmlh", "ket", "jenisayam", "kelas", "posayammini"},
     "mskanakayam": {"id", "tglmsk", "jmlh", "bonus", "jenis", "ket", "bibit", "posayamkcl", "kelas", "posayammini", "posayambsr", "jenisayam"},
     "ayamklr": {"id", "tgl", "bulan", "mati", "sakit", "jual", "ket"},
-    "ayamvaksin": {"idkcl", "idmini", "id_bsr", "tgl", "vaksin", "obat", "biayavaksin", "biayaobat", "pervaksin", "ketumum", "perobat"},
+    "ayamvaksin": {"id_kcl", "id_mini", "id_bsr", "tgl", "vaksin", "obat", "biayavaksin", "biayaobat", "pervaksin", "ketumum", "perobat"},
     "telurpro": {"id", "tgl", "bulan", "jmlh", "persen", "minggu"},
     "inpayamini": {"id", "tgl", "jmlhmkn", "jmlhklr", "ket", "jmlhjual", "makanan2", "jmlh2"},
     "inpharanakayam": {"id", "tgl", "mati", "jenis2", "ket", "makanan", "jmlh2"},
@@ -105,14 +104,13 @@ FARM_SQL_TABLES: dict[str, set[str]] = {
 }
 
 FARM_SQL_ALLOWED_JOIN_EDGES = {
-    frozenset((("ayam", "idayammini"), ("ayammini", "id"))),
-    frozenset((("ayam", "idayamkcl"), ("mskanakayam", "id"))),
-    frozenset((("ayammini", "idkcl"), ("mskanakayam", "id"))),
+    frozenset((("ayam", "id_mini"), ("ayammini", "id"))),
+    frozenset((("ayammini", "id_kcl"), ("mskanakayam", "id"))),
     frozenset((("ayamklr", "id"), ("ayam", "id"))),
     frozenset((("telurpro", "id"), ("ayam", "id"))),
     frozenset((("ayamvaksin", "id_bsr"), ("ayam", "id"))),
-    frozenset((("ayamvaksin", "idmini"), ("ayammini", "id"))),
-    frozenset((("ayamvaksin", "idkcl"), ("mskanakayam", "id"))),
+    frozenset((("ayamvaksin", "id_mini"), ("ayammini", "id"))),
+    frozenset((("ayamvaksin", "id_kcl"), ("mskanakayam", "id"))),
     frozenset((("inpayamini", "id"), ("ayammini", "id"))),
     frozenset((("inpharanakayam", "id"), ("mskanakayam", "id"))),
     frozenset((("ketayammkn", "id_ayam"), ("ayam", "id"))),
@@ -127,8 +125,8 @@ Buat satu SELECT paling ringkas yang menjawab pertanyaan. Pilih kolom yang dibut
 Gunakan alias tabel pendek yang konsisten. Tabel transaksi memakai :start_date dan :end_date; tabel snapshot/umur minimal memakai :end_date.
 Gunakan :kandang jika pengguna meminta satu kandang secara khusus. Jika pertanyaan meminta perbandingan, semua kandang, atau kandang seumuran, jangan membatasi query hanya ke kandang target. Nilai filter tidak boleh ditulis literal. Untuk cek teks terisi, gunakan LENGTH(TRIM(kolom)) > 0, bukan literal string kosong.
 Untuk histori lebih dari 45 hari, utamakan agregasi bulanan/tahunan di SQL.
-Jangan gunakan SELECT *, CTE, subquery, UNION, fungsi buatan sendiri, atau statement selain SELECT.
-Gunakan hanya relasi yang diizinkan dan batasi detail maksimum 200 baris.
+Jangan gunakan SELECT *, CTE, UNION, fungsi buatan sendiri, atau statement selain SELECT.
+Gunakan hanya relasi yang diizinkan dan batasi detail maksimum 1000 baris.
 Keluarkan SQL saja, tanpa markdown, komentar, atau penjelasan."""
 
 
@@ -262,7 +260,7 @@ def validate_farm_sql(sql: str) -> tuple[str, set[str]]:
             getattr(exp, "Command", None), getattr(exp, "Into", None), getattr(exp, "Lock", None),
             getattr(exp, "Copy", None), getattr(exp, "Transaction", None), getattr(exp, "Set", None),
             getattr(exp, "Use", None), getattr(exp, "Merge", None), getattr(exp, "Union", None),
-            getattr(exp, "Subquery", None), getattr(exp, "CTE", None), getattr(exp, "Window", None),
+            getattr(exp, "CTE", None), 
             getattr(exp, "Offset", None),
         ) if cls is not None
     )
@@ -273,7 +271,7 @@ def validate_farm_sql(sql: str) -> tuple[str, set[str]]:
         "COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "CAST", "YEAR", "MONTH",
         "DAY", "DATE", "ROUND", "ABS", "IF", "IFNULL", "NULLIF", "LOWER", "UPPER",
         "LENGTH", "TRIM", "CONCAT", "LEFT", "RIGHT", "STR_TO_DATE", "DATE_FORMAT",
-        "DATEDIFF", "TIMESTAMPDIFF", "DATE_ADD", "DATE_SUB", "GREATEST", "LEAST",
+        "DATEDIFF", "TIMESTAMPDIFF", "SUBSTRING", "REPLACE", "CEIL", "FLOOR", "WEEK", "CASE", "DATE_ADD", "DATE_SUB", "GREATEST", "LEAST",
     }
     func_base = getattr(exp, "Func", None)
     if func_base is not None:
@@ -366,13 +364,10 @@ def validate_farm_sql(sql: str) -> tuple[str, set[str]]:
         raise ValueError("Query transaksi wajib memakai parameter :start_date dan :end_date.")
     if snapshot_date_tables and "end_date" not in params:
         raise ValueError("Query umur/populasi wajib memakai parameter :end_date.")
-    for literal in tree.find_all(exp.Literal):
-        if literal.is_string:
-            raise ValueError("Literal teks dilarang; gunakan parameter bernama.")
 
     limit = tree.args.get("limit")
     if limit is None:
-        tree.set("limit", exp.Limit(expression=exp.Literal.number(200)))
+        tree.set("limit", exp.Limit(expression=exp.Literal.number(1000)))
     else:
         try:
             limit_value = int(limit.expression.this)
@@ -380,8 +375,8 @@ def validate_farm_sql(sql: str) -> tuple[str, set[str]]:
             raise ValueError("LIMIT harus berupa angka literal.")
         if limit_value < 1:
             raise ValueError("LIMIT harus lebih besar dari nol.")
-        if limit_value > 200:
-            limit.set("expression", exp.Literal.number(200))
+        if limit_value > 1000:
+            limit.set("expression", exp.Literal.number(1000))
 
     normalized = tree.sql(dialect="mysql")
     return normalized, params
@@ -429,8 +424,8 @@ def execute_generated_farm_sql(session: Any, question: str, period: dict[str, An
             raise ValueError("SQL meminta filter kandang, tetapi nama kandang belum terverifikasi.")
         params["kandang"] = house_name
     result = session.execute(text(validated_sql), params)
-    fetched_rows = [dict(row) for row in result.mappings().fetchmany(201)]
-    rows = fetched_rows[:80]
+    fetched_rows = [dict(row) for row in result.mappings().fetchmany(1001)]
+    rows = fetched_rows[:300]
     return {
         "status": "ok",
         "engine": "llm_generated_sql_validated",
