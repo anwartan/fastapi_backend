@@ -71,8 +71,13 @@ def baca_pakan_dewasa(
         ayam_id = int(_angka(r.ID))
         if hari and ayam_id and start <= hari <= end:
             hasil.append(SimpleNamespace(
-                ID=ayam_id, Tgl=hari, Bulan=r.Bulan,
-                Jmlh=_angka(r.Jmlh), Jns1=r.Jns1, Jmlh1=_angka(r.Jmlh1),
+                ID=ayam_id,
+                ID_RAW=str(r.ID).strip() if r.ID is not None else None,
+                Tgl=hari,
+                Bulan=r.Bulan,
+                Jmlh=_angka(r.Jmlh),
+                Jns1=r.Jns1,
+                Jmlh1=_angka(r.Jmlh1),
             ))
     hasil.sort(key=lambda x: x.Tgl, reverse=True)
     return hasil
