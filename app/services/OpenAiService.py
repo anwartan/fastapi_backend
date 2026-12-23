@@ -26,11 +26,18 @@ def ask_openai(messages):
         "Content-Type": "application/json",
     }
 
+    # Parameter dapat diatur per deployment; tidak ada pemotongan data analisis.
+    max_tokens = int(os.getenv("COFFEEDAY_AI_MAX_COMPLETION_TOKENS", "1800"))
+    connect_timeout = float(os.getenv("COFFEEDAY_AI_CONNECT_TIMEOUT", "10"))
+    read_timeout = float(os.getenv("COFFEEDAY_AI_READ_TIMEOUT", "90"))
+
     payload = {
         "model": model,
         "messages": messages,
-        "max_completion_tokens": 6000,
-        "reasoning_effort": "medium",
+        "max_completion_tokens": max(256, max_tokens),
+        "reasoning_effort": os.getenv("COFFEEDAY_AI_REASONING_EFFORT", "low"),
+        # Prefix system prompt stabil; OpenAI dapat memakai prompt-cache otomatis.
+        "prompt_cache_key": os.getenv("COFFEEDAY_AI_PROMPT_CACHE_KEY", "coffeeday-intelligence-v1"),
     }
 
     try:
@@ -38,7 +45,7 @@ def ask_openai(messages):
             endpoint,
             headers=headers,
             json=payload,
-            timeout=(15, 180),
+            timeout=(connect_timeout, read_timeout),
         )
 
         response.raise_for_status()

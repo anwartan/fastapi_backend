@@ -433,6 +433,12 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         fi = round(gram / ekor_hari, 1) if ekor_hari else None
         std = tuple(round(sum(x[i] for x in stds) / len(stds), 1) for i in (0, 1)) if stds else None
         total = sum(harian[d] for d in hari_dipakai)
+        rincian_tambahan: dict[str, float] = defaultdict(float)
+        for d in hari_dipakai:
+            for nama_tambahan, jumlah_tambahan in tambahan[rid].get(d, []):
+                label = nama_tambahan or "Jenis pakan tambahan belum tercatat"
+                rincian_tambahan[label] += jumlah_tambahan
+        total_utama = sum(utama[rid].get(d, 0.0) for d in hari_dipakai)
         baris.append({
             "id": rid,
             "kelas": getattr(induk.get(rid), "Kelas", None),
@@ -445,6 +451,12 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
             "umur_hari": (hari_dipakai[-1] - masuk).days if masuk else None,
             "hari_tercatat": len(hari_dipakai),
             "total_kg": round(total, 2),
+            "pakan_utama_kg": round(total_utama, 2),
+            "pakan_utama_kolom": src["kolom"][0],
+            "pakan_tambahan_kolom": src["kolom"][1] if len(src["kolom"]) > 1 else None,
+            "rincian_pakan_tambahan_kg": {
+                nama: round(jumlah, 2) for nama, jumlah in rincian_tambahan.items()
+            },
             "rata_kg_per_hari": round(total / len(hari_dipakai), 2),
             "gram_per_ekor_per_hari": fi,
             "standar_gram": list(std) if std else None,
@@ -544,9 +556,17 @@ def _daftar(baris: list[dict[str, Any]], per_kandang: bool, satu_jenis: bool = F
         judul = f"{nama} (ID {teks(g, 'id')})" if per_kandang else f"ID {nama}, kandang {teks(g, 'kandang')}"
         isi += ["", f"**{judul}**",
                 f"- Total: {_angka_id(sum(r['total_kg'] for r in g))} kg, {max(r['hari_tercatat'] for r in g)} hari tercatat",
+                f"- Pakan utama ({teks(g, 'pakan_utama_kolom')}): {_angka_id(sum(r.get('pakan_utama_kg', 0) for r in g))} kg",
                 f"- Kelas {teks(g, 'kelas')}, ayam {teks(g, 'jenis_ayam')}, pakan {teks(g, 'jenis_pakan')}, umur {teks(g, 'umur_hari')} hari",
                 f"- Per ekor: {_angka_id(fi) + ' g/hari' if fi else '-'}"
                 + (f" (standar {'–'.join(f'{v:g}' for v in std)} g, {_nilai(selisih)})" if std else "")]
+        rincian_tambahan: dict[str, float] = defaultdict(float)
+        for r in g:
+            for nama_pakan, jumlah_pakan in (r.get("rincian_pakan_tambahan_kg") or {}).items():
+                rincian_tambahan[nama_pakan] += jumlah_pakan
+        for nama_pakan, jumlah_pakan in sorted(rincian_tambahan.items()):
+            kolom_tambahan = teks(g, "pakan_tambahan_kolom")
+            isi.append(f"- Tambahan {nama_pakan} ({kolom_tambahan}): {_angka_id(jumlah_pakan)} kg")
         if not satu_jenis:
             isi.append(f"- Mati/keluar {sum(r['mati'] for r in g)}, jual {sum(r['jual'] for r in g)}")
     return isi

@@ -77,6 +77,8 @@ class ChatMessage(BaseModel):
 class AIChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     conversation_id: int | None = None
+    date_from: date | None = None
+    date_to: date | None = None
     history: list[ChatMessage] = Field(default_factory=list, max_length=12)
 
 
@@ -93,9 +95,10 @@ def safe_float(value):
     except (ValueError, TypeError):
         return 0.0
 def _is_ai_admin(user: Member) -> bool:
+    """Hanya ADMIN yang boleh mengelola approval dan AIKnowledge bersama."""
     return (
         (user.Divisi or "").strip().lower() == "admin"
-        or (user.Status or "").strip().lower() == "spv"
+        or (user.Status or "").strip().lower() == "admin"
     )
 
 def date_text(value):
@@ -109,10 +112,9 @@ def date_text(value):
 
 
 def get_period(message: str):
-    """Periode analisis versi lama: maksimal 180 hari (sekitar 6 bulan)."""
+    """Periode eksplisit tidak dipotong; default ringan 30 hari bila tidak disebut."""
     today = date.today()
     text = message.lower().strip()
-    max_days = 180
 
     if "hari ini" in text:
         return today, today
@@ -120,20 +122,20 @@ def get_period(message: str):
         yesterday = today - timedelta(days=1)
         return yesterday, yesterday
     if "bulan ini" in text:
-        return max(today.replace(day=1), today - timedelta(days=max_days)), today
+        return today.replace(day=1), today
     if "bulan lalu" in text:
         first_this_month = today.replace(day=1)
         last_month = first_this_month - timedelta(days=1)
-        return max(last_month.replace(day=1), today - timedelta(days=max_days)), last_month
+        return last_month.replace(day=1), last_month
     if "minggu ini" in text:
         start = today - timedelta(days=today.weekday())
-        return max(start, today - timedelta(days=max_days)), today
+        return start, today
     if "minggu lalu" in text:
         end = today - timedelta(days=today.weekday() + 1)
         start = end - timedelta(days=6)
-        return max(start, today - timedelta(days=max_days)), end
+        return start, end
 
-    # Semua permintaan periode dibatasi maksimal 180 hari.
+    # Periode eksplisit diproses penuh tanpa batas 180 hari.
     period_match = re.search(r"\b(\d+)\s*(tahun|thn|th|bulan|minggu|hari)\b", text)
     if period_match:
         amount = int(period_match.group(1))
@@ -146,10 +148,10 @@ def get_period(message: str):
             requested_days = amount * 7
         else:
             requested_days = amount
-        return today - timedelta(days=min(requested_days, max_days)), today
+        return today - timedelta(days=requested_days), today
 
-    # Jika user tidak menyebut periode, ambil 180 hari terakhir.
-    return today - timedelta(days=max_days), today
+    # Default efisien; rentang eksplisit tetap tidak dibatasi secara sepihak.
+    return today - timedelta(days=29), today
 
 
 def is_admin_user(user: Member):
@@ -168,11 +170,19 @@ def build_database_context(
     session,
     session_login,
     user: Member,
-    question: str
+    question: str,
+    date_from: date | None = None,
+    date_to: date | None = None,
 ):
     today = date.today()
 
-    start_date, end_date = get_period(question)
+    if date_from or date_to:
+        start_date = date_from or date.min
+        end_date = date_to or today
+        if start_date > end_date:
+            raise HTTPException(status_code=422, detail="Tanggal mulai tidak boleh melewati tanggal akhir.")
+    else:
+        start_date, end_date = get_period(question)
 
     is_admin = is_admin_user(user)
     division = (user.Divisi or "").strip()
@@ -389,6 +399,55 @@ def build_database_context(
 
     purchase_results = session.execute(purchase_query).all()
 
+    # Audit per transaksi: agregasi detail lebih dulu agar header tidak terduplikasi.
+    detail_per_order = (
+        db_select(
+            Belanja.ID.label("order_id"),
+            func.count().label("jumlah_baris"),
+            func.sum(Belanja.Jmlh * Belanja.Price).label("total_detail"),
+        )
+        .group_by(Belanja.ID)
+        .subquery()
+    )
+    audit_query = db_select(
+        Bborder.IDOrder, Bborder.Tgl, Bborder.Category, Bborder.Total,
+        detail_per_order.c.jumlah_baris, detail_per_order.c.total_detail,
+    ).select_from(Bborder).outerjoin(
+        detail_per_order, detail_per_order.c.order_id == Bborder.IDOrder
+    )
+    if start_date and end_date:
+        audit_query = audit_query.where(Bborder.Tgl >= start_date, Bborder.Tgl <= end_date)
+    if not is_admin:
+        audit_query = audit_query.where(Bborder.Inputer == user.ID)
+    audit_rows = session.execute(audit_query.order_by(Bborder.Tgl.desc())).all()
+    audit_orders = []
+    for row in audit_rows:
+        header_total = number(row[3])
+        if row[4] is None:
+            audit_orders.append({
+                "id_order": int(row[0]), "tanggal": date_text(row[1]),
+                "kategori": row[2], "bborder_total": header_total,
+                "belanja_total_hasil_hitung": None,
+                "selisih_detail_minus_header": None,
+                "jumlah_baris_detail": 0,
+                "status": "TIDAK ADA DETAIL - PERLU VERIFIKASI",
+            })
+            continue
+        detail_total = number(row[5])
+        difference = detail_total - header_total
+        if abs(difference) > 0.01:
+            audit_orders.append({
+                "id_order": int(row[0]), "tanggal": date_text(row[1]),
+                "kategori": row[2], "bborder_total": header_total,
+                "belanja_total_hasil_hitung": detail_total,
+                "selisih_detail_minus_header": difference,
+                "jumlah_baris_detail": int(row[4] or 0),
+                "status": "SELISIH",
+            })
+
+    # OrderStok menyimpan kuantitas, bukan nominal rupiah; tidak disamakan.
+    context["data"]["audit_kejanggalan_pembelian"] = audit_orders
+
     context["data"]["detail_pembelian"] = [
         {
             "bulan": month_label(row[0], row[1]),
@@ -521,7 +580,8 @@ def build_database_context(
         "detail_pembelian": len(purchase_results),
         "harga_sekarang": len(price_rows),
         "riwayat_harga": len(price_history_results),
-        "daily_bill": len(bill_results)
+        "daily_bill": len(bill_results),
+        "audit_kejanggalan_pembelian": len(audit_orders)
     }
 
     context["catatan"] = {
@@ -618,7 +678,9 @@ def chat_with_ai(
             session,
             session_login,
             current_user,
-            request.message
+            request.message,
+            request.date_from,
+            request.date_to,
         )
 
         context_json = json.dumps(
@@ -659,68 +721,38 @@ def chat_with_ai(
         # 5. SYSTEM PROMPT
         # --------------------------------------------------
 
-        system_prompt = f"""
-Kamu adalah CoffeeDay Intelligence,
-AI analis data operasional dan keuangan CoffeeDay.
+        # Prefix instruksi dibuat stabil untuk memaksimalkan prompt caching.
+        system_prompt = """
+Kamu adalah CoffeeDay Intelligence, AI analis operasional dan keuangan.
+Gunakan bahasa Indonesia yang jelas, profesional, teliti, dan tidak kaku.
+Gunakan hanya data yang diberikan dan sesuai hak akses pengguna.
+Hitung ulang angka penting; jangan sekadar mengulang ringkasan.
+Jangan mengarang angka, tanggal, relasi tabel, atau nilai nol.
+Bedakan FAKTA DATABASE, HASIL HITUNG, INDIKASI, dan HIPOTESIS.
+Jika data tidak tersedia atau relasi belum terbukti, katakan secara eksplisit.
+Untuk analisis lintas tabel, cocokkan ID transaksi dan cegah penggandaan baris.
+Untuk anomali, tampilkan ID, tanggal, sumber angka, rumus, selisih,
+tingkat kepastian, dan langkah pemeriksaan. Jangan langsung menuduh fraud.
+Jangan mencampur kuantitas (kg/pcs/unit) dengan nilai uang.
+OrderStok adalah kuantitas; jangan bandingkan dengan rupiah tanpa harga satuan
+yang tersedia dan relasinya tervalidasi.
 
-TUGAS:
-- Analisis data operasional dan keuangan CoffeeDay.
-- Jawab berdasarkan data database yang diberikan.
-- Lakukan perhitungan sendiri jika diperlukan.
-- Jangan mengarang angka atau informasi.
-- Jika data tidak tersedia, katakan dengan jujur.
-- Gunakan bahasa Indonesia.
-- Berikan jawaban ringkas, jelas, dan terstruktur.
-- Gunakan tabel jika membantu memahami hasil.
-- Berikan kesimpulan berdasarkan hasil analisis.
+ATURAN AUDIT BBORDER:
+BBOrder.Total adalah total header tercatat.
+Total detail Belanja dihitung per ID menggunakan SUM(Jmlh * Price).
+Cocokkan Belanja.ID dengan BBOrder.IDOrder dan bandingkan per IDOrder.
+Jika berbeda, WAJIB tampilkan kedua nilai dan selisih (detail - header).
+Jangan menutupi selisih dengan memilih salah satu angka.
+Jika detail tidak ada, nyatakan tidak tersedia, bukan Rp0.
+Jangan menjumlahkan BBOrder.Total dengan nilai detail karena mewakili transaksi sama.
+Jangan menyebutnya pengeluaran kas aktual tanpa bukti pembayaran.
 
-ATURAN DATA:
-- Gunakan seluruh data yang tersedia dalam database context.
-- Jangan membatasi periode analisis secara sepihak.
-- Jika pengguna meminta satu tahun, gunakan seluruh data
-  yang tersedia dalam rentang satu tahun tersebut.
-- Jangan menganggap data yang tidak tersedia sebagai nol.
-- Jangan menggandakan transaksi ketika menggabungkan tabel.
+SELF-LEARNING:
+Pengetahuan aktif yang telah disetujui ADMIN adalah aturan bantu,
+bukan fakta yang mengalahkan database. Koreksi belum disetujui bukan aturan.
+Jelaskan konflik sumber data dan jangan mengubah transaksi dari percakapan.
+""".strip()
 
-ATURAN PERHITUNGAN PEMBELIAN:
-
-- BBOrder.Total merupakan sumber utama nilai pembelian.
-- Belanja.Jmlh * Belanja.Price digunakan untuk memverifikasi
-  nilai detail pembelian.
-- Cocokkan BBOrder.IDOrder dengan Belanja.ID.
-- Bandingkan total detail dengan BBOrder.Total untuk setiap IDOrder.
-- Jika cocok, gunakan satu nilai transaksi tersebut.
-- Jika tidak cocok, gunakan BBOrder.Total.
-- Jika detail tidak tersedia, gunakan BBOrder.Total.
-- Dilarang menjumlahkan BBOrder.Total dan total detail pembelian.
-- Setiap IDOrder hanya boleh dihitung satu kali.
-- Jangan menganggap total detail sebagai pengeluaran tambahan.
-- Pastikan nol nya benar misalnya jika 100 ribu 100.000.00 bukan 100.000.0000
-
-RELASI DATABASE:
-- BBOrder.IDOrder merupakan ID utama pesanan.
-- OrderStok.IDOrder terhubung ke BBOrder.IDOrder.
-- Belanja.ID terhubung ke BBOrder.IDOrder.
-- Hindari penggandaan transaksi saat melakukan perhitungan.
-
-BATAS AKSES:
-{context.get("hak_akses", {}).get(
-    "cakupan",
-    "Sesuai hak akses pengguna"
-)}
-
-DATA DATABASE COFFEEDAY:
-{context_json}
-"""
-
-        messages = [
-            {
-                "role": "system",
-                "content": system_prompt
-            }
-        ]
-
-        # --------------------------------------------------
         # 6. TAMBAHKAN HISTORY
         # --------------------------------------------------
 
@@ -735,9 +767,30 @@ DATA DATABASE COFFEEDAY:
         # 7. PERTANYAAN TERBARU
         # --------------------------------------------------
 
+        # Hanya knowledge aktif (yang disetujui ADMIN) dipakai sebagai aturan.
+        approved_knowledge = session.exec(
+            sqlmodel_select(AIKnowledge)
+            .where(AIKnowledge.Status == "active")
+            .order_by(AIKnowledge.UpdatedAt.desc())
+        ).all()
+        dynamic_context = {
+            "hak_akses": context.get("hak_akses", {}),
+            "periode": context.get("periode", {}),
+            "data_database": context.get("data", {}),
+            "catatan": context.get("catatan", {}),
+            "pengetahuan_disetujui": [
+                {"judul": x.Title, "kategori": x.Category, "aturan": x.Content}
+                for x in approved_knowledge[:40]
+            ],
+        }
         messages.append({
             "role": "user",
-            "content": request.message
+            "content": (
+                "KONTEKS DATA TERSTRUKTUR:\\n"
+                + json.dumps(dynamic_context, ensure_ascii=False, default=str)
+                + "\\n\\nPERTANYAAN PENGGUNA:\\n"
+                + request.message
+            )
         })
 
         # --------------------------------------------------
@@ -977,6 +1030,25 @@ def submit_ai_feedback(
         "message": "Feedback berhasil disimpan.",
         "status": "pending"
     }
+@router.get("/feedback/pending")
+def get_pending_ai_feedback(
+    session: SessionDBKafe,
+    current_user: Member = Depends(get_current_user)
+):
+    if not _is_ai_admin(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Hanya ADMIN yang dapat melihat antrean koreksi AI."
+        )
+
+    rows = session.exec(
+        sqlmodel_select(AIFeedback)
+        .where(AIFeedback.Status == "pending")
+        .order_by(AIFeedback.CreatedAt.asc())
+    ).all()
+    return {"total": len(rows), "data": rows}
+
+
 @router.patch("/feedback/{feedback_id}/review")
 def review_ai_feedback(
     feedback_id: int,
@@ -984,15 +1056,11 @@ def review_ai_feedback(
     session: SessionDBKafe,
     current_user: Member = Depends(get_current_user)
 ):
-    is_admin = (
-        (current_user.Divisi or "").strip().lower() == "admin"
-        or (current_user.Status or "").strip().lower() == "spv"
-    )
-
-    if not is_admin:
+    # Pemeriksaan role wajib di backend; SPV tidak memiliki hak approval.
+    if not _is_ai_admin(current_user):
         raise HTTPException(
             status_code=403,
-            detail="Hanya admin yang dapat meninjau feedback."
+            detail="Hanya ADMIN yang dapat menyetujui atau menolak feedback AI."
         )
 
     feedback = session.get(AIFeedback, feedback_id)
@@ -1009,8 +1077,41 @@ def review_ai_feedback(
             detail="Feedback sudah pernah ditinjau."
         )
 
+    correction_text = (feedback.Correction or "").strip()
+    if request.status == "approved" and not correction_text:
+        raise HTTPException(
+            status_code=422,
+            detail="Feedback tidak memiliki isi koreksi sehingga tidak dapat diaktifkan sebagai AIKnowledge."
+        )
+
     feedback.Status = request.status
     feedback.ReviewedBy = current_user.ID
+
+    correction_text = (feedback.Correction or "").strip()
+    if request.status == "approved" and correction_text:
+        existing_knowledge = session.exec(
+            sqlmodel_select(AIKnowledge).where(
+                AIKnowledge.SourceFeedbackID == feedback.ID
+            )
+        ).first()
+        content = (
+            f"Koreksi yang disetujui: {correction_text}\\n"
+            f"Komentar: {(feedback.Comment or '').strip()}"
+        ).strip()
+        if existing_knowledge:
+            existing_knowledge.Content = content
+            existing_knowledge.Status = "active"
+            existing_knowledge.UpdatedAt = datetime.now()
+            session.add(existing_knowledge)
+        else:
+            session.add(AIKnowledge(
+                SourceFeedbackID=feedback.ID,
+                Title=f"Aturan dari koreksi CoffeeDay #{feedback.ID}",
+                Content=content,
+                Category="koreksi_terverifikasi",
+                Status="active",
+                CreatedBy=current_user.ID,
+            ))
 
     session.add(feedback)
     session.commit()
