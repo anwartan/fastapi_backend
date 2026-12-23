@@ -24,6 +24,7 @@ from app.model.farm.ayam import Ayam
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.standart import Standart
+from app.services.farm.farm_metrics import KELUARAN_HARI_PAKAN_IKUT
 from app.services.farm.farm_query_engine import _period_from_question, _requested_age_days, _to_date
 from app.services.farm.pakan_dewasa import _angka, rentang_standar, selisih_persen, tanggal_pakan
 from app.services.farm.self_learning import _BLOCKED_COLUMN, _BLOCKED_TABLE
@@ -232,7 +233,7 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         gram = ekor_hari = 0.0
         stds = []
         for d in hari_dipakai:
-            ekor = awal - sum(v for k, v in keluar[rid] if k < d) - sum(v for k, v in pindah if k and k < d)
+            ekor = awal - sum(v for k, v in keluar[rid] if (k <= d if KELUARAN_HARI_PAKAN_IKUT else k < d)) - sum(v for k, v in pindah if k and k < d)
             if awal and ekor > 0:
                 gram += harian[d] * 1000
                 ekor_hari += ekor
@@ -248,7 +249,7 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         total = sum(harian[d] for d in hari_dipakai)
         baris.append({
             "id": rid,
-            "gram": gram, "ekor_hari": ekor_hari,
+            "gram": gram, "ekor_hari": ekor_hari, "stds": stds,
             "kandang": ", ".join(sorted(nama_kandang)) or None,
             "tanggal": f"{hari_dipakai[0].isoformat()} s.d. {hari_dipakai[-1].isoformat()}",
             "umur_hari": (hari_dipakai[-1] - masuk).days if masuk else None,
@@ -286,11 +287,12 @@ def _jawab(session: Session, pertanyaan: str, kelompok: list[str]) -> str:
             bagian.append(f"{judul}\n\nTidak ada pakan yang cocok. {ada}\n"
                           f"Kalau datanya di tabel lain, balas: `pakan ayam {k} ambil dari tabel <nama> kolom <kolom>`")
             continue
-        isi = ["| ID | Kandang | Umur (hr) | Total kg | g/ekor/hari | Standar g |", "|---|---|---|---|---|---|"]
+        isi = ["| ID | Kandang | Umur (hr) | Total kg | g/ekor/hari | Standar g | Selisih |", "|---|---|---|---|---|---|---|"]
         for r in h["baris"][:40]:
             std = "-" if not r["standar_gram"] else "–".join(f"{v:g}" for v in r["standar_gram"])
             isi.append(f"| {r['id']} | {r['kandang'] or '-'} | {r['umur_hari'] if r['umur_hari'] is not None else '-'} "
-                       f"| {r['total_kg']:g} | {r['gram_per_ekor_per_hari'] or '-'} | {std} |")
+                       f"| {r['total_kg']:g} | {r['gram_per_ekor_per_hari'] or '-'} | {std} "
+                       f"| {_nilai(r['selisih_persen'])} |")
         total = round(sum(r["total_kg"] for r in h["baris"]), 2)
         lebih = f"\n(ditampilkan 40 dari {len(h['baris'])})" if len(h["baris"]) > 40 else ""
         if "kandang" in pertanyaan.lower() or re.search(r"kand\w*g", pertanyaan.lower()):
@@ -303,14 +305,28 @@ def _per_kandang(baris: list[dict[str, Any]]) -> list[str]:
     grup: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in baris:
         grup[r["kandang"] or "Belum masuk kandang"].append(r)
-    isi = ["| Kandang | ID mini/kecil | Total kg | g/ekor/hari |", "|---|---|---|---|"]
-    urut = lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)]
+    isi = ["| Kandang | ID | Umur (hr) | Total kg | g/ekor/hari | Standar g | Selisih |", "|---|---|---|---|---|---|---|"]
+    urut = lambda n: [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"(\d+)", n) if x]
     for nama in sorted(grup, key=urut):
         g = grup[nama]
         ekor = sum(r["ekor_hari"] for r in g)
-        fi = round(sum(r["gram"] for r in g) / ekor, 1) if ekor else "-"
-        isi.append(f"| {nama} | {', '.join(str(r['id']) for r in g)} | {round(sum(r['total_kg'] for r in g), 2):g} | {fi} |")
+        fi = round(sum(r["gram"] for r in g) / ekor, 1) if ekor else None
+        stds = [x for r in g for x in r["stds"]]
+        std = tuple(round(sum(x[i] for x in stds) / len(stds), 1) for i in (0, 1)) if stds else None
+        selisih = selisih_persen(fi, *std) if fi is not None and std else None
+        umur = sorted({r["umur_hari"] for r in g if r["umur_hari"] is not None})
+        isi.append(f"| {nama} | {', '.join(str(r['id']) for r in g)} | {'/'.join(map(str, umur)) or '-'} "
+                   f"| {round(sum(r['total_kg'] for r in g), 2):g} | {fi or '-'} "
+                   f"| {'–'.join(f'{v:g}' for v in std) if std else '-'} | {_nilai(selisih)} |")
     return isi
+
+
+def _nilai(selisih: float | None) -> str:
+    if selisih is None:
+        return "-"
+    if selisih == 0:
+        return "sesuai"
+    return f"{selisih:+g}% ({'di atas' if selisih > 0 else 'di bawah'})"
 
 
 # ----------------------------------------------------------- dipanggil router
@@ -344,5 +360,6 @@ def tambah_pakan_muda(session: Session, pertanyaan: str, analisa: dict[str, Any]
         return
     for k in _kelompok(pertanyaan, _sumber(session)):
         data = hitung(session, k, pertanyaan)
-        data["baris"] = data["baris"][:40]
+        data["baris"] = [{k2: v for k2, v in r.items() if k2 not in ("gram", "ekor_hari", "stds")}
+                         for r in data["baris"][:40]]
         analisa[f"pakan_ayam_{k}"] = data
