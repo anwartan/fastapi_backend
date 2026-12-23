@@ -237,7 +237,7 @@ def generate_farm_sql(question: str, start_date: str, end_date: str, selected_ho
     raw, usage, model = ask_farm_ai([
         {"role": "system", "content": FARM_SQL_PLANNER_PROMPT + "\n\n" + FARM_SQL_PROMPT + extra_schema},
         {"role": "user", "content": json.dumps(dynamic, ensure_ascii=False)},
-    ])
+    ], tier="fast")
     sql = (raw or "").strip()
     sql = re.sub(r"^```(?:sql)?\s*|\s*```$", "", sql, flags=re.IGNORECASE).strip()
     return sql, usage or {}, str(model or "")
@@ -474,3 +474,4 @@ def execute_generated_farm_sql(session: Any, question: str, period: dict[str, An
                 session.rollback()
                 logger.exception("Gagal menyimpan resep query")
         return done(validated_sql, fetched, usage_total, model, "llm_generated_sql_validated")
+    

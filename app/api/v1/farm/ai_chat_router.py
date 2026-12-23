@@ -22,7 +22,7 @@ from app.services.farm.farm_analytics import build_precomputed_analytics
 from app.services.farm.farm_metrics import tambah_pakan_vaksin
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm import self_learning as belajar
-from app.services.farm.pakan_muda import jawab_pakan_muda, tambah_pakan_muda
+from app.services.farm.pakan_muda import jawab_pakan_muda, sudah_terhitung, tambah_pakan_muda
 from app.services.farm.produksi_standar import hitung, ringkas, is_standard_question, jawab_standar, target_date
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
@@ -532,7 +532,12 @@ def chat(
     if age_only_context:
         # Sudah dihitung pasti oleh Python; lewati panggilan model text-to-SQL (hemat kredit).
         farm_context["text_to_sql"] = {"status": "skipped", "note": "Dihitung langsung (perbandingan umur-sama)."}
-    if query_plan.get("use_database") and farm_context.get("period") and not age_only_context:
+    try:
+        pakan_siap = sudah_terhitung(session, request.message)
+    except Exception:
+        session.rollback()
+        pakan_siap = False
+    if query_plan.get("use_database") and farm_context.get("period") and not age_only_context and not pakan_siap:
         try:
             session.commit()
             generated_sql_result = execute_generated_farm_sql(

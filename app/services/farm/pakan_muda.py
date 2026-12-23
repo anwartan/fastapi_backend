@@ -173,6 +173,8 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
     pakan: dict[int, dict[date, float]] = defaultdict(lambda: defaultdict(float))
     keluar: dict[int, list[tuple[date, float]]] = defaultdict(list)
     mentah = []
+    mati: dict[int, dict[date, float]] = defaultdict(lambda: defaultdict(float))
+    jual: dict[int, dict[date, float]] = defaultdict(lambda: defaultdict(float))
     for row in session.execute(sa_select(t)).mappings():
         r = {kunci: row[nyata] for kunci, nyata in asli.items()}
         if len(mentah) < 3:
@@ -182,6 +184,8 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         if not hari or not rid or hari > today:
             continue
         pakan[rid][hari] += sum(_angka(r[c]) for c in src["kolom"])
+        mati[rid][hari] += _angka(r.get("Mati", r.get("JmlhKlr")))
+        jual[rid][hari] += _angka(r.get("JmlhJual"))
         keluar[rid].append((hari, sum(_angka(r[c]) for c in _kolom_keluar(src["tabel"]) if c in r)))
 
     mini = {m.ID: m for m in session.execute(sa_select(Ayammini.__table__)).all()}
@@ -200,19 +204,28 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         periode = (akhir - timedelta(days=13), akhir)
     minta_kandang = re.search(r"kandang\s+([0-9]+[a-z]?)\b", q)
 
-    baris = []
+    jenis, catatan_jenis = jenis_pakan(session, kelompok)
+    saat_ini = (not umur and periode[1] >= today - timedelta(days=1)
+                or not umur and _period_from_question(pertanyaan, today) is None) and "riwayat" not in q
+    baris, dilewati = [], 0
     for rid, harian in pakan.items():
         if kelompok == "mini":
             m = mini.get(rid)
             b = batch.get(m.ID_kcl) if m else None
             awal = _angka(m.Jmlh) if m else 0
             nama_kandang = kandang.get(rid, set())
+            di_pos = _flag(m.PosAyamMini) if m else None
+            if di_pos is None and b:
+                di_pos = _flag(b.PosAyamMini)
+            jenis_ayam = (m.JenisAyam or m.Jenis) if m else None
         elif kelompok == "kecil":
             b = batch.get(rid)
             awal = _angka(b.Jmlh) + _angka(b.Bonus) if b else 0
             nama_kandang = {n for i, m in mini.items() if m.ID_kcl == rid for n in kandang.get(i, set())}
+            di_pos = _flag(b.PosAyamKcl) if b else None
+            jenis_ayam = (b.JenisAyam or b.Jenis) if b else None
         else:  # kelompok baru: relasi populasi belum diketahui, hanya total kg
-            b, awal, nama_kandang = None, 0, set()
+            b, awal, nama_kandang, di_pos, jenis_ayam = None, 0, set(), None, None
         if minta_kandang and not any(
                 re.sub(r"^kandang\s*", "", n.lower()) == minta_kandang.group(1) for n in nama_kandang):
             continue
@@ -225,6 +238,9 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
             dari, sampai = periode
         hari_dipakai = sorted(d for d in harian if dari <= d <= sampai)
         if not hari_dipakai:
+            continue
+        if saat_ini and di_pos is False:
+            dilewati += 1
             continue
         pindah = []
         if kelompok == "kecil":
@@ -249,6 +265,9 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         total = sum(harian[d] for d in hari_dipakai)
         baris.append({
             "id": rid,
+            "jenis_ayam": jenis_ayam, "jenis_pakan": jenis.get(rid),
+            "mati": int(sum(mati[rid].get(d, 0) for d in hari_dipakai)),
+            "jual": int(sum(jual[rid].get(d, 0) for d in hari_dipakai)),
             "gram": gram, "ekor_hari": ekor_hari, "stds": stds,
             "kandang": ", ".join(sorted(nama_kandang)) or None,
             "tanggal": f"{hari_dipakai[0].isoformat()} s.d. {hari_dipakai[-1].isoformat()}",
@@ -265,7 +284,7 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
     return {
         "kelompok": kelompok, "sumber": f"{nama_tabel} ({' + '.join(asli[c] for c in src['kolom'])})",
         "patokan": f"umur {umur}-{umur + 6} hari" if umur else f"{periode[0].isoformat()} s.d. {periode[1].isoformat()}",
-        "contoh_tgl": mentah,
+        "contoh_tgl": mentah, "dilewati_posisi": dilewati, "catatan_jenis": catatan_jenis,
         "data_tersedia": f"{min(semua).isoformat()} s.d. {max(semua).isoformat()}" if semua else None,
         "baris": baris,
     }
@@ -287,26 +306,28 @@ def _jawab(session: Session, pertanyaan: str, kelompok: list[str]) -> str:
             bagian.append(f"{judul}\n\nTidak ada pakan yang cocok. {ada}\n"
                           f"Kalau datanya di tabel lain, balas: `pakan ayam {k} ambil dari tabel <nama> kolom <kolom>`")
             continue
-        isi = ["| ID | Kandang | Umur (hr) | Total kg | g/ekor/hari | Standar g | Selisih |", "|---|---|---|---|---|---|---|"]
-        for r in h["baris"][:40]:
-            std = "-" if not r["standar_gram"] else "–".join(f"{v:g}" for v in r["standar_gram"])
-            isi.append(f"| {r['id']} | {r['kandang'] or '-'} | {r['umur_hari'] if r['umur_hari'] is not None else '-'} "
-                       f"| {r['total_kg']:g} | {r['gram_per_ekor_per_hari'] or '-'} | {std} "
-                       f"| {_nilai(r['selisih_persen'])} |")
+        if re.search(r"kand\w*g|kndg", pertanyaan.lower()):
+            isi = _tabel(h["baris"], per_kandang=True)
+        else:
+            isi = _tabel(h["baris"][:40], per_kandang=False)
         total = round(sum(r["total_kg"] for r in h["baris"]), 2)
+        if h["dilewati_posisi"]:
+            isi.append(f"\n{h['dilewati_posisi']} ID tidak ditampilkan karena sudah tidak di posisi ini.")
+        if h["catatan_jenis"]:
+            isi.append(f"\n{h['catatan_jenis']}")
         lebih = f"\n(ditampilkan 40 dari {len(h['baris'])})" if len(h["baris"]) > 40 else ""
-        if "kandang" in pertanyaan.lower() or re.search(r"kand\w*g", pertanyaan.lower()):
-            isi = _per_kandang(h["baris"])
         bagian.append(f"{judul}\n\n" + "\n".join(isi) + f"\n\nTotal: {total:g} kg{lebih}")
     return "\n\n".join(bagian)
 
 
-def _per_kandang(baris: list[dict[str, Any]]) -> list[str]:
+def _tabel(baris: list[dict[str, Any]], per_kandang: bool) -> list[str]:
     grup: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in baris:
-        grup[r["kandang"] or "Belum masuk kandang"].append(r)
-    isi = ["| Kandang | ID | Umur (hr) | Total kg | g/ekor/hari | Standar g | Selisih |", "|---|---|---|---|---|---|---|"]
+        grup[(r["kandang"] or "Belum masuk kandang") if per_kandang else str(r["id"])].append(r)
+    isi = [f"| {'Kandang (ID)' if per_kandang else 'ID'} | Jenis ayam | Pakan | Umur (hr) | Total kg | g/ekor/hari "
+           "| Standar g | Selisih | Mati/Jual |", "|---|---|---|---|---|---|---|---|---|"]
     urut = lambda n: [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"(\d+)", n) if x]
+    teks = lambda g, k: ", ".join(dict.fromkeys(str(r[k]) for r in g if r[k] is not None)) or "-"
     for nama in sorted(grup, key=urut):
         g = grup[nama]
         ekor = sum(r["ekor_hari"] for r in g)
@@ -314,10 +335,11 @@ def _per_kandang(baris: list[dict[str, Any]]) -> list[str]:
         stds = [x for r in g for x in r["stds"]]
         std = tuple(round(sum(x[i] for x in stds) / len(stds), 1) for i in (0, 1)) if stds else None
         selisih = selisih_persen(fi, *std) if fi is not None and std else None
-        umur = sorted({r["umur_hari"] for r in g if r["umur_hari"] is not None})
-        isi.append(f"| {nama} | {', '.join(str(r['id']) for r in g)} | {'/'.join(map(str, umur)) or '-'} "
+        label = f"{nama} ({teks(g, 'id')})" if per_kandang else nama
+        isi.append(f"| {label} | {teks(g, 'jenis_ayam')} | {teks(g, 'jenis_pakan')} | {teks(g, 'umur_hari')} "
                    f"| {round(sum(r['total_kg'] for r in g), 2):g} | {fi or '-'} "
-                   f"| {'–'.join(f'{v:g}' for v in std) if std else '-'} | {_nilai(selisih)} |")
+                   f"| {'–'.join(f'{v:g}' for v in std) if std else '-'} | {_nilai(selisih)} "
+                   f"| {sum(r['mati'] for r in g)}/{sum(r['jual'] for r in g)} |")
     return isi
 
 
@@ -329,6 +351,67 @@ def _nilai(selisih: float | None) -> str:
     return f"{selisih:+g}% ({'di atas' if selisih > 0 else 'di bawah'})"
 
 
+# ------------------------------------------------------- posisi & jenis pakan
+def _flag(nilai: Any) -> bool | None:
+    """1 = ada di posisi itu, 0 = tidak. None = belum diisi (BIT MySQL datang sebagai bytes)."""
+    if nilai is None:
+        return None
+    if isinstance(nilai, bytes):
+        return any(nilai)
+    return str(nilai).strip().lower() in ("1", "true")
+
+
+_TABEL_JENIS = {
+    "kecil": r"(?:ket)?ayamk(?:cl|ecil)\w*(?:mkn|makan)",
+    "mini": r"(?:ket)?ayammini\w*(?:mkn|makan)",
+}
+
+
+def jenis_pakan(session: Session, kelompok: str) -> tuple[dict[int, str], str | None]:
+    """Jenis pakan terbaru per ID dari tabel keterangan makan. (hasil, catatan bila gagal)."""
+    pola = _TABEL_JENIS.get(kelompok)
+    if not pola:
+        return {}, None
+    inspector = inspect(session.connection())
+    nama = next((n for n in inspector.get_table_names() if re.fullmatch(pola, _rapat(n))), None)
+    if not nama:
+        return {}, f"Tabel keterangan jenis pakan ayam {kelompok} tidak ditemukan."
+    asli = {_rapat(c["name"]): c["name"] for c in inspector.get_columns(nama)}
+    khusus = "idkcl" if kelompok == "kecil" else "idmini"
+    kolom_id = next((asli[k] for k in (khusus, "idayam", "id") if k in asli), None)
+    kolom_jenis = next((asli[k] for k in ("jenis", "jenismkn", "jenismakan", "jns", "makan", "makanan") if k in asli), None)
+    if not kolom_id or not kolom_jenis:
+        return {}, f"Kolom ID/Jenis di `{nama}` tidak dikenali. Kolomnya: {', '.join(asli.values())}."
+    kolom = [kolom_id, kolom_jenis] + ([asli["tgl"]] if "tgl" in asli else [])
+    terbaru: dict[int, tuple[date, str]] = {}
+    for r in session.execute(sa_select(table(nama, *[column(c) for c in dict.fromkeys(kolom)]))).mappings():
+        rid = int(_angka(r[kolom_id]))
+        hari = (tanggal_pakan(r[asli["tgl"]]) if "tgl" in asli else None) or date.min
+        jenis = str(r[kolom_jenis] if r[kolom_jenis] is not None else "").strip()
+        if rid and jenis and (rid not in terbaru or hari >= terbaru[rid][0]):
+            terbaru[rid] = (hari, jenis)
+    return {rid: v[1] for rid, v in terbaru.items()}, None
+
+
+def jawab_posisi(session: Session) -> str:
+    isi = ["| ID | Masuk | Jenis ayam | Kelas | Posisi |", "|---|---|---|---|---|"]
+    for b in session.execute(sa_select(Mskanakayam.__table__).order_by(Mskanakayam.ID)).all():
+        posisi = [n for n, v in (("Kecil", b.PosAyamKcl), ("Mini", b.PosAyamMini), ("Besar", b.PosAyamBsr)) if _flag(v)]
+        if posisi:
+            isi.append(f"| {b.ID} | {b.TglMsk or '-'} | {b.JenisAyam or b.Jenis or '-'} | {b.Kelas or '-'} "
+                       f"| {', '.join(posisi)} |")
+    if len(isi) == 2:
+        return "Tidak ada bibit yang posisinya terisi (PosAyamKcl/Mini/Bsr = 1) di mskanakayam."
+    return "**Posisi ayam saat ini**\n\n" + "\n".join(isi)
+
+
+def sudah_terhitung(session: Session, pertanyaan: str) -> bool:
+    """True bila angkanya sudah dihitung di sini, jadi Text-to-SQL tidak perlu dipanggil."""
+    q = pertanyaan.lower()
+    return bool(_PAKAN.search(q) and _kelompok(q, _sumber(session))
+                and not re.search(r"telur|produksi|vaksin|obat|harga", q))
+
+
 # ----------------------------------------------------------- dipanggil router
 def jawab_pakan_muda(session: Session, pesan: str, user_key: str, sebelumnya: list[str] | None = None) -> str | None:
     """Ajaran sumber data atau pertanyaan pakan sederhana. None = teruskan ke alur biasa."""
@@ -337,6 +420,8 @@ def jawab_pakan_muda(session: Session, pesan: str, user_key: str, sebelumnya: li
     if ajar:
         return ajar
     q = pesan.lower()
+    if re.search(r"\bposisi\b|\bpos\s*ayam", q) and not _PAKAN.search(q) and not re.search(r"^\s*(?:ingat|catat)|kenapa|mengapa", q):
+        return jawab_posisi(session)
     if not _PAKAN.search(q) or re.search(
             r"kenapa|mengapa|penyebab|analis|vaksin|obat|telur|produksi|saran|bagaimana|^\s*(?:ingat|catat)", q):
         return None
