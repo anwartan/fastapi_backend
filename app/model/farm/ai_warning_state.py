@@ -1,3 +1,4 @@
+from sqlalchemy import Column, DateTime
 from datetime import datetime
 from sqlalchemy import UniqueConstraint
 from sqlmodel import SQLModel, Field
@@ -9,4 +10,4 @@ class FarmAIWarningAck(SQLModel, table=True):
     ID: int | None = Field(default=None, primary_key=True)
     WarningID: str = Field(index=True, max_length=160)
     UserKey: str = Field(index=True, max_length=100)
-    AcknowledgedAt: datetime = Field(default_factory=datetime.now)
+    AcknowledgedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))

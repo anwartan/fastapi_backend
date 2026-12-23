@@ -8,8 +8,8 @@ class FarmAIConversation(SQLModel, table=True):
     ID: int | None = Field(default=None, primary_key=True)
     UserKey: str = Field(index=True, max_length=100)
     Title: str = Field(max_length=255)
-    CreatedAt: datetime = Field(default_factory=datetime.now)
-    UpdatedAt: datetime = Field(default_factory=datetime.now)
+    CreatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
+    UpdatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
     IsArchived: bool = Field(default=False)
 
 
@@ -23,7 +23,7 @@ class FarmAIMessage(SQLModel, table=True):
     Model: str | None = Field(default=None, max_length=100)
     PromptTokens: int = Field(default=0)
     CompletionTokens: int = Field(default=0)
-    CreatedAt: datetime = Field(default_factory=datetime.now)
+    CreatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
 
 
 class FarmAIFeedback(SQLModel, table=True):
@@ -37,7 +37,7 @@ class FarmAIFeedback(SQLModel, table=True):
     Comment: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     Status: str = Field(default="pending", max_length=20)
     ReviewedBy: str | None = Field(default=None, max_length=100)
-    CreatedAt: datetime = Field(default_factory=datetime.now)
+    CreatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
 
 
 class FarmAIKnowledge(SQLModel, table=True):
@@ -49,8 +49,8 @@ class FarmAIKnowledge(SQLModel, table=True):
     Category: str | None = Field(default=None, max_length=100)
     Status: str = Field(default="active", max_length=20)
     CreatedBy: str | None = Field(default=None, max_length=100)
-    CreatedAt: datetime = Field(default_factory=datetime.now)
-    UpdatedAt: datetime = Field(default_factory=datetime.now)
+    CreatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
+    UpdatedAt: datetime = Field(default_factory=datetime.now, sa_column=Column(DateTime))
 
 
 class FarmAIGlobalKnowledge(SQLModel, table=True):
