@@ -10,6 +10,7 @@ farm_ai_knowledge (Category "sumber_pakan:<kelompok>") dan langsung dipakai.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -26,6 +27,8 @@ from app.model.farm.standart import Standart
 from app.services.farm.farm_query_engine import _period_from_question, _requested_age_days, _to_date
 from app.services.farm.pakan_dewasa import _angka, rentang_standar, selisih_persen, tanggal_pakan
 from app.services.farm.self_learning import _BLOCKED_COLUMN, _BLOCKED_TABLE
+
+logger = logging.getLogger("farm_ai.pakan_muda")
 
 BAWAAN = {
     "mini": {"tabel": "inpayamini", "kolom": ["JmlhMkn", "Jmlh2"]},
@@ -138,20 +141,47 @@ def _pelajari(session: Session, pesan: str, user_key: str, sebelumnya: list[str]
 
 
 # ------------------------------------------------------------------- hitung
+def _rapat(nama: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", nama.lower())
+
+
+def _skema(session: Session, kelompok: str, src: dict) -> tuple[str, dict[str, str]]:
+    """Nama tabel dan kolom ASLI di database: {nama_dipakai_kode: nama_asli}."""
+    inspector = inspect(session.connection())
+    tabel_ada = inspector.get_table_names()
+    nama = next((n for n in tabel_ada if _rapat(n) == _rapat(src["tabel"])), None)
+    if nama is None and kelompok == "mini":  # ejaan lain: inpayammini, inp_ayam_mini, ...
+        nama = next((n for n in tabel_ada if re.fullmatch(r"inp\w*aya?m+ini", _rapat(n))), None)
+    if nama is None:
+        raise LookupError(f"Tabel `{src['tabel']}` tidak ada di database Farm.")
+    asli = {_rapat(c["name"]): c["name"] for c in inspector.get_columns(nama)}
+    kurang = [c for c in ["ID", "Tgl", *src["kolom"]] if _rapat(c) not in asli]
+    if kurang:
+        raise LookupError(
+            f"Kolom {', '.join(kurang)} tidak ada di tabel `{nama}`. Kolom yang ada: {', '.join(asli.values())}.\n"
+            f"Balas: `pakan ayam {kelompok} ambil dari tabel {nama} kolom <kolom pakan>`")
+    perlu = ["ID", "Tgl", *src["kolom"], *_kolom_keluar(src["tabel"])]
+    return nama, {c: asli[_rapat(c)] for c in perlu if _rapat(c) in asli}
+
+
 def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None = None) -> dict[str, Any]:
     today = today or date.today()
     src = _sumber(session)[kelompok]
-    t = table(src["tabel"], column("ID"), column("Tgl"),
-              *[column(c) for c in dict.fromkeys(src["kolom"] + _kolom_keluar(src["tabel"]))])
+    nama_tabel, asli = _skema(session, kelompok, src)
+    t = table(nama_tabel, *[column(c) for c in dict.fromkeys(asli.values())])
     pakan: dict[int, dict[date, float]] = defaultdict(lambda: defaultdict(float))
     keluar: dict[int, list[tuple[date, float]]] = defaultdict(list)
-    for r in session.execute(sa_select(t)).mappings():
+    mentah = []
+    for row in session.execute(sa_select(t)).mappings():
+        r = {kunci: row[nyata] for kunci, nyata in asli.items()}
+        if len(mentah) < 3:
+            mentah.append(str(r["Tgl"]))
         hari = _to_date(r["Tgl"]) or tanggal_pakan(r["Tgl"])
         rid = int(_angka(r["ID"]))
         if not hari or not rid or hari > today:
             continue
         pakan[rid][hari] += sum(_angka(r[c]) for c in src["kolom"])
-        keluar[rid].append((hari, sum(_angka(r[c]) for c in _kolom_keluar(src["tabel"]))))
+        keluar[rid].append((hari, sum(_angka(r[c]) for c in _kolom_keluar(src["tabel"]) if c in r)))
 
     mini = {m.ID: m for m in session.execute(sa_select(Ayammini.__table__)).all()}
     batch = {b.ID: b for b in session.execute(sa_select(Mskanakayam.__table__)).all()}
@@ -218,6 +248,7 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         total = sum(harian[d] for d in hari_dipakai)
         baris.append({
             "id": rid,
+            "gram": gram, "ekor_hari": ekor_hari,
             "kandang": ", ".join(sorted(nama_kandang)) or None,
             "tanggal": f"{hari_dipakai[0].isoformat()} s.d. {hari_dipakai[-1].isoformat()}",
             "umur_hari": (hari_dipakai[-1] - masuk).days if masuk else None,
@@ -231,8 +262,9 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
     baris.sort(key=lambda x: x["id"])
     semua = [d for h in pakan.values() for d in h]
     return {
-        "kelompok": kelompok, "sumber": f"{src['tabel']} ({' + '.join(src['kolom'])})",
+        "kelompok": kelompok, "sumber": f"{nama_tabel} ({' + '.join(asli[c] for c in src['kolom'])})",
         "patokan": f"umur {umur}-{umur + 6} hari" if umur else f"{periode[0].isoformat()} s.d. {periode[1].isoformat()}",
+        "contoh_tgl": mentah,
         "data_tersedia": f"{min(semua).isoformat()} s.d. {max(semua).isoformat()}" if semua else None,
         "baris": baris,
     }
@@ -249,6 +281,8 @@ def _jawab(session: Session, pertanyaan: str, kelompok: list[str]) -> str:
         judul = f"**Pakan {NAMA.get(k, 'Ayam ' + k)}** — {h['patokan']}\nSumber: `{h['sumber']}`"
         if not h["baris"]:
             ada = f"Data yang ada: {h['data_tersedia']}." if h["data_tersedia"] else "Tabel itu belum berisi data yang terbaca."
+            if not h["data_tersedia"] and h["contoh_tgl"]:
+                ada = f"Tabel berisi data, tetapi format Tgl tidak dikenali, contoh: {', '.join(h['contoh_tgl'])}."
             bagian.append(f"{judul}\n\nTidak ada pakan yang cocok. {ada}\n"
                           f"Kalau datanya di tabel lain, balas: `pakan ayam {k} ambil dari tabel <nama> kolom <kolom>`")
             continue
@@ -259,8 +293,24 @@ def _jawab(session: Session, pertanyaan: str, kelompok: list[str]) -> str:
                        f"| {r['total_kg']:g} | {r['gram_per_ekor_per_hari'] or '-'} | {std} |")
         total = round(sum(r["total_kg"] for r in h["baris"]), 2)
         lebih = f"\n(ditampilkan 40 dari {len(h['baris'])})" if len(h["baris"]) > 40 else ""
+        if "kandang" in pertanyaan.lower() or re.search(r"kand\w*g", pertanyaan.lower()):
+            isi = _per_kandang(h["baris"])
         bagian.append(f"{judul}\n\n" + "\n".join(isi) + f"\n\nTotal: {total:g} kg{lebih}")
     return "\n\n".join(bagian)
+
+
+def _per_kandang(baris: list[dict[str, Any]]) -> list[str]:
+    grup: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in baris:
+        grup[r["kandang"] or "Belum masuk kandang"].append(r)
+    isi = ["| Kandang | ID mini/kecil | Total kg | g/ekor/hari |", "|---|---|---|---|"]
+    urut = lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)]
+    for nama in sorted(grup, key=urut):
+        g = grup[nama]
+        ekor = sum(r["ekor_hari"] for r in g)
+        fi = round(sum(r["gram"] for r in g) / ekor, 1) if ekor else "-"
+        isi.append(f"| {nama} | {', '.join(str(r['id']) for r in g)} | {round(sum(r['total_kg'] for r in g), 2):g} | {fi} |")
+    return isi
 
 
 # ----------------------------------------------------------- dipanggil router
@@ -275,7 +325,17 @@ def jawab_pakan_muda(session: Session, pesan: str, user_key: str, sebelumnya: li
             r"kenapa|mengapa|penyebab|analis|vaksin|obat|telur|produksi|saran|bagaimana|^\s*(?:ingat|catat)", q):
         return None
     kelompok = _kelompok(q, _sumber(session))
-    return _jawab(session, pesan, kelompok) if kelompok else None
+    if not kelompok:
+        return None
+    try:
+        return _jawab(session, pesan, kelompok)
+    except LookupError as exc:
+        session.rollback()
+        return str(exc)
+    except Exception as exc:  # tampilkan sebab asli, jangan diteruskan ke model
+        session.rollback()
+        logger.exception("Gagal membaca pakan")
+        return f"Gagal membaca data pakan: {type(exc).__name__}: {str(exc)[:300]}"
 
 
 def tambah_pakan_muda(session: Session, pertanyaan: str, analisa: dict[str, Any]) -> None:
