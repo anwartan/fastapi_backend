@@ -22,6 +22,7 @@ from app.services.farm.farm_analytics import build_precomputed_analytics
 from app.services.farm.farm_metrics import tambah_pakan_vaksin
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm import self_learning as belajar
+from app.services.farm.tahan_timeout import buang_rincian, jawab_model, jawab_pakan_dewasa
 from app.services.farm.pakan_muda import jawab_pakan_muda, sudah_terhitung, tambah_pakan_muda
 from app.services.farm.produksi_standar import hitung, ringkas, is_standard_question, jawab_standar, target_date
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
@@ -261,6 +262,7 @@ def chat(
             jawab_pakan_muda(session, request.message, user_key, list(recent))
             or belajar.handle_teaching(session, request.message, user_key)
             or jawab_standar(session, request.message, user_key, previous)
+            or jawab_pakan_dewasa(session, request.message)
         )
     except Exception:
         session.rollback()
@@ -325,10 +327,12 @@ def chat(
     except Exception as exc:
         session.rollback()
         logger.exception("Gagal membangun konteks database Farm")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Gagal membaca data Farm: {type(exc).__name__}: {str(exc)[:300]}",
-        ) from exc
+        local_query_plan = {"use_database": False, "domains": []}
+        farm_context = {
+            "database_scope": "Farm / SessionDB1", "database_used": False, "selected_domains": [],
+            "period": None, "data": {}, "source_status": {},
+            "note": "Sebagian data Farm gagal dibaca. Jangan mengarang angka.",
+        }
 
     anomalies = []
     if request.warning_id:
@@ -537,7 +541,7 @@ def chat(
     except Exception:
         session.rollback()
         pakan_siap = False
-    if query_plan.get("use_database") and farm_context.get("period") and not age_only_context and not pakan_siap:
+    if query_plan.get("use_database") and farm_context.get("period") and not age_only_context and not pakan_siap and os.getenv("FARM_TEXT_TO_SQL", "1") != "0":
         try:
             session.commit()
             generated_sql_result = execute_generated_farm_sql(
@@ -610,6 +614,7 @@ def chat(
     farm_context.pop("perbandingan_umur_sama", None)
 
     farm_context = compact_farm_context(farm_context)
+    analisa_terhitung = buang_rincian(analisa_terhitung, request.message)
     today_str = datetime.now().strftime("%d-%m-%Y")
     dynamic_payload = {
         "pertanyaan": request.message.strip(),
@@ -708,7 +713,7 @@ def chat(
             has_warning=bool(anomalies),
             has_research=should_research_externally,
         )
-        reply, usage, model = _call_farm_ai_safe(messages, tier=model_tier)
+        reply, usage, model = jawab_model(messages, dynamic_payload, model_tier)
         logger.info(
             "[FARM AI CHAT] Provider selesai: %.2f detik (tier=%s)",
             time.perf_counter() - request_start,

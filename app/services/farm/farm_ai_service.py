@@ -46,10 +46,16 @@ def pick_tier_for_question(
     return "fast"
 
 
+class FarmAITimeout(RuntimeError):
+    pass
+
+
 def ask_farm_ai(
     messages: list[dict],
     tier: ModelTier = "smart",
     _token_override: int | None = None,
+    timeout: float | None = None,
+    effort: str | None = None,
 ):
     """OpenAI-compatible provider khusus Farm AI (kompatibel GPT Terra & OpenAI)."""
     api_key = os.getenv("FARM_OPENAI_API_KEY")
@@ -67,6 +73,9 @@ def ask_farm_ai(
         max_input_tokens = int(os.getenv("FARM_HARD_INPUT_TOKENS", "100000"))
     except ValueError as exc:
         raise RuntimeError("Konfigurasi token dan timeout Farm AI harus berupa angka.") from exc
+
+    if timeout:
+        timeout_read = timeout
 
     estimated_tokens, token_method = estimate_messages_tokens(messages, model)
     logger.info(
@@ -92,6 +101,7 @@ def ask_farm_ai(
         payload["prompt_cache_key"] = f"{cache_key}:{tier}"[:128]
 
     reasoning_effort = os.getenv("FARM_OPENAI_REASONING_EFFORT", "").strip()
+    reasoning_effort = effort or reasoning_effort
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
 
@@ -116,6 +126,13 @@ def ask_farm_ai(
             and "prompt_cache_key" in response.text.lower()
         ):
             payload.pop("prompt_cache_key", None)
+            response = requests.post(
+                endpoint, headers=headers, json=payload,
+                timeout=(timeout_connect, timeout_read),
+            )
+
+        if not response.ok and response.status_code in (400, 422) and "reasoning_effort" in response.text:
+            payload.pop("reasoning_effort", None)
             response = requests.post(
                 endpoint, headers=headers, json=payload,
                 timeout=(timeout_connect, timeout_read),
@@ -155,7 +172,7 @@ def ask_farm_ai(
             if refusal:
                 raise RuntimeError(f"Provider menolak permintaan: {str(refusal)[:300]}")
             if finish_reason == "length" and payload["max_completion_tokens"] < 8000:
-                return ask_farm_ai(messages, tier=tier, _token_override=8000)
+                return ask_farm_ai(messages, tier=tier, _token_override=8000, timeout=timeout, effort=effort)
             if finish_reason == "length":
                 raise RuntimeError("Provider menghentikan jawaban karena batas token keluaran.")
             raise RuntimeError(f"Provider mengembalikan jawaban kosong. finish_reason={finish_reason}")
@@ -181,6 +198,6 @@ def ask_farm_ai(
         return content.strip(), usage, str(data.get("model") or model)
 
     except requests.Timeout as exc:
-        raise RuntimeError(f"Provider Farm AI timeout setelah {timeout_read:g} detik.") from exc
+        raise FarmAITimeout(f"Provider Farm AI timeout setelah {timeout_read:g} detik.") from exc
     except requests.RequestException as exc:
         raise RuntimeError(f"Koneksi provider Farm AI gagal: {exc}") from exc

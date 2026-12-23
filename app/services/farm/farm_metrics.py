@@ -225,14 +225,14 @@ def hitung_pakan_vaksin(session: Session, start: date, end: date, kandang: str |
 
     pakan: dict[str, dict[date, float]] = defaultdict(lambda: defaultdict(float))
     for r in baca_pakan_dewasa(session, start, end):
-        rid, tgl = r.ID, r.Tgl
+        rid, tgl = _id_key(r.ID), r.Tgl
         if rid in d.house and tgl and pilih(d.house[rid]):
             pakan[d.house[rid]][tgl] += _num(r.Jmlh) + _num(r.Jmlh1)
 
     telur: dict[str, dict[date, float]] = defaultdict(lambda: defaultdict(float))
     for r in _rows(session, Telurpro, _sql_date_filter(Telurpro.Tgl, start, end)):
-        if r.ID in d.house and _to_date(r.Tgl):
-            telur[d.house[r.ID]][_to_date(r.Tgl)] += _num(r.Jmlh)
+        if _id_key(r.ID) in d.house and _to_date(r.Tgl):
+            telur[d.house[_id_key(r.ID)]][_to_date(r.Tgl)] += _num(r.Jmlh)
 
     per_kandang = []
     for nama, harian in sorted(pakan.items()):
