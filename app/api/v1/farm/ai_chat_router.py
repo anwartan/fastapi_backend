@@ -22,6 +22,7 @@ from app.services.farm.farm_analytics import build_precomputed_analytics
 from app.services.farm.farm_metrics import tambah_pakan_vaksin
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm import self_learning as belajar
+from app.services.farm.pakan_muda import jawab_pakan_muda, tambah_pakan_muda
 from app.services.farm.produksi_standar import hitung, ringkas, is_standard_question, jawab_standar, target_date
 from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
 from app.services.farm.farm_token_utils import (
@@ -243,6 +244,7 @@ def chat(
     # Produksi sesuai standar: dihitung langsung dari database (0 token).
     try:
         previous = ""
+        recent = []
         if conversation is not None:
             recent = session.exec(
                 select(FarmAIMessage.Content)
@@ -256,7 +258,8 @@ def chat(
             ).all()
             previous = next((text for text in recent if is_standard_question(text)), "")
         direct_reply = (
-            belajar.handle_teaching(session, request.message, user_key)
+            jawab_pakan_muda(session, request.message, user_key, list(recent))
+            or belajar.handle_teaching(session, request.message, user_key)
             or jawab_standar(session, request.message, user_key, previous)
         )
     except Exception:
@@ -584,6 +587,11 @@ def chat(
     # Hitung metrik pasti di Python SEBELUM dikirim ke LLM
     analisa_terhitung = build_precomputed_analytics(farm_context)
     tambah_pakan_vaksin(session, request.message, farm_context, analisa_terhitung, history_payload)
+    try:
+        tambah_pakan_muda(session, request.message, analisa_terhitung)
+    except Exception:
+        session.rollback()
+        logger.exception("Gagal menambahkan pakan ayam kecil/mini")
     # Standar produksi (datapebanding) selalu ikut untuk pertanyaan telur/produksi.
     if re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
         try:
