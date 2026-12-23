@@ -425,7 +425,7 @@ def chat(
     planner_reserve = 2500 if local_query_plan.get("use_database") else (
         2500 if any(term in request.message.lower() for term in (
             "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
-            "kematian", "vaksin", "obat", "seumuran", "umur ayam", "farm", "peternakan",
+            "kematian", "vaksin", "obat", "seumuran", "umur ayam",
         )) else 0
     )
     system_estimate, token_method = estimate_text_tokens(
@@ -470,7 +470,7 @@ def chat(
         "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
         "kematian", "vaksin", "obat", "seumuran", "umur ayam",
         "naik", "turun", "banding", "tren", "rata-rata", "anjlok", "menurun", "meningkat",
-        "stok", "gudang", "data", "jumlah", "total", "farm", "peternakan",
+        "stok", "gudang", "data", "jumlah", "total",
     )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
     if not query_plan.get("use_database") and farm_operational_hint:
         session.commit()  # lepas koneksi DB selama menunggu model AI
@@ -603,12 +603,7 @@ def chat(
         session.rollback()
         logger.exception("Gagal menambahkan pakan ayam kecil/mini")
     # Standar produksi (datapebanding) selalu ikut untuk pertanyaan telur/produksi.
-    farm_wide_analysis = any(term in question_lower for term in (
-        "kondisi farm", "analisis farm", "analisa farm", "kondisi peternakan",
-        "analisis peternakan", "analisa peternakan", "performa farm",
-        "kesehatan farm", "ringkasan farm",
-    ))
-    if farm_wide_analysis or re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
+    if re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
         try:
             standar = hitung(session, target_date(request.message, date.today()), user_key)
             analisa_terhitung["standar_produksi_per_kandang"] = ringkas(standar)
@@ -656,29 +651,33 @@ def chat(
         messages, os.getenv("FARM_OPENAI_MODEL")
     )
     try:
-        hard_input_tokens = max(
-            1000, int(os.getenv("FARM_HARD_INPUT_TOKENS", "100000"))
+        hard_input_tokens = max(1000, int(os.getenv("FARM_HARD_INPUT_TOKENS", "100000")))
+        # Soft budget mengendalikan biaya; hard limit hanya pagar keselamatan provider.
+        target_input_tokens = max(
+            6000, min(hard_input_tokens, int(os.getenv("FARM_TARGET_INPUT_TOKENS", "24000")))
         )
     except ValueError:
-        hard_input_tokens = 100000
+        hard_input_tokens, target_input_tokens = 100000, 24000
 
-    if estimated_prompt_tokens > hard_input_tokens:
-        history_payload = history_payload[-2:]
+    # Kompresi dilakukan sebelum mencapai hard limit. Jadi force_continue tidak
+    # otomatis mengirim prompt 90k token; ia hanya melewati konfirmasi pengguna.
+    if estimated_prompt_tokens > target_input_tokens:
+        before_compaction = estimated_prompt_tokens
+        # Sisakan riwayat paling baru saja; data farm dan ringkasan SQL lebih penting.
+        history_payload = history_payload[-1:]
+        dynamic_payload["history"] = history_payload
+        system_tokens, _ = estimate_text_tokens(FARM_SYSTEM_PROMPT, os.getenv("FARM_OPENAI_MODEL"))
+        history_tokens, _ = estimate_payload_tokens(history_payload, os.getenv("FARM_OPENAI_MODEL"))
+        payload_budget = max(2500, target_input_tokens - system_tokens - history_tokens - 1000)
         dynamic_payload, fitted_payload_tokens, compaction_steps = fit_payload_to_token_budget(
             dynamic_payload,
-            max_tokens=max(500, hard_input_tokens - system_estimate - 1200),
+            max_tokens=payload_budget,
             model=os.getenv("FARM_OPENAI_MODEL"),
         )
-        if compaction_steps:
-            dynamic_payload["keterangan_pemadatan_konteks"] = (
-                "Sebagian detail baris, catatan, atau referensi diringkas untuk batas teknis model. "
-                "Ringkasan agregat SQL dan periode analisis dipertahankan. Jangan menganggap detail "
-                "yang tidak disertakan sebagai nol atau tidak pernah terjadi."
-            )
         dynamic_user_prompt = (
-            "Jawab pertanyaan pengguna berdasarkan data dan referensi yang tersedia. "
-            "WAJIB gunakan angka pasti dari `analisa_terhitung` tanpa menghitung ulang dari baris mentah. "
-            "Pilih format yang paling membantu; jangan tampilkan data mentah.\n\n"
+            "Jawab berdasarkan data Farm yang tersedia. Gunakan angka pasti dari analisa_terhitung. "
+            "Ringkasan agregat per kandang dipertahankan; data mentah dan rincian berulang telah diringkas. "
+            "Jangan menganggap data yang tidak disertakan sebagai nol. Jangan mengarang angka.\n\n"
             + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
         )
         messages = [{"role": "system", "content": FARM_SYSTEM_PROMPT}]
@@ -688,25 +687,24 @@ def chat(
             messages, os.getenv("FARM_OPENAI_MODEL")
         )
         logger.info(
-            "[FARM AI TOKENS] compaction_steps=%s payload_tokens=%s",
-            compaction_steps,
-            fitted_payload_tokens,
+            "[FARM AI TOKENS] compression before=%s after=%s payload_tokens=%s target=%s steps=%s",
+            before_compaction, estimated_prompt_tokens, fitted_payload_tokens,
+            target_input_tokens, compaction_steps,
         )
 
     if estimated_prompt_tokens > hard_input_tokens:
         raise HTTPException(
             status_code=413,
             detail=(
-                "Konteks analisis masih melebihi batas teknis model setelah diringkas. "
-                "Periode tidak dibatasi; pecah analisis menjadi kandang atau metrik yang lebih spesifik."
+                "Ringkasan inti analisis Farm masih melebihi batas teknis model setelah data mentah "
+                "dan konteks opsional diringkas. Periode tetap dapat dipilih; pecah hanya bila "
+                "ringkasan inti seluruh kandang memang terlalu besar."
             ),
         )
 
     logger.info(
-        "[FARM AI TOKENS] final_input=%s method=%s hard_limit=%s",
-        estimated_prompt_tokens,
-        token_method,
-        hard_input_tokens,
+        "[FARM AI TOKENS] final_input=%s method=%s target=%s hard_limit=%s",
+        estimated_prompt_tokens, token_method, target_input_tokens, hard_input_tokens,
     )
 
     # Query pakan di atas membuka transaksi lagi. Lepas koneksinya sebelum menunggu AI,
