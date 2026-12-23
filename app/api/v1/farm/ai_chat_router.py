@@ -259,7 +259,8 @@ def chat(
             ).all()
             previous = next((text for text in recent if is_standard_question(text)), "")
         direct_reply = (
-            jawab_pakan_muda(session, request.message, user_key, list(recent))
+            jawab_pakan_muda(session, request.message, user_key, list(recent),
+                             (request.date_from, request.date_to))
             or belajar.handle_teaching(session, request.message, user_key)
             or jawab_standar(session, request.message, user_key, previous)
             or jawab_pakan_dewasa(session, request.message)
