@@ -425,7 +425,7 @@ def chat(
     planner_reserve = 2500 if local_query_plan.get("use_database") else (
         2500 if any(term in request.message.lower() for term in (
             "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
-            "kematian", "vaksin", "obat", "seumuran", "umur ayam",
+            "kematian", "vaksin", "obat", "seumuran", "umur ayam", "farm", "peternakan",
         )) else 0
     )
     system_estimate, token_method = estimate_text_tokens(
@@ -470,7 +470,7 @@ def chat(
         "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
         "kematian", "vaksin", "obat", "seumuran", "umur ayam",
         "naik", "turun", "banding", "tren", "rata-rata", "anjlok", "menurun", "meningkat",
-        "stok", "gudang", "data", "jumlah", "total",
+        "stok", "gudang", "data", "jumlah", "total", "farm", "peternakan",
     )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
     if not query_plan.get("use_database") and farm_operational_hint:
         session.commit()  # lepas koneksi DB selama menunggu model AI
@@ -603,7 +603,12 @@ def chat(
         session.rollback()
         logger.exception("Gagal menambahkan pakan ayam kecil/mini")
     # Standar produksi (datapebanding) selalu ikut untuk pertanyaan telur/produksi.
-    if re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
+    farm_wide_analysis = any(term in question_lower for term in (
+        "kondisi farm", "analisis farm", "analisa farm", "kondisi peternakan",
+        "analisis peternakan", "analisa peternakan", "performa farm",
+        "kesehatan farm", "ringkasan farm",
+    ))
+    if farm_wide_analysis or re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
         try:
             standar = hitung(session, target_date(request.message, date.today()), user_key)
             analisa_terhitung["standar_produksi_per_kandang"] = ringkas(standar)

@@ -47,6 +47,82 @@ def _get(row: Any, key: str, default: Any = None) -> Any:
     return getattr(row, key, default)
 
 
+
+
+def _historical_house_summary(farm_context: dict[str, Any]) -> dict[str, Any] | None:
+    """Aggregate SQL monthly rows by house so long-range analysis is not limited to recent detail."""
+    historical = farm_context.get("ringkasan_periode_historis") or {}
+    monthly_rows = historical.get("per_kandang") or []
+    if not monthly_rows:
+        return None
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in monthly_rows:
+        if not isinstance(row, dict):
+            continue
+        house = str(row.get("kandang") or "").strip()
+        if not house:
+            continue
+        item = grouped.setdefault(house, {
+            "kandang": house, "bulan_tercatat": 0,
+            "total_telur_butir": 0.0, "persen_bulanan": [],
+            "total_mati_ekor": 0.0, "total_sakit_ekor": 0.0,
+            "total_jual_ekor": 0.0, "pakan_ayammini_kg": 0.0,
+            "pakan_anak_ayam_kg": 0.0, "bulan_telur_tercatat": 0,
+            "bulan_kematian_tercatat": 0,
+        })
+        item["bulan_tercatat"] += 1
+        for source, target, counter in (
+            ("telur_butir", "total_telur_butir", "bulan_telur_tercatat"),
+            ("mati_ekor", "total_mati_ekor", "bulan_kematian_tercatat"),
+            ("sakit_ekor", "total_sakit_ekor", None),
+            ("jual_ekor", "total_jual_ekor", None),
+            ("pakan_ayammini_kg", "pakan_ayammini_kg", None),
+            ("pakan_anak_ayam_kg", "pakan_anak_ayam_kg", None),
+        ):
+            value = row.get(source)
+            if value is not None:
+                item[target] += _to_float(value)
+                if counter:
+                    item[counter] += 1
+        percent = row.get("persen_rata_rata")
+        if percent is not None:
+            item["persen_bulanan"].append(_to_float(percent))
+
+    result = []
+    for item in grouped.values():
+        vals = item.pop("persen_bulanan")
+        item["rata_persen_bulanan"] = round(sum(vals) / len(vals), 2) if vals else None
+        for key in ("total_telur_butir", "total_mati_ekor", "total_sakit_ekor",
+                    "total_jual_ekor", "pakan_ayammini_kg", "pakan_anak_ayam_kg"):
+            item[key] = round(item[key], 2)
+        result.append(item)
+
+    return {
+        "periode": historical.get("periode"),
+        "granularitas": "agregat_bulanan_per_kandang",
+        "cakupan": "seluruh periode yang diminta; metrik diringkas dari agregat bulanan SQL",
+        "peringkat_persen": sorted(
+            [r for r in result if r["rata_persen_bulanan"] is not None],
+            key=lambda r: r["rata_persen_bulanan"], reverse=True,
+        ),
+        "peringkat_produksi": sorted(
+            [r for r in result if r["bulan_telur_tercatat"] > 0],
+            key=lambda r: r["total_telur_butir"], reverse=True,
+        ),
+        "peringkat_kematian": sorted(
+            [r for r in result if r["bulan_kematian_tercatat"] > 0],
+            key=lambda r: r["total_mati_ekor"], reverse=True,
+        ),
+        "per_kandang": sorted(result, key=lambda r: r["kandang"].casefold()),
+        "source_status": historical.get("source_status", {}),
+        "catatan": (
+            "Persen adalah rata-rata dari nilai rata-rata bulanan yang tersedia, bukan rata-rata harian tertimbang. "
+            "Total butir/mati/sakit/jual dijumlahkan dari agregat bulanan. Bulan tanpa catatan tidak dianggap nol."
+        ),
+    }
+
+
 def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
     """Hitung metrik matang (siap analisis) dari konteks database Farm."""
     # Mode umur-sama: hanya hasil perbandingan umur yang relevan (hemat token).
@@ -54,6 +130,7 @@ def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
     if isinstance(age_ctx, dict) and not farm_context.get("analisa_perbandingan_kandang"):
         return {
             "perbandingan_umur_sama": age_ctx,
+            "ringkasan_historis_per_kandang": _historical_house_summary(farm_context),
             "catatan_penting": (
                 "Jawab HANYA dari perbandingan_umur_sama: peringkat menurut jumlah_persen_dibagi_7, sebutkan kandang tertinggi, "
                 "deskripsikan, lalu buat rangkuman. Kandang yang belum mencapai umur cukup disebut jumlahnya. "
@@ -80,6 +157,7 @@ def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
             "peringkat_persen_telurpro": cmp_ctx.get("peringkat_persen_telurpro"),
             "kandang_kematian_tertinggi": cmp_ctx.get("kandang_kematian_tertinggi"),
             "perbandingan_per_kandang": cmp_ctx.get("kandang"),
+            "ringkasan_historis_per_kandang": _historical_house_summary(farm_context),
             "kandang_fokus": cmp_ctx.get("fokus"),
             "perbandingan_umur_sama": farm_context.get("perbandingan_umur_sama"),
             "catatan_penting": (
@@ -199,6 +277,7 @@ def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "perbandingan_umur_sama": farm_context.get("perbandingan_umur_sama"),
+        "ringkasan_historis_per_kandang": _historical_house_summary(farm_context),
         "ringkasan_pasti": {
             "total_kematian_ekor": total_mati,
             "total_ayam_sakit_ekor": total_sakit,

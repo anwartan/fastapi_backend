@@ -171,7 +171,20 @@ def _local_plan(question: str) -> dict[str, Any]:
         domains.add("referensi")
         metrics.add("referensi_operasional")
 
-    broad = any(x in q for x in ("analisis lengkap", "kondisi kandang", "performa kandang", "secara keseluruhan", "semua data", "analisis keseluruhan"))
+    # Permintaan kondisi Farm secara umum harus selalu mengambil konteks operasional,
+    # walaupun pengguna tidak menyebut kata "kandang", "ayam", atau metrik tertentu.
+    farm_wide_intents = (
+        "analisis kondisi farm", "analisa kondisi farm", "kondisi farm",
+        "analisis farm", "analisa farm", "evaluasi farm", "performa farm",
+        "kesehatan farm", "ringkasan farm", "kondisi peternakan",
+        "analisis peternakan", "analisa peternakan", "evaluasi peternakan",
+        "performa peternakan", "kondisi ternak", "analisis ternak",
+    )
+    broad = any(x in q for x in (
+        "analisis lengkap", "kondisi kandang", "performa kandang",
+        "secara keseluruhan", "semua data", "analisis keseluruhan",
+        *farm_wide_intents,
+    ))
     if "kandang" in q and any(x in q for x in ("analisis", "analisa", "bagaimana", "kenapa", "mengapa", "evaluasi", "kondisi", "performa")):
         broad = True
     if "per kandang" in q:
@@ -206,7 +219,12 @@ def plan_farm_query(question: str, *, allow_model: bool = True) -> dict[str, Any
     if plan.get("use_database") or not allow_model or plan.get("planner") == "local_general_knowledge":
         return plan
     q = (question or "").lower()
-    farm_terms = ("kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi", "vaksin", "obat", "seumuran", "umur", "stok", "gudang", "data", "jumlah", "total")
+    farm_terms = (
+        "farm", "peternakan", "kondisi", "analisis farm", "analisa farm",
+        "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan",
+        "populasi", "vaksin", "obat", "seumuran", "umur", "stok", "gudang",
+        "data", "jumlah", "total",
+    )
     if any(term in q for term in farm_terms) or re.search(r"\b\d{1,3}[a-z]?\b", q):
         plan.update({
             "use_database": True,

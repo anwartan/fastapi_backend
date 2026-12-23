@@ -9,8 +9,8 @@ from app.services.farm.farm_ai_service import ask_farm_ai as _provider_ask
 async def ask_farm_ai(session, question: str, days: int = 60):
     if not question or not question.strip():
         raise ValueError("Pertanyaan tidak boleh kosong.")
-    if days < 1 or days > 365:
-        raise ValueError("days harus antara 1 sampai 365.")
+    if days < 1:
+        raise ValueError("days harus minimal 1 hari.")
 
     # Endpoint /farm-ai/ask juga memakai data live dan pemetaan yang sama
     # dengan endpoint percakapan /ai/chat.

@@ -1892,6 +1892,11 @@ def _select_query_domains(question: str) -> set[str]:
     broad = any(term in q for term in (
         "analisis lengkap", "kondisi kandang", "performa kandang",
         "secara keseluruhan", "semua data", "analisis keseluruhan",
+        "analisis kondisi farm", "analisa kondisi farm", "kondisi farm",
+        "analisis farm", "analisa farm", "evaluasi farm", "performa farm",
+        "kesehatan farm", "ringkasan farm", "kondisi peternakan",
+        "analisis peternakan", "analisa peternakan", "evaluasi peternakan",
+        "performa peternakan", "kondisi ternak", "analisis ternak",
     )) or ("analisis kandang" in q and not domains)
     if broad:
         domains.update({"ayam", "telur", "pakan"})
@@ -2104,7 +2109,8 @@ def _resolve_analysis_period(
             raise ValueError("Tanggal akhir tidak boleh melebihi hari ini.")
         return end_date, end_date
     if days is not None:
-        return today - timedelta(days=max(1, int(days))), today
+        span = max(1, int(days))
+        return today - timedelta(days=span - 1), today
     return _earliest_farm_date(session, today), today
 
 
@@ -3422,9 +3428,12 @@ def build_question_context(
             end=end,
             selected_kandang=(selected.get("kandang") if selected and not is_comparison else None),
             domains=domains,
-            group_by_kandang=(selected is not None) or (not open_period and (
-                is_comparison or any(term in _normal(question) for term in ("semua kandang", "seluruh kandang", "per kandang"))
-            )),
+            group_by_kandang=(selected is not None) or any(term in _normal(question) for term in (
+                "semua kandang", "seluruh kandang", "per kandang", "kondisi farm",
+                "analisis farm", "analisa farm", "kondisi peternakan",
+                "analisis peternakan", "analisa peternakan", "performa farm",
+                "ringkasan farm",
+            )) or (not open_period and is_comparison),
         )
     else:
         historical_summary = _build_period_summary(

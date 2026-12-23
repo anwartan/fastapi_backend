@@ -28,7 +28,6 @@ class AskRequest(BaseModel):
     days: int = Field(
         default=30,
         ge=1,
-        le=365,
     )
 
 
@@ -40,10 +39,10 @@ def dashboard(
 ):
     _require_farm_ai_level(current_user)
     try:
-        if days < 1 or days > 365:
+        if days < 1:
             raise HTTPException(
                 status_code=400,
-                detail="days harus antara 1 sampai 365",
+                detail="days harus minimal 1 hari",
             )
 
         snapshot = build_farm_snapshot(
