@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any
 
-from sqlalchemy import select as sa_select
+from sqlalchemy import column, inspect, select as sa_select, table
 from sqlmodel import Session
 
+from app.model.farm.ayam import Ayam
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.mskanakayam import Mskanakayam
-from app.services.farm.pakan_dewasa import selisih_persen
-from app.services.farm.pakan_muda import NAMA, _angka_id, _flag, _kelompok, _sumber, hitung
+from app.services.farm.pakan_dewasa import selisih_persen, tanggal_pakan
+from app.services.farm.pakan_muda import NAMA, _angka, _angka_id, _flag, _kelompok, _rapat, _sumber, hitung
+from app.services.farm.farm_query_engine import _to_date
 
 logger = logging.getLogger("farm_ai.performa_muda")
 
@@ -21,6 +24,18 @@ _SALAH_KETIK = (
     (r"\b(?:analksi|analisi|anlisa|anlisis|analsia|anaisa|analiss|analisia)\b", "analisa"),
     (r"\b(?:perfoma|performan|peforma|preforma)\b", "performa"),
 )
+_SALAH_KETIK += (
+    (r"\bdi(?:mkn|mkan|makn)\b", "dimakan"),
+    (r"\b(?:mknan|mkanan|maknan)\b", "makanan"),
+    (r"\b(?:mkn|mkan)\b", "makan"),
+)
+_PAKAN_KATA = re.compile(r"pakan|makan|\bfeed\b")
+_SEMUA = re.compile(r"total|keseluruhan|semua|sejak|dari (?:waktu|wkt|awal|masa)|\bmasa\b")
+# Periode tertentu atau topik lain ditangani alur biasa.
+_BUKAN_TOTAL = re.compile(
+    r"kenapa|mengapa|telur|vaksin|obat|harga|hari ini|kemarin|\d+\s*(?:hari|minggu|bulan)|"
+    r"januari|februari|maret|april|\bmei\b|juni|juli|agustus|september|oktober|november|desember|^\s*(?:ingat|catat)")
+
 _MINTA = re.compile(r"performa|analis|evaluasi|kondisi|perkembangan|\bcek\b|laporan|ringkas")
 # Pertanyaan sebab/saran tetap dijawab model, dengan angka dari sini.
 _PERLU_MODEL = re.compile(r"kenapa|mengapa|penyebab|saran|bagaimana cara|vaksin|obat|telur|harga|^\s*(?:ingat|catat)")
@@ -34,6 +49,85 @@ def rapikan_pertanyaan(teks: str) -> str:
     for pola, ganti in _SALAH_KETIK:
         teks = re.sub(pola, ganti, teks, flags=re.I)
     return teks
+
+
+def _baca_pakan(session: Session, pola: str, kolom_pakan: tuple[str, ...], today: date):
+    """{ID: {kolom: kg}} dan {ID: (tanggal awal, tanggal akhir)} dari seluruh riwayat."""
+    inspector = inspect(session.connection())
+    nama = next((n for n in inspector.get_table_names() if re.fullmatch(pola, _rapat(n))), None)
+    if not nama:
+        raise LookupError(f"Tabel pakan ({pola}) tidak ditemukan.")
+    asli = {_rapat(c["name"]): c["name"] for c in inspector.get_columns(nama)}
+    pakai = [asli[c] for c in kolom_pakan if c in asli]
+    t = table(nama, *[column(c) for c in [asli["id"], asli["tgl"], *pakai]])
+    kg: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    masa: dict[int, tuple[date, date]] = {}
+    for r in session.execute(sa_select(t)).mappings():
+        hari = _to_date(r[asli["tgl"]]) or tanggal_pakan(r[asli["tgl"]])
+        rid = int(_angka(r[asli["id"]]))
+        if not rid or (hari and hari > today):
+            continue
+        for c in pakai:
+            kg[rid][c] += _angka(r[c])
+        if hari:
+            a, b = masa.get(rid, (hari, hari))
+            masa[rid] = (min(a, hari), max(b, hari))
+    return nama, pakai, kg, masa
+
+
+def jawab_total_pakan(session: Session, q: str, today: date) -> str:
+    """Total pakan ayam mini AKTIF sejak masih anak ayam."""
+    mini = session.execute(sa_select(Ayammini.__table__)).all()
+    batch = {b.ID: b for b in session.execute(sa_select(Mskanakayam.__table__)).all()}
+    kandang: dict[int, set[str]] = defaultdict(set)
+    for a in session.execute(sa_select(Ayam.__table__)).all():
+        if a.ID_Mini and str(a.Kandang or "").strip():
+            kandang[a.ID_Mini].add(str(a.Kandang).strip())
+    pilih = re.search(r"\bmini\s+([a-z]|\d{1,2}[a-z]?)\b", q)
+    rapi = lambda v: re.sub(r"kandang|kdg|mini|[^a-z0-9]", "", str(v or "").lower())
+
+    def aktif(m) -> bool:
+        pos = _flag(m.PosAyamMini)
+        if pos is None and m.ID_kcl in batch:
+            pos = _flag(batch[m.ID_kcl].PosAyamMini)
+        return bool(pos)
+
+    def cocok(m) -> bool:
+        b = batch.get(m.ID_kcl)
+        nilai = [m.Kelas, m.Ket, m.Jenis, b.Kelas if b else None, *kandang.get(m.ID, ())]
+        return not pilih or any(rapi(v) == pilih.group(1) for v in nilai if v)
+
+    dipilih = [m for m in mini if aktif(m) and cocok(m)]
+    label = f"Mini {pilih.group(1).upper()}" if pilih else "Mini"
+    if not dipilih:
+        return f"Tidak ada kelompok **{label}** yang berstatus aktif (PosAyamMini = 1)."
+
+    t_mini, k_mini, kg_mini, masa_mini = _baca_pakan(session, r"inpaya?m+ini", ("jmlhmkn", "jmlh", "jmlh1", "jmlh2"), today)
+    t_kcl, k_kcl, kg_kcl, masa_kcl = _baca_pakan(session, r"inpharanakayam", ("makanan", "jmlh1", "jmlh2"), today)
+
+    isi, total_kcl, total_mini, catatan = [], 0.0, 0.0, []
+    for m in sorted(dipilih, key=lambda x: x.ID):
+        saudara = [x for x in mini if x.ID_kcl == m.ID_kcl]
+        semua_ekor = sum(float(x.Jmlh or 0) for x in saudara)
+        porsi = float(m.Jmlh or 0) / semua_ekor if len(saudara) > 1 and semua_ekor else 1.0
+        kecil = sum(kg_kcl.get(m.ID_kcl, {}).values()) * porsi
+        besar = sum(kg_mini.get(m.ID, {}).values())
+        total_kcl += kecil
+        total_mini += besar
+        nama = ", ".join(sorted(kandang.get(m.ID, ()))) or "belum masuk kandang"
+        isi += ["", f"### {nama} · ID {m.ID}"]
+        for judul, kg, masa, rid in (("Masa anak ayam", kecil, masa_kcl, m.ID_kcl), ("Masa mini", besar, masa_mini, m.ID)):
+            waktu = f" ({masa[rid][0].isoformat()} s.d. {masa[rid][1].isoformat()})" if rid in masa else " (belum ada data)"
+            isi.append(f"- {judul}: {_angka_id(kg)} kg{waktu}")
+        isi.append(f"- **Total: {_angka_id(kecil + besar)} kg**")
+        if porsi < 1:
+            catatan.append(f"ID {m.ID}: bibit {m.ID_kcl} dibagi ke {len(saudara)} kelompok mini, pakan anak ayam dihitung {porsi:.0%} sesuai jumlah ekor")
+
+    kepala = [f"## 🐥 Total pakan {label} aktif: {_angka_id(total_kcl + total_mini)} kg",
+              f"Anak ayam {_angka_id(total_kcl)} kg + mini {_angka_id(total_mini)} kg, dari awal sampai data terakhir."]
+    ekor = [""] + [f"- {c}" for c in catatan] if catatan else []
+    sumber = f"_Kolom: {t_kcl} ({' + '.join(k_kcl)}), {t_mini} ({' + '.join(k_mini)})._"
+    return "\n".join(kepala + isi + ekor + ["", sumber])
 
 
 def data_performa(session: Session, kelompok: str, pertanyaan: str, today: date | None = None) -> dict[str, Any]:
@@ -162,6 +256,14 @@ def _format(kelompok: str, data: dict[str, Any], today: date) -> str:
 
 def jawab_performa_muda(session: Session, pertanyaan: str, today: date | None = None) -> str | None:
     q = pertanyaan.lower()
+    if (re.search(r"\bmini\b", q) and _PAKAN_KATA.search(q) and _SEMUA.search(q)
+            and not _BUKAN_TOTAL.search(q)):
+        try:
+            return jawab_total_pakan(session, q, today or date.today())
+        except Exception as exc:
+            session.rollback()
+            logger.exception("Gagal menghitung total pakan mini")
+            return f"Gagal membaca data pakan: {type(exc).__name__}: {str(exc)[:300]}"
     if not _MINTA.search(q) or _PERLU_MODEL.search(q):
         return None
     kelompok = [k for k in _kelompok(q, _sumber(session)) if k in ("mini", "kecil")]

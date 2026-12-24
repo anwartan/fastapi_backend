@@ -23,6 +23,7 @@ from app.services.farm.farm_analytics import build_precomputed_analytics
 from app.services.farm.farm_metrics import tambah_pakan_vaksin
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm import self_learning as belajar
+from app.services.farm.universal import jawab_universal
 from app.services.farm.tahan_timeout import buang_rincian, jawab_model, jawab_pakan_dewasa
 from app.services.farm.pakan_muda import jawab_pakan_muda, sudah_terhitung, tambah_pakan_muda
 from app.services.farm.produksi_standar import hitung, ringkas, is_standard_question, jawab_standar, target_date
@@ -265,6 +266,8 @@ def chat(
             previous = next((text for text in recent if is_standard_question(text)), "")
         direct_reply = (
             jawab_performa_muda(session, request.message)
+            or jawab_universal(session, request.message, list(recent),
+                               (request.date_from, request.date_to))
             or jawab_pakan_muda(session, request.message, user_key, list(recent),
                              (request.date_from, request.date_to))
             or belajar.handle_teaching(session, request.message, user_key)
