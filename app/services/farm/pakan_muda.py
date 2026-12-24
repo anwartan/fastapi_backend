@@ -48,6 +48,9 @@ _ALIAS_TABEL = {
     "inputharanakayam": "inpharanakayam",
 }
 _PAKAN = re.compile(r"pakan|makan|\bfeed\b|\bfi\b|penggunaan|pemakaian|pakai|konsumsi")
+_RINCIAN_JENIS = re.compile(
+    r"masing[\s\-]*masing\s*(?:jenis|makan|pakan)|per\s*jenis|rincian\s*(?:jenis|pakan|makan)|jenis\s*(?:makan|pakan)"
+)
 _KODE_PAKAN = re.compile(r"(?<![a-z0-9])(?!(?:id|tgl|ke|di|kdg)-?\d)([a-z]{1,3}-?\d{2,4})(?![a-z0-9])")
 _AJAR = re.compile(r"\b(?:ambil|baca)\w*\b.*?\bdari\s+(?P<tabel_kata>tabel\s+)?(?P<sisa>.+)$", re.I | re.S)
 
@@ -234,7 +237,6 @@ def jawab_jenis_besar(session: Session, pertanyaan: str, jenis: str, today: date
         urut = sorted(total, key=lambda n: (int(re.sub(r"\D", "", n) or 0), n))
         isi = [f"**Ayam besar: {_angka_id(sum(total.values()))} kg pakan {label}**", f"Periode {waktu}", ""]
         isi += [f"- Kandang {n}: {_angka_id(total[n])} kg, {len(hari_pakai[n])} hari" for n in urut]
-        isi += ["", "Sumber: ayammkn (Jmlh + Jmlh1), ketayammkn"]
     if tanpa:
         isi.append(f"Ada {_angka_id(tanpa)} kg yang jenisnya tidak tercatat, tidak ikut dihitung.")
     return "\n".join(isi)
@@ -346,7 +348,7 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
                     + sum(kg for n, kg in tambahan[rid][d] if _rapat(n or berlaku) == jenis_minta)
                 if not harian[d]:
                     del harian[d]
-    kumulatif = bool(jenis_minta or re.search(r"\b(?:telah|sudah|keseluruhan|sejak)\b", q))
+    kumulatif = bool(jenis_minta or _RINCIAN_JENIS.search(q) or re.search(r"\b(?:telah|sudah|keseluruhan|sejak)\b", q))
     if rentang and any(rentang) and not umur:
         periode = (rentang[0] or date.min, rentang[1] or today)
         dipilih = True
@@ -434,18 +436,36 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
         std = tuple(round(sum(x[i] for x in stds) / len(stds), 1) for i in (0, 1)) if stds else None
         total = sum(harian[d] for d in hari_dipakai)
         rincian_tambahan: dict[str, float] = defaultdict(float)
+        rincian_per_jenis: dict[str, float] = defaultdict(float)
+        hari_per_jenis: dict[str, set[date]] = defaultdict(set)
+
         for d in hari_dipakai:
+            berlaku = next((j for tgl, j in reversed(riwayat_jenis.get(rid, [])) if tgl <= d), "")
+            nama_utama = berlaku or "Jenis pakan utama belum tercatat"
+            kg_utama = utama[rid].get(d, 0.0)
+            if kg_utama > 0:
+                rincian_per_jenis[nama_utama] += kg_utama
+                hari_per_jenis[nama_utama].add(d)
+
             for nama_tambahan, jumlah_tambahan in tambahan[rid].get(d, []):
-                label = nama_tambahan or "Jenis pakan tambahan belum tercatat"
-                rincian_tambahan[label] += jumlah_tambahan
+                if jumlah_tambahan <= 0:
+                    continue
+                label_tmb = nama_tambahan or "Jenis pakan tambahan belum tercatat"
+                rincian_tambahan[label_tmb] += jumlah_tambahan
+                rincian_per_jenis[nama_tambahan or nama_utama] += jumlah_tambahan
+                hari_per_jenis[nama_tambahan or nama_utama].add(d)
+
         total_utama = sum(utama[rid].get(d, 0.0) for d in hari_dipakai)
         baris.append({
             "id": rid,
             "kelas": getattr(induk.get(rid), "Kelas", None),
-            "jenis_ayam": jenis_ayam, "jenis_pakan": jenis_minta.upper() if jenis_minta else jenis.get(rid),
+            "jenis_ayam": jenis_ayam,
+            "jenis_pakan": jenis_minta.upper() if jenis_minta else jenis.get(rid),
             "mati": int(sum(mati[rid].get(d, 0) for d in hari_dipakai)),
             "jual": int(sum(jual[rid].get(d, 0) for d in hari_dipakai)),
-            "gram": gram, "ekor_hari": ekor_hari, "stds": stds,
+            "gram": gram,
+            "ekor_hari": ekor_hari,
+            "stds": stds,
             "kandang": ", ".join(sorted(nama_kandang)) or None,
             "tanggal": f"{hari_dipakai[0].isoformat()} s.d. {hari_dipakai[-1].isoformat()}",
             "umur_hari": (hari_dipakai[-1] - masuk).days if masuk else None,
@@ -456,6 +476,12 @@ def hitung(session: Session, kelompok: str, pertanyaan: str, today: date | None 
             "pakan_tambahan_kolom": src["kolom"][1] if len(src["kolom"]) > 1 else None,
             "rincian_pakan_tambahan_kg": {
                 nama: round(jumlah, 2) for nama, jumlah in rincian_tambahan.items()
+            },
+            "rincian_per_jenis_kg": {
+                nama: round(jumlah, 2) for nama, jumlah in rincian_per_jenis.items()
+            },
+            "hari_per_jenis": {
+                nama: len(tgl_set) for nama, tgl_set in hari_per_jenis.items()
             },
             "rata_kg_per_hari": round(total / len(hari_dipakai), 2),
             "gram_per_ekor_per_hari": fi,
@@ -483,6 +509,8 @@ def _kolom_keluar(tabel: str) -> list[str]:
 def _jawab(session: Session, pertanyaan: str, kelompok: list[str],
            rentang: tuple[date | None, date | None] | None = None) -> str:
     bagian = []
+    q = pertanyaan.lower()
+    minta_rincian = bool(_RINCIAN_JENIS.search(q))
     for k in kelompok:
         h = hitung(session, k, pertanyaan, rentang=rentang)
         nama = NAMA.get(k, "Ayam " + k)
@@ -495,7 +523,7 @@ def _jawab(session: Session, pertanyaan: str, kelompok: list[str],
         if not h["baris"]:
             ada = f"Data yang ada: {h['data_tersedia']}." if h["data_tersedia"] else "Tabel itu belum berisi data yang terbaca."
             if not h["data_tersedia"] and h["contoh_tgl"]:
-                ada = f"Tabel berisi data, tetapi format Tgl tidak dikenali, contoh: {', '.join(h['contoh_tgl'])}."
+                ada = "Tabel berisi data, tetapi format tanggal tidak dikenali."
             if jenis:
                 ada += f" Jenis pakan yang tercatat: {', '.join(h['jenis_tercatat']) or '(tidak ada)'}."
                 ada += _catatan_tanpa_jenis(h)
@@ -512,15 +540,14 @@ def _jawab(session: Session, pertanyaan: str, kelompok: list[str],
         total = sum(r["total_kg"] for r in h["baris"])
         isi = [f"**{nama}: {_angka_id(total)} kg{' pakan' + jenis if jenis else ''}**",
                f"Periode {h['patokan']}" + (" (dari pilihan tanggal)" if h["periode_dipilih"] else "")]
-        per_kandang = bool(re.search(r"kand\w*g|kndg", pertanyaan.lower()))
-        isi += _daftar(h["baris"], per_kandang, bool(jenis))
+        per_kandang = bool(re.search(r"kand\w*g|kndg", q))
+        isi += _daftar(h["baris"], per_kandang, bool(jenis), minta_rincian=minta_rincian)
         if jenis and h["kg_tanpa_jenis"]:
             isi.append("\n" + _catatan_tanpa_jenis(h).strip())
         if h["dilewati_posisi"]:
             isi.append(f"\n{h['dilewati_posisi']} ID sudah pindah posisi (tambahkan kata `riwayat` untuk melihatnya).")
         if h["catatan_jenis"]:
             isi.append(f"\n{h['catatan_jenis']}")
-        isi.append(f"\nSumber: {h['sumber']}")
         bagian.append("\n".join(isi))
     return "\n\n".join(bagian)
 
@@ -537,8 +564,9 @@ def _angka_id(n: float) -> str:
     return teks.replace(",", "_").replace(".", ",").replace("_", ".")
 
 
-def _daftar(baris: list[dict[str, Any]], per_kandang: bool, satu_jenis: bool = False) -> list[str]:
-    """Satu blok pendek per kandang/ID; tabel lebar terpotong di layar HP."""
+def _daftar(baris: list[dict[str, Any]], per_kandang: bool, satu_jenis: bool = False,
+            minta_rincian: bool = False) -> list[str]:
+    """Satu blok pendek per kandang/ID; rapi di layar HP dan merinci jenis pakan."""
     grup: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in baris:
         grup[(r["kandang"] or "Belum masuk kandang") if per_kandang else str(r["id"])].append(r)
@@ -554,19 +582,32 @@ def _daftar(baris: list[dict[str, Any]], per_kandang: bool, satu_jenis: bool = F
         std = tuple(round(sum(x[i] for x in stds) / len(stds), 1) for i in (0, 1)) if stds and not satu_jenis else None
         selisih = selisih_persen(fi, *std) if fi is not None and std else None
         judul = f"{nama} (ID {teks(g, 'id')})" if per_kandang else f"ID {nama}, kandang {teks(g, 'kandang')}"
+        total_grup = sum(r["total_kg"] for r in g)
         isi += ["", f"**{judul}**",
-                f"- Total: {_angka_id(sum(r['total_kg'] for r in g))} kg, {max(r['hari_tercatat'] for r in g)} hari tercatat",
-                f"- Pakan utama ({teks(g, 'pakan_utama_kolom')}): {_angka_id(sum(r.get('pakan_utama_kg', 0) for r in g))} kg",
-                f"- Kelas {teks(g, 'kelas')}, ayam {teks(g, 'jenis_ayam')}, pakan {teks(g, 'jenis_pakan')}, umur {teks(g, 'umur_hari')} hari",
-                f"- Per ekor: {_angka_id(fi) + ' g/hari' if fi else '-'}"
-                + (f" (standar {'–'.join(f'{v:g}' for v in std)} g, {_nilai(selisih)})" if std else "")]
-        rincian_tambahan: dict[str, float] = defaultdict(float)
+                f"- Total: **{_angka_id(total_grup)} kg**, {max(r['hari_tercatat'] for r in g)} hari tercatat"]
+
+        gabung_jenis: dict[str, float] = defaultdict(float)
+        gabung_hari: dict[str, int] = defaultdict(int)
         for r in g:
-            for nama_pakan, jumlah_pakan in (r.get("rincian_pakan_tambahan_kg") or {}).items():
-                rincian_tambahan[nama_pakan] += jumlah_pakan
-        for nama_pakan, jumlah_pakan in sorted(rincian_tambahan.items()):
-            kolom_tambahan = teks(g, "pakan_tambahan_kolom")
-            isi.append(f"- Tambahan {nama_pakan} ({kolom_tambahan}): {_angka_id(jumlah_pakan)} kg")
+            for nm_j, kg_j in (r.get("rincian_per_jenis_kg") or {}).items():
+                gabung_jenis[nm_j] += kg_j
+            for nm_j, h_j in (r.get("hari_per_jenis") or {}).items():
+                gabung_hari[nm_j] = max(gabung_hari[nm_j], h_j)
+
+        if gabung_jenis and (minta_rincian or len(gabung_jenis) > 1):
+            isi.append("- Rincian per jenis pakan:")
+            for nm_j, kg_j in sorted(gabung_jenis.items(), key=lambda x: -x[1]):
+                h_info = f", {gabung_hari[nm_j]} hari" if gabung_hari.get(nm_j) else ""
+                persen = f" ({round(kg_j / total_grup * 100, 1)}%)" if total_grup > 0 else ""
+                isi.append(f"  - **{nm_j}**: {_angka_id(kg_j)} kg{persen}{h_info}")
+        else:
+            isi.append(f"- Jenis pakan: {teks(g, 'jenis_pakan')}")
+
+        isi += [
+            f"- Kelas {teks(g, 'kelas')}, ayam {teks(g, 'jenis_ayam')}, umur {teks(g, 'umur_hari')} hari",
+            f"- Per ekor: {_angka_id(fi) + ' g/hari' if fi else '-'}"
+            + (f" (standar {'–'.join(f'{v:g}' for v in std)} g, {_nilai(selisih)})" if std else "")
+        ]
         if not satu_jenis:
             isi.append(f"- Mati/keluar {sum(r['mati'] for r in g)}, jual {sum(r['jual'] for r in g)}")
     return isi
