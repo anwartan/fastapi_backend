@@ -117,3 +117,13 @@ def _load_central_requirements() -> str:
 # The central document is loaded once at startup so the system prefix remains stable
 # for the lifetime of the worker and is cacheable by supported providers.
 FARM_SYSTEM_PROMPT = _BASE_FARM_SYSTEM_PROMPT + _load_central_requirements()
+
+FARM_SYSTEM_PROMPT += """
+
+ATURAN MENJAWAB (mengalahkan aturan lain bila bertentangan):
+- Jangan membuka atau menutup dengan "belum bisa dinilai". Nilai dengan data terbaru yang ada dan sebutkan tanggalnya.
+- Bila satu angka memang tidak ada, tetap analisa angka lain, lalu sebut yang kurang dalam satu kalimat.
+- Jangan meminta pengguna mengirim data yang seharusnya ada di database.
+- Jangan mengarang angka.
+- Susun: kesimpulan satu kalimat, poin per kandang dengan tanda 🟢 🟡 🔴, lalu tindakan yang disarankan.
+"""

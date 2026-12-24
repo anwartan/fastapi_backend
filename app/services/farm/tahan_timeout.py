@@ -56,7 +56,7 @@ def jawab_cadangan(analisa: dict[str, Any]) -> str:
 
 def jawab_model(messages: list[dict], payload: dict[str, Any], tier: str) -> tuple[str, dict, str]:
     try:
-        return ask_farm_ai(messages, tier=tier, timeout=float(os.getenv("FARM_ANSWER_TIMEOUT", "25")))
+        return ask_farm_ai(messages, tier=tier, timeout=float(os.getenv("FARM_ANSWER_TIMEOUT", "35")))
     except RuntimeError as exc:  # timeout, koneksi, HTTP error dari provider
         logger.warning("Percobaan 1 gagal (tier=%s): %s", tier, exc)
     kecil, jumlah, _ = fit_payload_to_token_budget(payload, max_tokens=6000, model=os.getenv("FARM_OPENAI_MODEL"))

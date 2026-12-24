@@ -17,7 +17,8 @@ from app.model.farm.ai_memory import (
     FarmAIFeedback,
     FarmAIKnowledge,
 )
-from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question
+from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question, atur_batas_waktu, sisa_waktu
+from app.services.farm.performa_muda import data_performa, jawab_performa_muda, rapikan_pertanyaan
 from app.services.farm.farm_analytics import build_precomputed_analytics
 from app.services.farm.farm_metrics import tambah_pakan_vaksin
 from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
@@ -222,6 +223,10 @@ def chat(
     request_start = time.perf_counter()
     logger.info("[FARM AI CHAT] Request dimulai")
     _require_farm_ai_level(current_user)
+    # Batas total semua panggilan AI, jauh di bawah timeout aplikasi (120 detik).
+    atur_batas_waktu(float(os.getenv("FARM_TOTAL_TIMEOUT", "70")))
+    pesan_asli = request.message.strip()
+    request.message = rapikan_pertanyaan(pesan_asli)
 
     user_key = _user_key(current_user)
     if not user_key:
@@ -259,7 +264,8 @@ def chat(
             ).all()
             previous = next((text for text in recent if is_standard_question(text)), "")
         direct_reply = (
-            jawab_pakan_muda(session, request.message, user_key, list(recent),
+            jawab_performa_muda(session, request.message)
+            or jawab_pakan_muda(session, request.message, user_key, list(recent),
                              (request.date_from, request.date_to))
             or belajar.handle_teaching(session, request.message, user_key)
             or jawab_standar(session, request.message, user_key, previous)
@@ -272,13 +278,13 @@ def chat(
 
     if direct_reply:
         if conversation is None:
-            conversation = FarmAIConversation(UserKey=user_key, Title=request.message.strip()[:100])
+            conversation = FarmAIConversation(UserKey=user_key, Title=pesan_asli[:100])
             session.add(conversation)
             session.commit()
             session.refresh(conversation)
         conversation_id = int(conversation.ID)
         assistant_message = None
-        for role, content in (("user", request.message.strip()), ("assistant", direct_reply)):
+        for role, content in (("user", pesan_asli), ("assistant", direct_reply)):
             assistant_message = FarmAIMessage(
                 ConversationID=conversation_id, UserKey=user_key, Role=role, Content=content,
             )
@@ -471,6 +477,7 @@ def chat(
         "kematian", "vaksin", "obat", "seumuran", "umur ayam",
         "naik", "turun", "banding", "tren", "rata-rata", "anjlok", "menurun", "meningkat",
         "stok", "gudang", "data", "jumlah", "total",
+        "mini", "kcl", "kecil", "performa", "kondisi", "analis", "evaluasi", "mati",
     )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
     if not query_plan.get("use_database") and farm_operational_hint:
         session.commit()  # lepas koneksi DB selama menunggu model AI
@@ -543,6 +550,9 @@ def chat(
         session.rollback()
         pakan_siap = False
     if query_plan.get("use_database") and farm_context.get("period") and not age_only_context and not pakan_siap and os.getenv("FARM_TEXT_TO_SQL", "1") != "0":
+        sisa_awal = sisa_waktu()
+        atur_batas_waktu(min(20.0, sisa_awal))  # sisakan waktu untuk jawaban
+        mulai_sql = time.monotonic()
         try:
             session.commit()
             generated_sql_result = execute_generated_farm_sql(
@@ -571,6 +581,8 @@ def chat(
                 "note": "Query generatif tidak dijalankan. Gunakan hanya konteks SQLAlchemy terstruktur yang berhasil dibaca; jangan mengarang data.",
             }
             logger.exception("[FARM AI TEXT-TO-SQL] Query generatif gagal divalidasi/dijalankan")
+        finally:
+            atur_batas_waktu(sisa_awal - (time.monotonic() - mulai_sql))
 
     try:
         session.commit()
@@ -582,7 +594,7 @@ def chat(
             detail="Koneksi database Farm bermasalah. Silakan coba kembali.",
         )
 
-    if should_research_externally:
+    if should_research_externally and sisa_waktu() > 45:
         external_research = research_farm_question(request.message)
         research_context = format_research_context(external_research)
     else:
@@ -602,6 +614,13 @@ def chat(
     except Exception:
         session.rollback()
         logger.exception("Gagal menambahkan pakan ayam kecil/mini")
+    for kelompok, pola in (("mini", r"\bmini\b"), ("kecil", r"\bkcl\b|ayam kecil|anak ayam")):
+        if re.search(pola, question_lower):
+            try:
+                analisa_terhitung[f"performa_ayam_{kelompok}"] = data_performa(session, kelompok, request.message)
+            except Exception:
+                session.rollback()
+                logger.exception("Gagal menambahkan performa ayam muda")
     # Standar produksi (datapebanding) selalu ikut untuk pertanyaan telur/produksi.
     if re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
         try:
@@ -795,7 +814,7 @@ def chat(
         if conversation_id is None:
             conversation = FarmAIConversation(
                 UserKey=user_key,
-                Title=request.message.strip()[:100],
+                Title=pesan_asli[:100],
             )
             session.add(conversation)
             session.commit()
@@ -813,7 +832,7 @@ def chat(
             ConversationID=conversation_id,
             UserKey=user_key,
             Role="user",
-            Content=request.message.strip(),
+            Content=pesan_asli,
         )
         assistant_message = FarmAIMessage(
             ConversationID=conversation_id,

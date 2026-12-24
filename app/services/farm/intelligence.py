@@ -18,8 +18,8 @@ def _iso(value: Any) -> str | None:
 
 def build_farm_snapshot(session: Session, days: int = 30) -> dict[str, Any]:
     """Bangun snapshot dashboard hanya dari 13 tabel resmi Farm AI."""
-    if days < 1 or days > 365:
-        raise ValueError("days harus antara 1 sampai 365.")
+    if days < 1:
+        raise ValueError("days harus minimal 1 hari.")
 
     end = date.today()
     start = end - timedelta(days=days - 1)

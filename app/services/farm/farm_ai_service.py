@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import os
+import time
+from contextvars import ContextVar
 from typing import Literal
 import requests
 
@@ -50,6 +52,18 @@ class FarmAITimeout(RuntimeError):
     pass
 
 
+_BATAS: ContextVar[float | None] = ContextVar("farm_ai_batas", default=None)
+
+
+def atur_batas_waktu(detik: float) -> None:
+    _BATAS.set(time.monotonic() + detik)
+
+
+def sisa_waktu() -> float:
+    batas = _BATAS.get()
+    return float("inf") if batas is None else batas - time.monotonic()
+
+
 def ask_farm_ai(
     messages: list[dict],
     tier: ModelTier = "smart",
@@ -76,6 +90,10 @@ def ask_farm_ai(
 
     if timeout:
         timeout_read = timeout
+    sisa = sisa_waktu()
+    if sisa < 3:
+        raise FarmAITimeout("Batas waktu total Farm AI habis.")
+    timeout_read = min(timeout_read, sisa)
 
     estimated_tokens, token_method = estimate_messages_tokens(messages, model)
     logger.info(
