@@ -109,7 +109,8 @@ def hitung_spek(session: Session, s: dict, today: date) -> str | None:
         milik = {bersih(x) for x in nama_mini[i]}
         if aktif and not pos:
             continue
-        if kelas and kelas not in {str(x or "").strip().lower() for x in (m.Kelas, m.Ket, b.Kelas if b else None)}:
+        sendiri = {str(x or "").strip().lower() for x in (m.Kelas, m.Ket)} - {""}
+        if kelas and kelas not in (sendiri or {str((b.Kelas if b else "") or "").strip().lower()}):
             continue
         if minta_kandang and not milik & minta_kandang:
             continue
@@ -184,9 +185,9 @@ def hitung_spek(session: Session, s: dict, today: date) -> str | None:
                     (hari.strftime("%Y-%m") if hari else "?") if rinci == "bulan" else f"{KELOMPOK[kel]} · {nama}"
             grup[(kunci,)] += nilai
         urut = sorted(grup.items())
-        isi += [f"- {k[0]}: {_angka_id(n)} {SATUAN[j]}" for k, n in urut[-40:]]
-        if len(urut) > 40:
-            isi.append(f"_Ditampilkan 40 terakhir dari {len(urut)} baris; total tetap mencakup semua._")
+        isi += [f"- {k[0]}: {_angka_id(n)} {SATUAN[j]}" for k, n in urut[-400:]]
+        if len(urut) > 400:
+            isi.append(f"_Ditampilkan 400 terakhir dari {len(urut)} baris; total tetap mencakup semua._")
         bagian.append("\n".join(isi))
     catatan = "\n\n_Hanya kelompok yang masih aktif._" if aktif else "\n\n_Termasuk kelompok yang sudah tidak aktif._"
     return "\n\n".join(bagian) + catatan

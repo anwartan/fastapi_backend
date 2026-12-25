@@ -89,8 +89,9 @@ def pakan_ayam_muda(kelompok: str, kelas: str = "", kandang: str = "", dari: str
                     pos = pm._flag(b.PosAyamMini)
                 if hanya_aktif and not pos:
                     continue
-                if kelas_r and kelas_r not in {str(x or "").strip().lower()
-                                               for x in (m.Kelas, m.Ket, b.Kelas if b else None)}:
+                # kelas milik kelompok mini sendiri; kelas bibit hanya dipakai bila mini belum diberi kelas
+                sendiri = {str(x or "").strip().lower() for x in (m.Kelas, m.Ket)} - {""}
+                if kelas_r and kelas_r not in (sendiri or {str((b.Kelas if b else "") or "").strip().lower()}):
                     continue
                 if kandang and _rapi(kandang) not in {_rapi(n) for n in per_mini.get(i, [])}:
                     continue
@@ -191,6 +192,9 @@ def rekap(jenis: list[str], kelompok: list[str] | None = None, kelas: str = "", 
     rinci: total | kandang | hari | bulan. Tanggal YYYY-MM-DD, kosong = semua data. urut: "terbesar" atau "terkecil" bila diminta diurutkan.
     """
     from app.services.farm.universal import hitung_spek
+
+    if "pakan" in jenis:
+        return "Pakan tidak lewat rekap. Pakai pakan_ayam_muda (mini/kecil) atau pakan_ayam_besar: hasilnya per jenis."
 
     spek = {"jenis": jenis, "kelompok": kelompok or [], "kelas": kelas, "kandang": kandang or [],
             "dari": dari or None, "sampai": sampai or None, "rinci": rinci, "aktif": hanya_aktif}
