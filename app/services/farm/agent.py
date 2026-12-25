@@ -62,17 +62,80 @@ def _jalankan(nama: str, argumen: str) -> str:
     return teks
 
 
-def _panggil(payload: dict) -> dict:
-    url = os.getenv("FARM_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+# Diisi setelah provider menolak tools di /chat/completions, agar tidak dicoba ulang tiap kali.
+_MODE: dict[str, str] = {}
+
+
+def _post(jalur: str, payload: dict) -> requests.Response:
+    url = os.getenv("FARM_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/") + jalur
     headers = {"Authorization": f"Bearer {os.getenv('FARM_OPENAI_API_KEY')}", "Content-Type": "application/json"}
-    batas = max(5, min(60, sisa_waktu()))
-    r = requests.post(url, headers=headers, json=payload, timeout=(10, batas))
-    if r.status_code in (400, 422) and "reasoning_effort" in r.text and "reasoning_effort" in payload:
-        payload.pop("reasoning_effort")
-        r = requests.post(url, headers=headers, json=payload, timeout=(10, batas))
+    return requests.post(url, headers=headers, json=payload, timeout=(10, max(5, min(60, sisa_waktu()))))
+
+
+def _cek(r: requests.Response) -> dict:
     if not r.ok:
+        logger.error("Provider Farm AI HTTP %s: %s", r.status_code, r.text[:1000])
         raise RuntimeError(f"Provider Farm AI HTTP {r.status_code}: {r.text[:400]}")
     return r.json()
+
+
+def _ke_responses(payload: dict) -> dict:
+    """Ubah permintaan chat/completions ke format /responses (tool + reasoning bisa bersamaan)."""
+    masukan: list[dict] = []
+    for m in payload["messages"]:
+        if m.get("_output"):
+            masukan += m["_output"]
+        elif m["role"] == "tool":
+            masukan.append({"type": "function_call_output", "call_id": m["tool_call_id"], "output": m["content"]})
+        else:
+            if m.get("content"):
+                masukan.append({"role": m["role"], "content": m["content"]})
+            masukan += [{"type": "function_call", "call_id": t["id"], "name": t["function"]["name"],
+                         "arguments": t["function"]["arguments"]} for t in m.get("tool_calls") or []]
+    baru = {"model": payload["model"], "input": masukan, "store": False,
+            "include": ["reasoning.encrypted_content"],
+            "tools": [{"type": "function", "strict": False, **t["function"]} for t in payload["tools"]],
+            "tool_choice": payload["tool_choice"], "max_output_tokens": payload["max_completion_tokens"]}
+    if payload.get("reasoning_effort"):
+        baru["reasoning"] = {"effort": payload["reasoning_effort"]}
+    return baru
+
+
+def _dari_responses(data: dict) -> dict:
+    """Kembalikan hasil /responses dalam bentuk chat/completions."""
+    keluaran = data.get("output") or []
+    teks = "".join(c.get("text", "") for o in keluaran if o.get("type") == "message"
+                   for c in o.get("content") or [] if c.get("type") == "output_text")
+    panggilan = [{"id": o["call_id"], "type": "function",
+                  "function": {"name": o["name"], "arguments": o["arguments"]}}
+                 for o in keluaran if o.get("type") == "function_call"]
+    pakai = data.get("usage") or {}
+    return {"model": data.get("model"),
+            "choices": [{"message": {"content": teks, "tool_calls": panggilan or None, "_output": keluaran}}],
+            "usage": {"prompt_tokens": pakai.get("input_tokens", 0),
+                      "completion_tokens": pakai.get("output_tokens", 0)}}
+
+
+def _panggil(payload: dict) -> dict:
+    model = payload["model"]
+    if _MODE.get(model) == "responses":
+        return _dari_responses(_cek(_post("/responses", _ke_responses(payload))))
+    if _MODE.get(model) == "tanpa_reasoning":
+        payload = {**payload, "reasoning_effort": "none"}
+    r = _post("/chat/completions", payload)
+    if r.status_code in (400, 422) and ("reasoning_effort" in r.text or "/v1/responses" in r.text):
+        logger.warning("chat/completions menolak tools: %s", r.text[:300])
+        coba = _post("/responses", _ke_responses(payload))
+        if coba.ok:
+            _MODE[model] = "responses"
+            return _dari_responses(coba.json())
+        logger.warning("/responses HTTP %s: %s", coba.status_code, coba.text[:300])
+        r = _post("/chat/completions", {**payload, "reasoning_effort": "none"})
+        if r.ok:
+            _MODE[model] = "tanpa_reasoning"
+        else:  # provider lain: tidak kenal parameternya sama sekali
+            r = _post("/chat/completions", {k: v for k, v in payload.items() if k != "reasoning_effort"})
+    return _cek(r)
 
 
 def jawab(pesan: str, riwayat: list[dict], user_key: str, warning: dict | None = None,
@@ -126,6 +189,8 @@ def jawab(pesan: str, riwayat: list[dict], user_key: str, warning: dict | None =
             pastikan_belajar()
             return teks, usage, str(data.get("model") or model)
         messages.append({"role": "assistant", "content": msg.get("content"), "tool_calls": panggilan})
+        if msg.get("_output"):
+            messages[-1]["_output"] = msg["_output"]
         for p in panggilan:
             disimpan = disimpan or p["function"]["name"] == "simpan_pelajaran"
             logger.info("[FARM AGENT] tool=%s args=%s", p["function"]["name"], p["function"]["arguments"])
