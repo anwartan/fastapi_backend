@@ -23,6 +23,7 @@ from app.model.farm.ayam import Ayam
 from app.model.farm.ayammkn import Ayammkn
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.mskanakayam import Mskanakayam
+from app.services.farm.global_learning import contribute_global_learning
 from app.services.farm import pakan_muda as pm
 from app.services.farm.pakan_dewasa import _angka, tanggal_pakan
 
@@ -52,12 +53,19 @@ class _RegistriLokal:
         return [SimpleNamespace(text=str(fn(**dict(model(**argumen)))))]
 
 
+MCP_SDK_AVAILABLE = False
 try:
+    # Farm AI memakai API FastMCP SDK v1; dependency dipin <2 pada
+    # requirements-farm-ai-mcp.txt agar tidak diam-diam jatuh ke registry lokal.
     from mcp.server.fastmcp import FastMCP
 
     mcp = FastMCP("ternak-farm")
-except ImportError:  # belum terpasang atau versi 2
-    logging.getLogger("farm_ai.mcp").warning("Paket mcp<2 tidak tersedia, memakai registri tool lokal.")
+    MCP_SDK_AVAILABLE = True
+except ImportError:
+    logging.getLogger("farm_ai.mcp").warning(
+        "MCP SDK v1 tidak tersedia. Registry lokal hanya mode development; "
+        "pasang requirements-farm-ai-mcp.txt untuk menjalankan MCP SDK."
+    )
     mcp = _RegistriLokal()
 
 
@@ -416,10 +424,30 @@ def simpan_pelajaran(isi: str) -> str:
     Panggil SETIAP kali pengguna bilang jawaban salah dan menjelaskan yang benar, atau mengajarkan cara hitung.
     isi: satu aturan umum yang jelas, bukan angka sesaat.
     """
+    user_key = USER_KEY.get()
+    if not user_key:
+        return "gagal: identitas akun Farm tidak tersedia; pelajaran tidak disimpan."
     with Session(engine_db) as s:
-        tambah_pelajaran(s, USER_KEY.get(), isi)
+        tambah_pelajaran(s, user_key, isi)
+        global_result = {"status": "unavailable"}
+        try:
+            with s.begin_nested():
+                global_result = contribute_global_learning(
+                    s, user_key=user_key, correction=isi, category="operasional"
+                )
+        except Exception:
+            logging.getLogger("farm_ai.mcp").exception(
+                "Pelajaran pribadi tersimpan; kontribusi global gagal."
+            )
         s.commit()
-    return "tersimpan"
+    return _json({
+        "status": "tersimpan_pribadi",
+        "global_learning": global_result,
+        "keterangan": (
+            "Aturan pribadi langsung tersedia pada chat berikutnya. "
+            "Pengetahuan global baru aktif setelah minimal 2 akun berbeda memberi koreksi generik yang sama."
+        ),
+    })
 
 
 @mcp.tool()

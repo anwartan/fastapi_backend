@@ -1,10 +1,8 @@
 from datetime import date, datetime
+import logging
 from typing import Any, Literal
-import inspect
 import json
-import os
 import re
-import time
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -17,40 +15,21 @@ from app.model.farm.ai_memory import (
     FarmAIFeedback,
     FarmAIKnowledge,
 )
-from app.services.farm.farm_ai_service import ask_farm_ai, pick_tier_for_question, atur_batas_waktu, sisa_waktu
-from app.services.farm.performa_muda import data_performa, jawab_performa_muda, rapikan_pertanyaan
-from app.services.farm.farm_analytics import build_precomputed_analytics
-from app.services.farm.farm_metrics import tambah_pakan_vaksin
-from app.services.farm.farm_prompt import FARM_SYSTEM_PROMPT
 from app.services.farm import self_learning as belajar
-from app.services.farm.universal import jawab_universal
-from app.services.farm.tahan_timeout import buang_rincian, jawab_model, jawab_pakan_dewasa
-from app.services.farm.pakan_muda import jawab_pakan_muda, sudah_terhitung, tambah_pakan_muda
-from app.services.farm.produksi_standar import hitung, ringkas, is_standard_question, jawab_standar, target_date
-from app.services.farm.farm_text_to_sql import plan_farm_query, execute_generated_farm_sql
-from app.services.farm.farm_token_utils import (
-    compact_farm_context,
-    estimate_payload_tokens,
-    estimate_text_tokens,
-    estimate_messages_tokens,
-    fit_payload_to_token_budget,
-)
-from app.services.farm.external_research import (
-    research_farm_question,
-    format_research_context,
-    needs_external_research,
-)
 from app.api.v1.farm.intelligence_router import _require_farm_ai_level
 from app.model.farm.ai_manual_scan import FarmAIManualScan
 from app.model.farm.ai_warning_state import FarmAIWarningAck
 from app.services.farm.scan_explanasion import add_ai_explanations
-from app.services.farm.learning import apply_notes, load_notes, CHAT_RULES
 from app.services.farm.global_learning import (
     contribute_global_learning,
     global_knowledge_for_question,
 )
+from app.services.farm.analytical_memory import load_plan
+from app.services.farm.mcp_tools import pelajaran
+from app.services.farm.agent import _pelajaran_relevan
 
 router = APIRouter()
+logger = logging.getLogger('farm_ai.chat')
 
 
 class ChatRequest(BaseModel):
@@ -86,97 +65,12 @@ def _user_key(user: dict) -> str:
     return str(user.get("Username") or user.get("IDMember") or user.get("User") or "")
 
 
-def _farm_topic_signature(text: str) -> tuple[set[str], int | None, str | None]:
-    q = re.sub(r"\s+", " ", str(text or "").lower())
-    topics = set()
-    topic_terms = {
-        "pakan": ("pakan", "makan", "feed", "feed intake", "konsumsi"),
-        "produksi": ("telur", "produksi", "persen", "butir", "papan", "ikat"),
-        "populasi": ("populasi", "jumlah ayam", "ayam keluar", "mati", "kematian", "sakit", "jual"),
-        "vaksin": ("vaksin", "obat", "pengobatan"),
-        "harga": ("harga", "rupiah", "biaya"),
-        "kandang": ("kandang",),
-    }
-    for topic, terms in topic_terms.items():
-        if any(term in q for term in terms):
-            topics.add(topic)
-    age = None
-    match = re.search(r"(?:umur|usia|pada|saat|ketika)?\s*(\d{1,3})\s*(minggu|mgg|hari)\b", q)
-    if match:
-        age = int(match.group(1)) * (7 if match.group(2) in {"minggu", "mgg"} else 1)
-    house_match = re.search(
-        r"\bkandang\s+(?!pada\b|ini\b|itu\b|tersebut\b|ayam\b|yang\b|lain\b|semua\b|setiap\b|tiap\b|per\b)([a-z0-9-]+)",
-        q,
-    )
-    house = house_match.group(1) if house_match else None
-    return topics, age, house
-
-
-def _filter_unrelated_history(history: list[dict[str, str]], question: str) -> list[dict[str, str]]:
-    """Jangan teruskan riwayat yang jelas membahas topik/umur/kandang berbeda."""
-    if not history:
-        return history
-    current_topics, current_age, current_house = _farm_topic_signature(question)
-    latest_user = next((item.get("content", "") for item in reversed(history) if item.get("role") == "user"), "")
-    if not latest_user:
-        return history
-    previous_topics, previous_age, previous_house = _farm_topic_signature(latest_user)
-    if current_age is not None and previous_age is not None and current_age != previous_age:
-        return []
-    if current_house and previous_house and current_house != previous_house:
-        return []
-    if current_topics and previous_topics and not (current_topics & previous_topics):
-        return []
-    # Pertanyaan baru yang tidak menyebut domain Farm dan bukan bentuk follow-up
-    # tidak boleh mewarisi konteks operasional dari pesan sebelumnya.
-    q_lower = question.lower().strip()
-    short_followups = {"itu?", "bagaimana?", "kenapa?", "mengapa?", "hasilnya?", "lanjut", "lanjutkan"}
-    followup_starts = (
-        "hitungkan juga", "buat tabel", "bandingkan", "jelaskan", "lebih detail",
-        "tambahkan", "yang mana", "hasilnya", "lanjutkan",
-    )
-    is_followup = q_lower in short_followups or q_lower.startswith(followup_starts)
-    if previous_topics and not current_topics and not is_followup and len(question.split()) >= 4:
-        return []
-    return history
-
-
 def _is_admin(user: dict) -> bool:
+    # Hanya akun Admin yang boleh menyetujui pengetahuan; SPV bukan Admin.
     return (
         str(user.get("User") or "").strip().lower() == "admin"
-        or str(user.get("Tingkat") or "").strip().lower() in {"admin", "spv"}
+        or str(user.get("Tingkat") or "").strip().lower() == "admin"
     )
-
-
-def _knowledge_for_question(session: Session, question: str, user_key: str) -> list[str]:
-    rows = session.exec(
-        select(FarmAIKnowledge)
-        .where(FarmAIKnowledge.Status == "active", FarmAIKnowledge.CreatedBy == user_key)
-        .order_by(FarmAIKnowledge.UpdatedAt.desc())
-        .limit(100)
-    ).all()
-    words = {w for w in re.findall(r"[a-zA-Z0-9_]+", question.lower()) if len(w) >= 4}
-    scored = []
-    for row in rows:
-        haystack = f"{row.Title} {row.Category or ''} {row.Content}".lower()
-        score = sum(1 for word in words if word in haystack)
-        if score:
-            scored.append((score, row))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    private_items = [
-        f"[Pengetahuan pribadi] {row.Title}: {row.Content[:1000]}"
-        for _, row in scored[:2]
-    ]
-    global_items = global_knowledge_for_question(session, question, limit=3)
-    return (global_items + private_items)[:5]
-
-
-def _call_farm_ai_safe(messages: list[dict[str, Any]], tier: str):
-    """Panggil ask_farm_ai dengan aman baik menerima parameter tier maupun tidak."""
-    sig = inspect.signature(ask_farm_ai)
-    if "tier" in sig.parameters:
-        return ask_farm_ai(messages, tier=tier)
-    return ask_farm_ai(messages)
 
 
 @router.post("/context/preview")
@@ -469,12 +363,17 @@ def feedback(
         session.commit()
     global_result = {"status": "not_eligible"}
     if not request.is_correct and request.correction and request.correction.strip():
-        global_result = contribute_global_learning(
-            session,
-            user_key=user_key,
-            correction=request.correction,
-            category="operasional",
-        )
+        try:
+            with session.begin_nested():
+                global_result = contribute_global_learning(
+                    session,
+                    user_key=user_key,
+                    correction=request.correction,
+                    category="operasional",
+                )
+        except Exception:
+            logger.exception("Global learning gagal; feedback pribadi tetap dipertahankan.")
+            global_result = {"status": "unavailable", "reason": "Tabel global learning belum siap atau database bermasalah."}
     session.commit()
     return {
         "message": "Feedback diproses otomatis. Pengetahuan global aktif setelah didukung minimal 2 akun berbeda dan lolos validasi.",
@@ -486,8 +385,8 @@ def feedback(
 @router.get("/feedback/pending")
 def pending_feedback(session: SessionDB1, current_user=Depends(get_current_user_farm)):
     _require_farm_ai_level(current_user)
-    if not _is_admin(current_user) and str(current_user.get("Tingkat")) != "1":
-        raise HTTPException(403, "Hanya admin yang dapat melihat review.")
+    if not _is_admin(current_user):
+        raise HTTPException(403, "Hanya Admin yang dapat melihat review.")
     rows = session.exec(
         select(FarmAIFeedback)
         .where(FarmAIFeedback.Status == "pending")
@@ -509,8 +408,8 @@ def review_feedback(
     current_user=Depends(get_current_user_farm),
 ):
     _require_farm_ai_level(current_user)
-    if not _is_admin(current_user) and str(current_user.get("Tingkat")) != "1":
-        raise HTTPException(403, "Hanya admin yang dapat menyetujui pengetahuan AI.")
+    if not _is_admin(current_user):
+        raise HTTPException(403, "Hanya Admin yang dapat menyetujui pengetahuan AI.")
     row = session.get(FarmAIFeedback, feedback_id)
     if not row:
         raise HTTPException(404, "Review tidak ditemukan.")
@@ -721,3 +620,55 @@ def acknowledge_warning(
         session.add(FarmAIWarningAck(WarningID=warning_id, UserKey=user_key))
         session.commit()
     return {"success": True, "message": "Warning disembunyikan untuk akun ini."}
+
+
+@router.get("/learning/verify")
+def verify_learning(
+    question: str,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    """Periksa apakah koreksi akun ini benar-benar ditemukan kembali untuk pertanyaan baru."""
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    if not question.strip():
+        raise HTTPException(422, "Pertanyaan uji tidak boleh kosong.")
+
+    private_rows = pelajaran(session, user_key)
+    selected = _pelajaran_relevan(question, private_rows, limit=8)
+    selected_ids = []
+    for item in selected:
+        match = re.search(r"\[Pelajaran pribadi #(\d+)\]", item)
+        if match:
+            selected_ids.append(int(match.group(1)))
+
+    try:
+        global_items = global_knowledge_for_question(session, question, limit=5)
+    except Exception:
+        logger.exception("Gagal membaca global learning pada endpoint verifikasi.")
+        global_items = []
+
+    try:
+        analytical_items = load_plan(session, user_key, question)
+    except Exception:
+        logger.exception("Gagal membaca analytical memory pada endpoint verifikasi.")
+        analytical_items = []
+
+    return {
+        "question": question,
+        "private_learning": {
+            "stored_count": len(private_rows),
+            "retrieved_count": len(selected_ids),
+            "retrieved_ids": selected_ids,
+            "retrieved": selected,
+        },
+        "global_learning": {
+            "retrieved_count": len(global_items),
+            "retrieved": global_items,
+        },
+        "analytical_memory": {
+            "retrieved_count": len(analytical_items),
+            "retrieved": analytical_items,
+        },
+        "note": "Endpoint ini menguji retrieval konteks, bukan menjamin model selalu mengikuti koreksi. Uji jawaban chat setelah retrieval.",
+    }

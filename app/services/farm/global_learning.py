@@ -4,6 +4,7 @@ import hashlib
 import re
 from datetime import datetime
 from sqlmodel import Session, select
+from sqlalchemy.exc import IntegrityError
 from app.model.farm.ai_memory import FarmAIGlobalKnowledge, FarmAIGlobalContributor
 
 MIN_GLOBAL_ACCOUNTS = 2
@@ -42,8 +43,17 @@ def contribute_global_learning(session: Session, *, user_key: str, correction: s
         FarmAIGlobalContributor.ContributorHash == contributor_hash,
     )).first()
     if not existing:
-        session.add(FarmAIGlobalContributor(Fingerprint=fingerprint, ContributorHash=contributor_hash))
-        session.flush()
+        # Constraint unik mencegah satu akun dihitung dua kali. Nested transaction
+        # membuat dua request serentak tidak merusak transaksi feedback/pelajaran.
+        try:
+            with session.begin_nested():
+                session.add(FarmAIGlobalContributor(
+                    Fingerprint=fingerprint, ContributorHash=contributor_hash
+                ))
+                session.flush()
+        except IntegrityError:
+            # Akun yang sama mungkin mengirim koreksi bersamaan dari dua perangkat.
+            pass
 
     contributors = session.exec(select(FarmAIGlobalContributor).where(
         FarmAIGlobalContributor.Fingerprint == fingerprint
@@ -64,6 +74,7 @@ def contribute_global_learning(session: Session, *, user_key: str, correction: s
         knowledge.Status = "active" if count >= MIN_GLOBAL_ACCOUNTS else "candidate"
         knowledge.UpdatedAt = datetime.now()
         session.add(knowledge)
+    session.flush()
     return {"status": knowledge.Status, "contributor_count": count, "required_accounts": MIN_GLOBAL_ACCOUNTS}
 
 def global_knowledge_for_question(session: Session, question: str, limit: int = 3) -> list[str]:
