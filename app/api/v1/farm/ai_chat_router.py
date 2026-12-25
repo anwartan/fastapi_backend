@@ -221,18 +221,14 @@ def chat(
     import logging
 
     logger = logging.getLogger("farm_ai.chat")
-    request_start = time.perf_counter()
-    logger.info("[FARM AI CHAT] Request dimulai")
     _require_farm_ai_level(current_user)
-    # Batas total semua panggilan AI, jauh di bawah timeout aplikasi (120 detik).
-    atur_batas_waktu(float(os.getenv("FARM_TOTAL_TIMEOUT", "70")))
-    pesan_asli = request.message.strip()
-    request.message = rapikan_pertanyaan(pesan_asli)
-
     user_key = _user_key(current_user)
     if not user_key:
         raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
+    pesan = request.message.strip()
 
+    conversation = None
+    riwayat: list[dict[str, Any]] = []
     if request.conversation_id:
         conversation = session.exec(
             select(FarmAIConversation).where(
@@ -243,657 +239,67 @@ def chat(
         ).first()
         if not conversation:
             raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
-        conversation_id: int | None = int(conversation.ID)
-    else:
-        conversation = None
-        conversation_id = None
-
-    # Produksi sesuai standar: dihitung langsung dari database (0 token).
-    try:
-        previous = ""
-        recent = []
-        if conversation is not None:
-            recent = session.exec(
-                select(FarmAIMessage.Content)
-                .where(
-                    FarmAIMessage.ConversationID == conversation.ID,
-                    FarmAIMessage.UserKey == user_key,
-                    FarmAIMessage.Role == "user",
-                )
-                .order_by(FarmAIMessage.ID.desc())
-                .limit(6)
-            ).all()
-            previous = next((text for text in recent if is_standard_question(text)), "")
-        direct_reply = (
-            jawab_performa_muda(session, request.message)
-            or jawab_pakan_muda(session, request.message, user_key, list(recent),
-                                (request.date_from, request.date_to))
-            or jawab_universal(session, request.message, list(recent),
-                               (request.date_from, request.date_to))
-            or belajar.handle_teaching(session, request.message, user_key)
-            or jawab_standar(session, request.message, user_key, previous)
-            or jawab_pakan_dewasa(session, request.message)
-        )
-    except Exception:
-        session.rollback()
-        logger.exception("Gagal menghitung produksi standar")
-        direct_reply = None
-
-    if direct_reply:
-        if conversation is None:
-            conversation = FarmAIConversation(UserKey=user_key, Title=pesan_asli[:100])
-            session.add(conversation)
-            session.commit()
-            session.refresh(conversation)
-        conversation_id = int(conversation.ID)
-        assistant_message = None
-        for role, content in (("user", pesan_asli), ("assistant", direct_reply)):
-            assistant_message = FarmAIMessage(
-                ConversationID=conversation_id, UserKey=user_key, Role=role, Content=content,
-            )
-            session.add(assistant_message)
-        conversation.UpdatedAt = datetime.now()
-        session.add(conversation)
-        session.commit()
-        session.refresh(assistant_message)
-        return {
-            "conversation_id": conversation_id,
-            "message_id": assistant_message.ID,
-            "reply": direct_reply,
-            "model": "tanpa-token",
-            "usage": {},
-        }
-
-    try:
-        from app.services.farm.farm_query_engine import build_question_context
-
-        local_query_plan = plan_farm_query(request.message, allow_model=False)
-        if local_query_plan.get("use_database"):
-            farm_context = build_question_context(
-                session=session,
-                question=request.message,
-                days=None,
-                start_date=request.date_from,
-                end_date=request.date_to,
-                planned_domains=set(local_query_plan.get("domains") or []),
-                query_plan=local_query_plan,
-            )
-        else:
-            farm_context = {
-                "database_scope": "Farm / SessionDB1",
-                "database_used": False,
-                "selected_domains": [],
-                "period": None,
-                "data": {},
-                "source_status": {},
-                "note": "Belum ada kebutuhan data operasional Farm yang terdeteksi secara lokal.",
-            }
-        logger.info(
-            "[FARM AI CHAT] Context selesai: %.2f detik",
-            time.perf_counter() - request_start,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        session.rollback()
-        logger.exception("Gagal membangun konteks database Farm")
-        local_query_plan = {"use_database": False, "domains": []}
-        farm_context = {
-            "database_scope": "Farm / SessionDB1", "database_used": False, "selected_domains": [],
-            "period": None, "data": {}, "source_status": {},
-            "note": "Sebagian data Farm gagal dibaca. Jangan mengarang angka.",
-        }
-
-    anomalies = []
-    if request.warning_id:
-        try:
-            weekly_rows = session.exec(
-                select(FarmAIManualScan)
-                .where(FarmAIManualScan.UserKey == user_key)
-                .order_by(FarmAIManualScan.ScannedAt.desc())
-                .limit(20)
-            ).all()
-            persisted = []
-            for scan in weekly_rows:
-                try:
-                    persisted.extend(json.loads(scan.WarningsJson or "[]"))
-                except (TypeError, ValueError):
-                    continue
-            anomalies = [
-                item for item in persisted if str(item.get("id")) == request.warning_id
-            ][:1]
-            if not anomalies:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Warning tidak ditemukan atau sudah tidak tersedia.",
-                )
-        except HTTPException:
-            raise
-        except Exception:
-            session.rollback()
-            logger.exception("Gagal membaca warning terkait chat")
-            raise HTTPException(status_code=500, detail="Gagal membaca detail warning.")
-
-    if conversation is not None:
-        history_rows = session.exec(
+        rows = session.exec(
             select(FarmAIMessage)
-            .where(
-                FarmAIMessage.ConversationID == conversation.ID,
-                FarmAIMessage.UserKey == user_key,
-            )
-            .order_by(FarmAIMessage.CreatedAt.desc())
-            .limit(6)
+            .where(FarmAIMessage.ConversationID == conversation.ID, FarmAIMessage.UserKey == user_key)
+            .order_by(FarmAIMessage.ID.desc())
+            .limit(8)
         ).all()
-        history = list(reversed(history_rows))
-    else:
-        history = []
+        riwayat = [{"role": r.Role, "content": str(r.Content)[:2000]}
+                   for r in reversed(rows) if r.Role in ("user", "assistant")]
 
-    logger.info(
-        "[FARM AI CHAT] History selesai: %.2f detik",
-        time.perf_counter() - request_start,
-    )
-    try:
-        knowledge = _knowledge_for_question(session, request.message, user_key)
-        knowledge = knowledge[:3] if isinstance(knowledge, list) else []
-    except Exception:
-        session.rollback()
-        logger.exception("Gagal membaca pengetahuan Farm AI")
-        knowledge = []
-
-    history_payload = []
-    for item in history:
-        if item.Role not in ("user", "assistant") or not item.Content:
-            continue
-        history_payload.append({
-            "role": item.Role,
-            "content": str(item.Content)[:1500],
-        })
-
-    try:
-        notes = load_notes(session, user_key, question=request.message, limit=8)
-    except TypeError:
-        notes = load_notes(session, user_key, limit=8)
-    except Exception:
-        session.rollback()
-        logger.exception("Gagal membaca catatan lapangan")
-        notes = []
-
-    preflight_payload = {
-        "question": request.message.strip(),
-        "farm_context": farm_context,
-        "warnings": anomalies,
-        "knowledge": knowledge,
-        "notes": notes,
-        "history": history_payload,
-    }
-    # History hanya dibawa bila topik, umur, dan kandang masih relevan.
-    history_payload = _filter_unrelated_history(history_payload, request.message)
-
-    should_research_externally = needs_external_research(request.message)
-    research_reserve = 6500 if should_research_externally else 300
-    planner_reserve = 2500 if local_query_plan.get("use_database") else (
-        2500 if any(term in request.message.lower() for term in (
-            "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
-            "kematian", "vaksin", "obat", "seumuran", "umur ayam",
-        )) else 0
-    )
-    system_estimate, token_method = estimate_text_tokens(
-        FARM_SYSTEM_PROMPT, os.getenv("FARM_OPENAI_MODEL")
-    )
-    payload_estimate, _ = estimate_payload_tokens(
-        preflight_payload, os.getenv("FARM_OPENAI_MODEL")
-    )
-    estimated_prompt_tokens = (
-        system_estimate + payload_estimate + research_reserve + planner_reserve
-    )
-    logger.info(
-        "[FARM AI TOKENS] preflight=%s method=%s research_reserve=%s",
-        estimated_prompt_tokens,
-        token_method,
-        research_reserve + planner_reserve,
-    )
-    try:
-        confirmation_threshold = max(
-            1000, int(os.getenv("FARM_CONFIRM_INPUT_TOKENS", "20000"))
-        )
-    except ValueError:
-        confirmation_threshold = 20000
-    if estimated_prompt_tokens > confirmation_threshold and not request.force_continue:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "confirmation_required": True,
-                "estimated_tokens": estimated_prompt_tokens,
-                "threshold_tokens": confirmation_threshold,
-                "conversation_id": conversation_id,
-                "message": (
-                    "Analisis ini membutuhkan pemrosesan lebih besar dari batas konfirmasi. "
-                    "Apakah Anda ingin melanjutkan?"
-                ),
-            },
-        )
-
-    query_plan = local_query_plan
-    question_lower = request.message.lower()
-    farm_operational_hint = any(term in question_lower for term in (
-        "kandang", "ayam", "ternak", "bibit", "produksi", "telur", "pakan", "populasi",
-        "kematian", "vaksin", "obat", "seumuran", "umur ayam",
-        "naik", "turun", "banding", "tren", "rata-rata", "anjlok", "menurun", "meningkat",
-        "stok", "gudang", "data", "jumlah", "total",
-        "mini", "kcl", "kecil", "performa", "kondisi", "analis", "evaluasi", "mati",
-    )) or bool(re.search(r"\b\d{1,3}[a-z]\b", question_lower))
-    if not query_plan.get("use_database") and farm_operational_hint:
-        session.commit()  # lepas koneksi DB selama menunggu model AI
-        query_plan = plan_farm_query(request.message, allow_model=True)
-        if query_plan.get("use_database") and query_plan.get("domains"):
+    warning = None
+    if request.warning_id:
+        scans = session.exec(
+            select(FarmAIManualScan)
+            .where(FarmAIManualScan.UserKey == user_key)
+            .order_by(FarmAIManualScan.ScannedAt.desc())
+            .limit(20)
+        ).all()
+        for scan in scans:
             try:
-                farm_context = build_question_context(
-                    session=session,
-                    question=request.message,
-                    days=None,
-                    start_date=request.date_from,
-                    end_date=request.date_to,
-                    planned_domains=set(query_plan["domains"]),
-                    query_plan=query_plan,
-                )
-            except Exception:
-                session.rollback()
-                logger.exception("Text-to-SQL query plan gagal dikompilasi; memakai konteks aman awal")
-                query_plan = local_query_plan
-        elif not query_plan.get("use_database"):
-            farm_context = {
-                "database_scope": "Farm / SessionDB1",
-                "database_used": False,
-                "selected_domains": [],
-                "period": None,
-                "data": {},
-                "source_status": {},
-                "note": "Pertanyaan tidak membutuhkan data operasional database Farm.",
-            }
-
-    post_plan_payload = {
-        "question": request.message.strip(),
-        "farm_context": farm_context,
-        "warnings": anomalies,
-        "knowledge": knowledge,
-        "notes": notes,
-        "history": history_payload,
-    }
-    post_plan_data_tokens, _ = estimate_payload_tokens(
-        post_plan_payload, os.getenv("FARM_OPENAI_MODEL")
-    )
-    post_plan_estimate = (
-        system_estimate
-        + post_plan_data_tokens
-        + research_reserve
-        + (planner_reserve if query_plan.get("use_database") and not farm_context.get("perbandingan_umur_sama") else 0)
-    )
-    if post_plan_estimate > confirmation_threshold and not request.force_continue:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "confirmation_required": True,
-                "estimated_tokens": post_plan_estimate,
-                "threshold_tokens": confirmation_threshold,
-                "conversation_id": conversation_id,
-                "message": (
-                    "Rencana analisis membutuhkan konteks tambahan. Apakah Anda ingin melanjutkan?"
-                ),
-            },
-        )
-
-    planner_usage_summary: dict[str, Any] = {}
-    age_only_context = bool(farm_context.get("perbandingan_umur_sama"))
-    if age_only_context:
-        # Sudah dihitung pasti oleh Python; lewati panggilan model text-to-SQL (hemat kredit).
-        farm_context["text_to_sql"] = {"status": "skipped", "note": "Dihitung langsung (perbandingan umur-sama)."}
-    try:
-        pakan_siap = sudah_terhitung(session, request.message)
-    except Exception:
-        session.rollback()
-        pakan_siap = False
-    if query_plan.get("use_database") and farm_context.get("period") and not age_only_context and not pakan_siap and os.getenv("FARM_TEXT_TO_SQL", "1") != "0":
-        sisa_awal = sisa_waktu()
-        atur_batas_waktu(min(20.0, sisa_awal))  # sisakan waktu untuk jawaban
-        mulai_sql = time.monotonic()
-        try:
-            session.commit()
-            generated_sql_result = execute_generated_farm_sql(
-                session=session,
-                question=request.message,
-                period=farm_context["period"],
-                selected_house=farm_context.get("selected_kandang"),
-                user_key=user_key,
-            )
-            generated_sql_result.pop("sql", None)
-            planner_usage = generated_sql_result.pop("planner_usage", {}) or {}
-            planner_usage_summary = dict(planner_usage)
-            logger.info(
-                "[FARM AI TEXT-TO-SQL] status=%s rows=%s model=%s cached_tokens=%s",
-                generated_sql_result.get("status"),
-                generated_sql_result.get("row_count"),
-                generated_sql_result.get("model"),
-                planner_usage.get("farm_cached_tokens", 0),
-            )
-            farm_context["text_to_sql"] = generated_sql_result
-        except Exception as exc:
-            session.rollback()
-            farm_context["text_to_sql"] = {
-                "status": "unavailable",
-                "reason": type(exc).__name__,
-                "note": "Query generatif tidak dijalankan. Gunakan hanya konteks SQLAlchemy terstruktur yang berhasil dibaca; jangan mengarang data.",
-            }
-            logger.exception("[FARM AI TEXT-TO-SQL] Query generatif gagal divalidasi/dijalankan")
-        finally:
-            atur_batas_waktu(sisa_awal - (time.monotonic() - mulai_sql))
+                items = json.loads(scan.WarningsJson or "[]")
+            except (TypeError, ValueError):
+                continue
+            warning = next((i for i in items if str(i.get("id")) == request.warning_id), None)
+            if warning:
+                break
+        if not warning:
+            raise HTTPException(status_code=404, detail="Warning tidak ditemukan atau sudah tidak tersedia.")
+    session.commit()  # lepas koneksi DB selama menunggu model
 
     try:
-        session.commit()
-    except Exception:
-        session.rollback()
-        logger.exception("Gagal menutup transaksi sebelum riset eksternal")
-        raise HTTPException(
-            status_code=503,
-            detail="Koneksi database Farm bermasalah. Silakan coba kembali.",
-        )
+        from app.services.farm.agent import jawab
 
-    if should_research_externally and sisa_waktu() > 45:
-        external_research = research_farm_question(request.message)
-        research_context = format_research_context(external_research)
-    else:
-        external_research = {"status": "not_needed", "sources": []}
-        research_context = "Tidak diperlukan untuk pertanyaan operasional ini."
-
-    logger.info(
-        "[FARM AI CHAT] Research selesai: %.2f detik",
-        time.perf_counter() - request_start,
-    )
-
-    # Hitung metrik pasti di Python SEBELUM dikirim ke LLM
-    analisa_terhitung = build_precomputed_analytics(farm_context)
-    tambah_pakan_vaksin(session, request.message, farm_context, analisa_terhitung, history_payload)
-    try:
-        tambah_pakan_muda(session, request.message, analisa_terhitung)
-    except Exception:
-        session.rollback()
-        logger.exception("Gagal menambahkan pakan ayam kecil/mini")
-    for kelompok, pola in (("mini", r"\bmini\b"), ("kecil", r"\bkcl\b|ayam kecil|anak ayam")):
-        if re.search(pola, question_lower):
-            try:
-                analisa_terhitung[f"performa_ayam_{kelompok}"] = data_performa(session, kelompok, request.message)
-            except Exception:
-                session.rollback()
-                logger.exception("Gagal menambahkan performa ayam muda")
-    # Standar produksi (datapebanding) selalu ikut untuk pertanyaan telur/produksi.
-    if re.search(r"telur|telor|butir|produksi|standar|standart|pembanding", question_lower):
-        try:
-            standar = hitung(session, target_date(request.message, date.today()), user_key)
-            analisa_terhitung["standar_produksi_per_kandang"] = ringkas(standar)
-        except Exception:
-            session.rollback()
-            logger.exception("Gagal menambahkan standar produksi")
-    # Sudah dibawa di analisa_terhitung; jangan kirim dua kali ke model.
-    farm_context.pop("analisa_perbandingan_kandang", None)
-    farm_context.pop("perbandingan_umur_sama", None)
-
-    farm_context = compact_farm_context(farm_context)
-    analisa_terhitung = buang_rincian(analisa_terhitung, request.message)
-    today_str = datetime.now().strftime("%d-%m-%Y")
-    dynamic_payload = {
-        "pertanyaan": request.message.strip(),
-        "analisa_terhitung": analisa_terhitung,
-        "rencana_query": query_plan,
-        "periode_analisis": farm_context.get("period"),
-        "konteks_database_farm": farm_context,
-        "warning_dipilih": anomalies,
-        "pengetahuan_disetujui": knowledge,
-        "aturan_dari_pengguna": belajar.load_rules(session, user_key),
-        "catatan_pembelajaran": {
-            "tanggal_hari_ini": today_str,
-            "aturan": CHAT_RULES.format(today=today_str, notes="lihat daftar catatan"),
-            "catatan": notes,
-        },
-        "riset_eksternal": {
-            "status": external_research.get("status", "not_needed"),
-            "konteks": research_context,
-        },
-    }
-    dynamic_user_prompt = (
-        "Jawab pertanyaan pengguna berdasarkan data dan referensi yang tersedia. "
-        "Utamakan angka dari `analisa_terhitung` (pakan dan vaksin/obat per periode ada di `pakan_dan_vaksin`; pada umur tertentu, mis. 30 minggu, ada di `pakan_dan_vaksin_umur`). Jika angka yang diminta belum ada, HITUNG sendiri dari data yang tersedia dan tunjukkan rumusnya; jangan menolak. "
-        "Pilih format yang paling membantu; jangan tampilkan data mentah.\n\n"
-        + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
-    )
-    messages = [{"role": "system", "content": FARM_SYSTEM_PROMPT}]
-    for item in history_payload:
-        messages.append(item)
-    messages.append({"role": "user", "content": dynamic_user_prompt})
-
-    estimated_prompt_tokens, token_method = estimate_messages_tokens(
-        messages, os.getenv("FARM_OPENAI_MODEL")
-    )
-    try:
-        hard_input_tokens = max(1000, int(os.getenv("FARM_HARD_INPUT_TOKENS", "100000")))
-        # Soft budget mengendalikan biaya; hard limit hanya pagar keselamatan provider.
-        target_input_tokens = max(
-            6000, min(hard_input_tokens, int(os.getenv("FARM_TARGET_INPUT_TOKENS", "24000")))
-        )
-    except ValueError:
-        hard_input_tokens, target_input_tokens = 100000, 24000
-
-    # Kompresi dilakukan sebelum mencapai hard limit. Jadi force_continue tidak
-    # otomatis mengirim prompt 90k token; ia hanya melewati konfirmasi pengguna.
-    if estimated_prompt_tokens > target_input_tokens:
-        before_compaction = estimated_prompt_tokens
-        # Sisakan riwayat paling baru saja; data farm dan ringkasan SQL lebih penting.
-        history_payload = history_payload[-1:]
-        dynamic_payload["history"] = history_payload
-        system_tokens, _ = estimate_text_tokens(FARM_SYSTEM_PROMPT, os.getenv("FARM_OPENAI_MODEL"))
-        history_tokens, _ = estimate_payload_tokens(history_payload, os.getenv("FARM_OPENAI_MODEL"))
-        payload_budget = max(2500, target_input_tokens - system_tokens - history_tokens - 1000)
-        dynamic_payload, fitted_payload_tokens, compaction_steps = fit_payload_to_token_budget(
-            dynamic_payload,
-            max_tokens=payload_budget,
-            model=os.getenv("FARM_OPENAI_MODEL"),
-        )
-        dynamic_user_prompt = (
-            "Jawab berdasarkan data Farm yang tersedia. Gunakan angka pasti dari analisa_terhitung. "
-            "Ringkasan agregat per kandang dipertahankan; data mentah dan rincian berulang telah diringkas. "
-            "Jangan menganggap data yang tidak disertakan sebagai nol. Jangan mengarang angka.\n\n"
-            + json.dumps(dynamic_payload, ensure_ascii=False, default=str)
-        )
-        messages = [{"role": "system", "content": FARM_SYSTEM_PROMPT}]
-        messages.extend(history_payload)
-        messages.append({"role": "user", "content": dynamic_user_prompt})
-        estimated_prompt_tokens, token_method = estimate_messages_tokens(
-            messages, os.getenv("FARM_OPENAI_MODEL")
-        )
-        logger.info(
-            "[FARM AI TOKENS] compression before=%s after=%s payload_tokens=%s target=%s steps=%s",
-            before_compaction, estimated_prompt_tokens, fitted_payload_tokens,
-            target_input_tokens, compaction_steps,
-        )
-
-    if estimated_prompt_tokens > hard_input_tokens:
-        raise HTTPException(
-            status_code=413,
-            detail=(
-                "Ringkasan inti analisis Farm masih melebihi batas teknis model setelah data mentah "
-                "dan konteks opsional diringkas. Periode tetap dapat dipilih; pecah hanya bila "
-                "ringkasan inti seluruh kandang memang terlalu besar."
-            ),
-        )
-
-    logger.info(
-        "[FARM AI TOKENS] final_input=%s method=%s target=%s hard_limit=%s",
-        estimated_prompt_tokens, token_method, target_input_tokens, hard_input_tokens,
-    )
-
-    # Query pakan di atas membuka transaksi lagi. Lepas koneksinya sebelum menunggu AI,
-    # supaya server MySQL tidak memutusnya ("MySQL server has gone away").
-    session.commit()
-
-    try:
-        model_tier = pick_tier_for_question(
-            question=request.message,
-            has_warning=bool(anomalies),
-            has_research=should_research_externally,
-        )
-        reply, usage, model = jawab_model(messages, dynamic_payload, model_tier)
-        logger.info(
-            "[FARM AI CHAT] Provider selesai: %.2f detik (tier=%s)",
-            time.perf_counter() - request_start,
-            model_tier,
-        )
-        if not reply or not str(reply).strip():
-            raise RuntimeError("Model AI mengembalikan jawaban kosong.")
-        reply_text = str(reply).strip()
-        final_usage = dict(usage or {})
-        planner_prompt_tokens = int(
-            planner_usage_summary.get("prompt_tokens")
-            or planner_usage_summary.get("input_tokens")
-            or 0
-        )
-        planner_completion_tokens = int(
-            planner_usage_summary.get("completion_tokens")
-            or planner_usage_summary.get("output_tokens")
-            or 0
-        )
-        final_prompt_tokens = int(
-            final_usage.get("prompt_tokens") or final_usage.get("input_tokens") or 0
-        )
-        final_completion_tokens = int(
-            final_usage.get("completion_tokens")
-            or final_usage.get("output_tokens")
-            or 0
-        )
-        final_cached_tokens = int(final_usage.get("farm_cached_tokens") or 0)
-        planner_cached_tokens = int(planner_usage_summary.get("farm_cached_tokens") or 0)
-        total_prompt = final_prompt_tokens + planner_prompt_tokens
-        total_cached = final_cached_tokens + planner_cached_tokens
-        usage = dict(final_usage)
-        usage.update({
-            "farm_planner_prompt_tokens": planner_prompt_tokens,
-            "farm_planner_completion_tokens": planner_completion_tokens,
-            "farm_total_prompt_tokens": total_prompt,
-            "farm_total_completion_tokens": final_completion_tokens + planner_completion_tokens,
-            "farm_total_cached_tokens": total_cached,
-            "farm_total_cache_hit_rate_percent": round(
-                (total_cached / total_prompt) * 100, 2
-            ) if total_prompt else 0.0,
-        })
-        research_sources = external_research.get("sources", [])
-        if research_sources and "Referensi yang digunakan" not in reply_text:
-            reference_lines = ["\n\n### Referensi yang digunakan"]
-            for source in research_sources:
-                source_id = str(source.get("id") or "S")
-                title = str(source.get("title") or "Referensi")
-                url = str(source.get("url") or "")
-                journal = str(source.get("journal") or "")
-                published = str(source.get("published_date") or "")
-                metadata = " • ".join(value for value in (journal, published) if value)
-                reference_lines.append(
-                    f"- [{source_id}] {title}"
-                    + (f" ({metadata})" if metadata else "")
-                    + (f"\n  {url}" if url else "")
-                )
-            reply_text += "\n".join(reference_lines)
+        reply, usage, model = jawab(pesan, riwayat, user_key, warning, (request.date_from, request.date_to))
     except Exception as exc:
-        session.rollback()
-        error_message = str(exc)
-        logger.exception("Provider Farm AI gagal")
+        logger.exception("Farm AI gagal")
+        raise HTTPException(status_code=502, detail=f"Farm AI gagal: {type(exc).__name__}: {str(exc)[:300]}") from exc
 
-        if "Konteks Farm AI" in error_message and (
-            "besar" in error_message or "melampaui" in error_message
-        ):
-            raise HTTPException(status_code=413, detail=error_message) from exc
-
-        raise HTTPException(
-            status_code=502,
-            detail=f"Gagal menghubungi layanan AI Farm: {type(exc).__name__}: {error_message[:400]}",
-        ) from exc
-
-    try:
-        if conversation_id is None:
-            conversation = FarmAIConversation(
-                UserKey=user_key,
-                Title=pesan_asli[:100],
-            )
-            session.add(conversation)
-            session.commit()
-            session.refresh(conversation)
-            conversation_id = int(conversation.ID)
-        else:
-            conversation = session.get(FarmAIConversation, conversation_id)
-
-        if not conversation or conversation.UserKey != user_key or conversation.IsArchived:
-            raise RuntimeError("Percakapan tidak tersedia saat menyimpan jawaban.")
-
-        reply_text = apply_notes(session, reply_text, user_key)
-
-        user_message = FarmAIMessage(
-            ConversationID=conversation_id,
-            UserKey=user_key,
-            Role="user",
-            Content=pesan_asli,
-        )
-        assistant_message = FarmAIMessage(
-            ConversationID=conversation_id,
-            UserKey=user_key,
-            Role="assistant",
-            Content=reply_text,
-            Model=str(model)[:100] if model else None,
-            PromptTokens=int(
-                (usage or {}).get("farm_total_prompt_tokens")
-                or (usage or {}).get("prompt_tokens")
-                or 0
-            ),
-            CompletionTokens=int(
-                (usage or {}).get("farm_total_completion_tokens")
-                or (usage or {}).get("completion_tokens")
-                or 0
-            ),
-        )
-        session.add(user_message)
-        session.add(assistant_message)
-        conversation.UpdatedAt = datetime.now()
+    if conversation is None:
+        conversation = FarmAIConversation(UserKey=user_key, Title=pesan[:100])
         session.add(conversation)
         session.commit()
-        session.refresh(assistant_message)
-        logger.info(
-            "[FARM AI CHAT] Total selesai: %.2f detik",
-            time.perf_counter() - request_start,
-        )
-    except Exception as exc:
-        session.rollback()
-        logger.exception("Gagal menyimpan percakapan Farm AI")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Jawaban AI berhasil dibuat tetapi gagal disimpan: {type(exc).__name__}",
-        ) from exc
-
-    source_status = farm_context.get("source_status", {})
+        session.refresh(conversation)
+    else:
+        conversation = session.get(FarmAIConversation, request.conversation_id)
+    conversation_id = int(conversation.ID)
+    session.add(FarmAIMessage(ConversationID=conversation_id, UserKey=user_key, Role="user", Content=pesan))
+    jawaban = FarmAIMessage(
+        ConversationID=conversation_id, UserKey=user_key, Role="assistant", Content=reply,
+        Model=model[:100], PromptTokens=usage["prompt_tokens"], CompletionTokens=usage["completion_tokens"],
+    )
+    session.add(jawaban)
+    conversation.UpdatedAt = datetime.now()
+    session.add(conversation)
+    session.commit()
+    session.refresh(jawaban)
     return {
         "conversation_id": conversation_id,
-        "message_id": assistant_message.ID,
-        "reply": reply_text,
+        "message_id": jawaban.ID,
+        "reply": reply,
         "model": model,
-        "usage": usage or {},
-        "text_to_sql_usage": planner_usage_summary,
-        "estimated_prompt_tokens": estimated_prompt_tokens,
-        "query_plan": query_plan,
-        "context_generated_at": farm_context.get("generated_at"),
-        "analysis_period": farm_context.get("period"),
-        "selected_kandang": farm_context.get("selected_kandang"),
-        "perbandingan_hari_ini_vs_kemarin": farm_context.get("perbandingan_hari_ini_vs_kemarin"),
-        "ringkasan_tren_14_hari": farm_context.get("ringkasan_tren_14_hari"),
-        "sources_checked": source_status,
-        "external_research": external_research.get("sources", []),
-        "research_status": external_research.get("status", "not_needed"),
-        "learning_status": (
-            "Fakta lapangan yang Anda tegaskan dicatat otomatis (anti-duplikat). "
-            "Koreksi lewat feedback diproses ke pengetahuan global."
-        ),
+        "usage": usage,
     }
 
 
@@ -1056,6 +462,11 @@ def feedback(
             house = _find_house(asked, _house_directory(session)[0])
             rules = " ".join(belajar.load_rules(session, user_key))
             belajar.forget_recipe(session, belajar.question_key(asked, (house or {}).get("kandang"), rules))
+    if not request.is_correct and request.correction and request.correction.strip():
+        from app.services.farm.mcp_tools import tambah_pelajaran
+
+        tambah_pelajaran(session, user_key, request.correction)
+        session.commit()
     global_result = {"status": "not_eligible"}
     if not request.is_correct and request.correction and request.correction.strip():
         global_result = contribute_global_learning(
