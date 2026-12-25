@@ -4,13 +4,16 @@ Dipakai di dalam proses FastAPI oleh agent.py (tanpa jaringan tambahan).
 """
 from __future__ import annotations
 
+import inspect
 import json
+import logging
 import re
 from collections import defaultdict
 from contextvars import ContextVar
 from datetime import date
+from types import SimpleNamespace
 
-from mcp.server.fastmcp import FastMCP
+from pydantic import create_model
 from sqlalchemy import column, select as sa_select, table
 from sqlmodel import Session, select
 
@@ -24,7 +27,38 @@ from app.services.farm import pakan_muda as pm
 from app.services.farm.pakan_dewasa import _angka, tanggal_pakan
 
 USER_KEY: ContextVar[str] = ContextVar("farm_tool_user", default="")
-mcp = FastMCP("ternak-farm")
+
+
+class _RegistriLokal:
+    """Pengganti FastMCP bila paket `mcp` belum terpasang: tool dan skemanya sama."""
+
+    def __init__(self):
+        self._tool = {}
+
+    def tool(self):
+        def daftar(fn):
+            isian = {n: (p.annotation, ... if p.default is p.empty else p.default)
+                     for n, p in inspect.signature(fn, eval_str=True).parameters.items()}
+            self._tool[fn.__name__] = (fn, create_model(fn.__name__ + "Args", **isian))
+            return fn
+        return daftar
+
+    async def list_tools(self):
+        return [SimpleNamespace(name=n, description=inspect.getdoc(f), inputSchema=m.model_json_schema())
+                for n, (f, m) in self._tool.items()]
+
+    async def call_tool(self, nama, argumen):
+        fn, model = self._tool[nama]
+        return [SimpleNamespace(text=str(fn(**dict(model(**argumen)))))]
+
+
+try:
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("ternak-farm")
+except ImportError:  # belum terpasang atau versi 2
+    logging.getLogger("farm_ai.mcp").warning("Paket mcp<2 tidak tersedia, memakai registri tool lokal.")
+    mcp = _RegistriLokal()
 
 
 def _tgl(teks: str) -> date | None:
