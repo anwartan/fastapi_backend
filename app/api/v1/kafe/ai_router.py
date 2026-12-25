@@ -753,14 +753,26 @@ bukan fakta yang mengalahkan database. Koreksi belum disetujui bukan aturan.
 Jelaskan konflik sumber data dan jangan mengubah transaksi dari percakapan.
 """.strip()
 
-        # 6. TAMBAHKAN HISTORY
+        # --------------------------------------------------
+        # 6. INISIALISASI MESSAGES + TAMBAHKAN HISTORY
         # --------------------------------------------------
 
+        # messages harus dibuat sebelum append history/konteks.
+        # System prompt menjadi pesan pertama sesuai format Chat Completions.
+        messages: list[dict[str, str]] = [
+            {
+                "role": "system",
+                "content": system_prompt,
+            }
+        ]
+
         for item in history[-12:]:
-            if item.Role in ("user", "assistant"):
+            role = (item.Role or "").strip().lower()
+            content = item.Content or ""
+            if role in ("user", "assistant") and content.strip():
                 messages.append({
-                    "role": item.Role,
-                    "content": item.Content
+                    "role": role,
+                    "content": content,
                 })
 
         # --------------------------------------------------
@@ -786,9 +798,9 @@ Jelaskan konflik sumber data dan jangan mengubah transaksi dari percakapan.
         messages.append({
             "role": "user",
             "content": (
-                "KONTEKS DATA TERSTRUKTUR:\\n"
+                "KONTEKS DATA TERSTRUKTUR:\n"
                 + json.dumps(dynamic_context, ensure_ascii=False, default=str)
-                + "\\n\\nPERTANYAAN PENGGUNA:\\n"
+                + "\n\nPERTANYAAN PENGGUNA:\n"
                 + request.message
             )
         })
