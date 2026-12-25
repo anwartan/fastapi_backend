@@ -302,6 +302,98 @@ def analisa_produksi(pertanyaan: str) -> str:
         return _json(buang_rincian(build_precomputed_analytics(konteks), pertanyaan))
 
 
+@mcp.tool()
+def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> str:
+    """Total produksi telur AKTUAL vs PEMBANDING (datapembanding) per kandang untuk satu periode, dengan selisih.
+
+    Pakai untuk "total produksi vs pembanding", "selisih", "lebih/kurang". Tanggal YYYY-MM-DD; dari kosong = sejak
+    ayam yang sekarang masuk. Satu tanggal: isi dari = sampai. Hasilnya sudah siap tampil: salin apa adanya.
+    """
+    from app.services.farm import produksi_standar as ps
+    from app.services.farm.farm_query_engine import _to_date
+
+    awal, akhir = _tgl(dari), _tgl(sampai) or date.today()
+    with Session(engine_db) as s:
+        std = ps.load_standard(s)
+        if not std:
+            return "Tabel datapebanding masih kosong."
+        ayam = sorted((a for a in s.execute(sa_select(Ayam.__table__)).all() if str(a.Kandang or "").strip()),
+                      key=lambda a: (a.Indexing is None, a.Indexing, a.ID))
+        mini = {m.ID: m for m in s.execute(sa_select(Ayammini.__table__)).all()}
+        batch = {b.ID: b for b in s.execute(sa_select(Mskanakayam.__table__)).all()}
+        ubah, keluar, telur = defaultdict(list), defaultdict(list), defaultdict(lambda: defaultdict(list))
+        for r in s.execute(sa_select(ps.PerubahanDataAyam.__table__)).all():
+            d = _to_date(r.Tgl)
+            if d and r.JmlhSkrg is not None:
+                ubah[r.ID].append((d, int(r.JmlhSkrg)))
+        for r in s.execute(sa_select(ps.Ayamklr.__table__)).all():
+            d = _to_date(r.Tgl)
+            if d:
+                keluar[r.ID].append((d, (r.mati or 0) + (r.sakit or 0) + (r.jual or 0)))
+        for r in s.execute(sa_select(ps.Telurpro.__table__)).all():
+            d = _to_date(r.Tgl)
+            if d and d <= akhir and r.Jmlh is not None:
+                telur[r.ID][d].append(r)
+
+        baris, lewat, tanpa = [], 0, []
+        dipakai: list[date] = []
+        for a in ayam:
+            m = mini.get(a.ID_Mini)
+            b = batch.get(m.ID_kcl) if m else None
+            masuk = _to_date(b.TglMsk) if b else None
+            if not masuk:
+                tanpa.append(str(a.Kandang).strip())
+                continue
+            aktual = standar = 0
+            for d, isi in sorted(telur.get(a.ID, {}).items()):
+                if (awal and d < awal) or d < masuk:
+                    continue
+                st = ps.standard_for_age(std, (d - masuk).days)
+                sebelum = [x for x in ubah.get(a.ID, []) if x[0] <= d]
+                pop = None
+                if sebelum:
+                    tgl_ubah, jumlah = max(sebelum, key=lambda x: x[0])
+                    pop = max(0, jumlah - sum(n for t, n in keluar.get(a.ID, []) if tgl_ubah < t <= d))
+                else:
+                    r = isi[-1]
+                    if r.Jmlh and r.Persen:
+                        pop = round(r.Jmlh * 100 / (r.Persen * (100 if r.Persen <= 1.5 else 1)))
+                    elif m.Jmlh:
+                        pop = m.Jmlh
+                if pop is None or st["persen"] is None:
+                    lewat += 1
+                    continue
+                dipakai.append(d)
+                aktual += sum(x.Jmlh for x in isi)
+                standar += round(pop * st["persen"] / 100)
+            if aktual or standar:
+                baris.append((str(a.Kandang).strip(), aktual, standar))
+    if kandang:
+        baris = [x for x in baris if _rapi(x[0]) == _rapi(kandang)]
+    if not baris:
+        return "Tidak ada data produksi yang bisa dibandingkan pada periode itu."
+
+    def fmt(n: int) -> str:
+        return f"{n:,}".replace(",", ".")
+
+    def tanda(n: int) -> str:
+        return f"🟢 +{fmt(n)}" if n > 0 else f"🔴 -{fmt(-n)}" if n < 0 else "⚪ 0"
+
+    jml_a, jml_s = sum(x[1] for x in baris), sum(x[2] for x in baris)
+    teks = [f"## Total selisih: {tanda(jml_a - jml_s)} butir",
+            f"Aktual {fmt(jml_a)} · Pembanding {fmt(jml_s)}",
+            f"Data {min(dipakai)} s.d. {max(dipakai)}, hanya hari yang telurnya sudah diinput.",
+            "", "No. Kandang: aktual / pembanding (selisih)"]
+    teks += [f"- {i}. 🏠 **{n}**: {fmt(x)} / {fmt(y)} ({tanda(x - y)})" for i, (n, x, y) in enumerate(baris, 1)]
+    teks += ["", "🟢 lebih · 🔴 kurang · ⚪ sama",
+             "Dihitung untuk ayam yang sekarang ada (sejak tanggal masuknya), bukan ayam periode sebelumnya."]
+    if tanpa:
+        teks.append(f"Tidak ikut (tanggal masuk ayam tidak diketahui): {', '.join(tanpa)}")
+    if lewat:
+        teks.append(f"{lewat} hari-kandang dilewati karena populasi atau standar kosong.")
+    return "\n".join(teks)
+
+
 # ------------------------------------------------------------------- belajar
 def pelajaran(session: Session, user_key: str) -> list[FarmAIKnowledge]:
     return list(session.exec(select(FarmAIKnowledge).where(
