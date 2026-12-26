@@ -26,7 +26,7 @@ from app.services.farm.tool_validation import validate_arguments
 
 logger = logging.getLogger("farm_ai.agent")
 MAKS_PUTARAN = 6
-MAKS_HASIL = 14000
+MAKS_HASIL = 30000
 MAKS_TOOL_CALLS = int(os.getenv("FARM_MAX_TOOL_CALLS", "16"))
 # Waktu yang selalu disisakan untuk menyusun jawaban akhir.
 CADANGAN_DETIK = float(os.getenv("FARM_FINAL_RESERVE", "30"))
@@ -145,7 +145,9 @@ def _jalankan(nama: str, argumen: str) -> str:
                 if isinstance(value, dict):
                     return {k: ringkas_json(v, batas) for k, v in value.items()}
                 if isinstance(value, list):
-                    return [ringkas_json(v, batas) for v in value[:batas]]
+                    # Daftar per kandang tidak boleh dipotong; yang dipangkas hanya rincian lain.
+                    per_kandang = any(isinstance(v, dict) and "kandang" in v for v in value)
+                    return [ringkas_json(v, batas) for v in (value if per_kandang else value[:batas])]
                 return value
             dipotong = data
             for batas in (80, 40, 20, 10, 5, 1):
@@ -156,7 +158,7 @@ def _jalankan(nama: str, argumen: str) -> str:
                 teks = json.dumps(dipotong, ensure_ascii=False, default=str, separators=(",", ":"))
                 if len(teks) <= MAKS_HASIL:
                     break
-            if len(teks) > MAKS_HASIL:
+            if len(teks) > MAKS_HASIL * 2:
                 teks = json.dumps({"_hasil_diringkas": True,
                                    "ringkasan": "Hasil tool terlalu besar untuk satu jawaban. Persempit kandang atau periode."})
         except (ValueError, TypeError):

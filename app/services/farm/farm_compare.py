@@ -383,7 +383,7 @@ def build_house_comparison(
         [r for r in rows.values() if r["persen_telurpro_rata"] is not None],
         key=lambda r: r["persen_telurpro_rata"], reverse=True,
     )
-    top_mati = sorted(rows.values(), key=lambda r: r["kematian"]["mati"], reverse=True)[:5]
+    top_mati = sorted(rows.values(), key=lambda r: r["kematian"]["mati"], reverse=True)
 
     result: dict[str, Any] = {
         "periode": {"mulai": start.isoformat(), "sampai": end.isoformat()},

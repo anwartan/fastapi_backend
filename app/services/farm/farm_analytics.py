@@ -266,8 +266,8 @@ def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
             "rata_rata_persen_produksi": avg_persen,
         })
 
-    top_kematian = sorted(per_kandang, key=lambda x: x["total_mati_ekor"], reverse=True)[:5]
-    top_produksi = sorted(per_kandang, key=lambda x: x["total_telur_butir"], reverse=True)[:5]
+    top_kematian = sorted(per_kandang, key=lambda x: x["total_mati_ekor"], reverse=True)
+    top_produksi = sorted(per_kandang, key=lambda x: x["total_telur_butir"], reverse=True)
 
     total_mati = int(sum(mati_by_day.values()))
     total_sakit = int(sum(sakit_by_day.values()))
@@ -289,8 +289,8 @@ def build_precomputed_analytics(farm_context: dict[str, Any]) -> dict[str, Any]:
         },
         "tren_kematian": _trend(mati_by_day),
         "tren_produksi_telur": _trend(telur_by_day),
-        "top_5_kandang_kematian_tertinggi": top_kematian,
-        "top_5_kandang_produksi_tertinggi": top_produksi,
+        "peringkat_kandang_kematian_tertinggi": top_kematian,
+        "peringkat_kandang_produksi_tertinggi": top_produksi,
         "catatan_penting": (
             "Semua angka di bagian ini sudah dihitung pasti oleh Python. "
             "WAJIB gunakan angka ini langsung tanpa menghitung ulang dari baris mentah."
