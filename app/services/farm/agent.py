@@ -23,7 +23,7 @@ from app.services.farm.tool_validation import validate_arguments
 logger = logging.getLogger("farm_ai.agent")
 MAKS_PUTARAN = 6
 MAKS_HASIL = 14000
-MAKS_TOOL_CALLS = 8
+MAKS_TOOL_CALLS = 24
 # Cadangan bila model lupa memanggil simpan_pelajaran.
 _KOREKSI = re.compile(
     r"\b(salah|keliru|(?:se)?harusnya|maksud(?:ku| saya| aku)|bukan (?:itu|begitu|gitu)|ingat|lain kali|"
