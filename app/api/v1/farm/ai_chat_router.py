@@ -8,7 +8,8 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.auth import get_current_user_farm
-from app.database import SessionDB1
+from app.database import SessionDB1, engine_db
+from app.services.farm import background
 from app.model.farm.ai_memory import (
     FarmAIConversation,
     FarmAIMessage,
@@ -106,22 +107,14 @@ def preview_context(
         ) from exc
 
 
-@router.post("/chat")
-def chat(
-    request: ChatRequest,
-    session: SessionDB1,
-    current_user=Depends(get_current_user_farm),
-):
-    import logging
-
-    logger = logging.getLogger("farm_ai.chat")
+def _siapkan_chat(request: ChatRequest, session: Session, current_user: dict) -> tuple:
+    """Validasi akses, riwayat, dan warning sebelum model dipanggil."""
     _require_farm_ai_level(current_user)
     user_key = _user_key(current_user)
     if not user_key:
         raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
     pesan = request.message.strip()
 
-    conversation = None
     riwayat: list[dict[str, Any]] = []
     if request.conversation_id:
         conversation = session.exec(
@@ -161,26 +154,22 @@ def chat(
         if not warning:
             raise HTTPException(status_code=404, detail="Warning tidak ditemukan atau sudah tidak tersedia.")
     session.commit()  # lepas koneksi DB selama menunggu model
+    return user_key, pesan, riwayat, warning
 
-    try:
-        from app.services.farm.agent import jawab
 
-        reply, usage, model = jawab(pesan, riwayat, user_key, warning, (request.date_from, request.date_to))
-    except Exception as exc:
-        logger.exception("Farm AI gagal")
-        raise HTTPException(status_code=502, detail=f"Farm AI gagal: {type(exc).__name__}: {str(exc)[:300]}") from exc
-
-    if conversation is None:
+def _simpan_chat(session: Session, conversation_id: int | None, user_key: str, pesan: str,
+                 reply: str, usage: dict, model: str) -> dict:
+    if conversation_id is None:
         conversation = FarmAIConversation(UserKey=user_key, Title=pesan[:100])
         session.add(conversation)
         session.commit()
         session.refresh(conversation)
     else:
-        conversation = session.get(FarmAIConversation, request.conversation_id)
-    conversation_id = int(conversation.ID)
-    session.add(FarmAIMessage(ConversationID=conversation_id, UserKey=user_key, Role="user", Content=pesan))
+        conversation = session.get(FarmAIConversation, conversation_id)
+    cid = int(conversation.ID)
+    session.add(FarmAIMessage(ConversationID=cid, UserKey=user_key, Role="user", Content=pesan))
     jawaban = FarmAIMessage(
-        ConversationID=conversation_id, UserKey=user_key, Role="assistant", Content=reply,
+        ConversationID=cid, UserKey=user_key, Role="assistant", Content=reply,
         Model=model[:100], PromptTokens=usage["prompt_tokens"], CompletionTokens=usage["completion_tokens"],
     )
     session.add(jawaban)
@@ -188,13 +177,54 @@ def chat(
     session.add(conversation)
     session.commit()
     session.refresh(jawaban)
-    return {
-        "conversation_id": conversation_id,
-        "message_id": jawaban.ID,
-        "reply": reply,
-        "model": model,
-        "usage": usage,
-    }
+    return {"conversation_id": cid, "message_id": jawaban.ID, "reply": reply, "model": model, "usage": usage}
+
+
+@router.post("/chat")
+def chat(request: ChatRequest, session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    user_key, pesan, riwayat, warning = _siapkan_chat(request, session, current_user)
+    try:
+        from app.services.farm.agent import jawab
+
+        reply, usage, model = jawab(pesan, riwayat, user_key, warning, (request.date_from, request.date_to))
+    except Exception as exc:
+        logger.exception("Farm AI gagal")
+        raise HTTPException(status_code=502, detail=f"Farm AI gagal: {type(exc).__name__}: {str(exc)[:300]}") from exc
+    return _simpan_chat(session, request.conversation_id, user_key, pesan, reply, usage, model)
+
+
+@router.post("/chat/background", status_code=202)
+def chat_background(request: ChatRequest, session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    """Langsung mengembalikan job_id; jawaban diambil lewat GET /chat/jobs/{job_id}."""
+    user_key, pesan, riwayat, warning = _siapkan_chat(request, session, current_user)
+    conversation_id, rentang = request.conversation_id, (request.date_from, request.date_to)
+
+    def kerja(batas_detik: float) -> dict:
+        from app.services.farm.agent import jawab
+
+        reply, usage, model = jawab(pesan, riwayat, user_key, warning, rentang, batas_detik)
+        with Session(engine_db) as s:
+            return _simpan_chat(s, conversation_id, user_key, pesan, reply, usage, model)
+
+    job_id = background.kirim(user_key, pesan, kerja)
+    if not job_id:
+        raise HTTPException(429, "Masih ada pertanyaan yang diproses. Tunggu salah satu selesai.")
+    return {"job_id": job_id, "status": "antre"}
+
+
+@router.get("/chat/jobs")
+def chat_jobs(current_user=Depends(get_current_user_farm)):
+    _require_farm_ai_level(current_user)
+    return {"data": background.daftar(_user_key(current_user))}
+
+
+@router.get("/chat/jobs/{job_id}")
+def chat_job(job_id: str, current_user=Depends(get_current_user_farm)):
+    _require_farm_ai_level(current_user)
+    job = background.ambil(job_id, _user_key(current_user))
+    if not job:
+        raise HTTPException(404, "Proses tidak ditemukan.")
+    return job
 
 
 @router.delete("/conversations")
