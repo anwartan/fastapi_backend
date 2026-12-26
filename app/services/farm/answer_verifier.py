@@ -80,11 +80,11 @@ def assess_answer(question: str, answer: str, tool_results: list[dict[str, Any]]
         if numeric_claims:
             issues.append("Jawaban memuat angka tetapi tidak ada hasil tools yang berhasil.")
         issues.append("Pertanyaan membutuhkan data Farm tetapi tidak ada sumber data terverifikasi.")
-    if failed and not successful and numeric_claims:
+    if failed and numeric_claims:
         issues.append("Jawaban memuat angka ketika setidaknya satu sumber data gagal/kosong.")
-    if failed and not successful and not re.search(r"(tidak tersedia|gagal dibaca|belum dapat|tidak berhasil|data kosong|tidak bisa diverifikasi)", answer or "", re.I):
+    if failed and not re.search(r"(tidak tersedia|gagal dibaca|belum dapat|tidak berhasil|data kosong|tidak bisa diverifikasi)", answer or "", re.I):
         issues.append("Ada sumber data gagal tetapi jawaban tidak mengungkapkan keterbatasannya.")
-    if re.search(r"</?(?:html|table|script|div)\b", answer or "", re.I):
+    if re.search(r"</?(?:html|table|script|div)\\b", answer or "", re.I):
         issues.append("Jawaban mengandung HTML yang tidak boleh dikirim ke aplikasi.")
     if (answer or "").strip().startswith("{") and (answer or "").strip().endswith("}"):
         try:

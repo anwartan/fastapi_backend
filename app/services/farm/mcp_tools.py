@@ -287,19 +287,6 @@ def fi_dan_vaksin(pertanyaan: str) -> str:
 
 
 @mcp.tool()
-def jadwal_vaksin(kandang: str = "") -> str:
-    """Standar vaksin (aturan berupa teks) beserta umur dan riwayat vaksin tiap kelompok ayam.
-
-    Pakai untuk jadwal vaksin, vaksin berikutnya, sudah/telat vaksin, dan sumber/produsen vaksin.
-    kandang: mis. "9C", "Mini A", "Kecil B"; kosong = semua (panggil sekali saja).
-    """
-    from app.services.farm.standar_vaksin import bahan_vaksin
-
-    with Session(engine_db) as s:
-        return _json(bahan_vaksin(s, kandang))
-
-
-@mcp.tool()
 def standar_produksi(tanggal: str = "") -> str:
     """Produksi telur aktual tiap kandang dibanding standar (datapembanding) pada satu tanggal YYYY-MM-DD."""
     from app.services.farm.produksi_standar import hitung, ringkas
