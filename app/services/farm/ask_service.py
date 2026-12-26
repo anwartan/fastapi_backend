@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 from app.services.farm.farm_query_engine import build_question_context
@@ -42,7 +43,8 @@ async def ask_farm_ai(session, question: str, days: int = 60):
     )
 
     session.commit()  # lepas koneksi DB selama menunggu model AI
-    reply, usage, model = _provider_ask([
+    # di thread terpisah agar request lain tidak ikut menunggu
+    reply, usage, model = await asyncio.to_thread(_provider_ask, [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": question.strip()},
     ])

@@ -53,7 +53,7 @@ def add_ai_explanations(warnings: list[dict[str, Any]], notes: list[dict[str, An
         reply = ask_farm_ai([
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": json.dumps(facts, ensure_ascii=False)},
-        ])[0]
+        ], tier="fast", effort="low", timeout=30)[0]
         # Abaikan teks atau pagar kode di luar objek JSON.
         result = json.loads(reply[reply.index("{"):reply.rindex("}") + 1])
         added = 0
