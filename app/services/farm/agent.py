@@ -181,7 +181,7 @@ def _jawaban_darurat(tool_results: list[dict]) -> str:
     baris: list[str] = []
 
     def telusuri(nilai, label: str = "") -> None:
-        if len(baris) >= 40:
+        if len(baris) >= 150:
             return
         if isinstance(nilai, dict):
             for k, v in nilai.items():
@@ -269,7 +269,8 @@ def _dari_responses(data: dict) -> dict:
                  for o in keluaran if o.get("type") == "function_call"]
     pakai = data.get("usage") or {}
     return {"model": data.get("model"),
-            "choices": [{"message": {"content": teks, "tool_calls": panggilan or None, "_output": keluaran}}],
+            "choices": [{"finish_reason": "length" if data.get("status") == "incomplete" else "stop",
+                         "message": {"content": teks, "tool_calls": panggilan or None, "_output": keluaran}}],
             "usage": {
                 "prompt_tokens": pakai.get("input_tokens", 0),
                 "completion_tokens": pakai.get("output_tokens", 0),
@@ -401,6 +402,10 @@ def _jawab_dengan_konteks(pesan: str, riwayat: list[dict], user_key: str,
         if effort:
             payload["reasoning_effort"] = effort
         data = _panggil(payload)
+        # Jawaban terpotong karena batas token: ulangi sekali dengan ruang lebih besar.
+        if data["choices"][0].get("finish_reason") == "length" and sisa_waktu() > 10:
+            payload["max_completion_tokens"] = max(8000, payload["max_completion_tokens"])
+            data = _panggil(payload)
         pakai = data.get("usage") or {}
         details = pakai.get("prompt_tokens_details") or pakai.get("input_tokens_details") or {}
         usage["prompt_tokens"] += int(pakai.get("prompt_tokens") or pakai.get("input_tokens") or 0)
