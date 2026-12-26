@@ -338,8 +338,8 @@ def _jawab_dengan_konteks(pesan: str, riwayat: list[dict], user_key: str,
             pastikan_belajar()
             return teks, usage, str(data.get("model") or model)
         total_tool_calls += len(panggilan)
-        if total_tool_calls > MAKS_TOOL_CALLS:
-            raise RuntimeError("Batas pemanggilan tools tercapai. Persempit kandang atau periode.")
+        # if total_tool_calls > MAKS_TOOL_CALLS:
+        #     raise RuntimeError("Batas pemanggilan tools tercapai. Persempit kandang atau periode.")
         messages.append({"role": "assistant", "content": msg.get("content"), "tool_calls": panggilan})
         if msg.get("_output"):
             messages[-1]["_output"] = msg["_output"]
