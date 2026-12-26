@@ -1,1214 +1,674 @@
-
-import calendar
-from datetime import date, timedelta
-import time
-import traceback
-from typing import Literal
-from typing import Any
-from sqlalchemy import select as sqlalchemy_select, func, case, cast, Float
+from datetime import date, datetime
+import logging
+from typing import Any, Literal
+import json
 import re
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlmodel import Session, select as sqlmodel_select
+from sqlmodel import Session, select
 
-from app.auth import get_current_user
-from app.database import SessionDBKafe, SessionDBKafeLogin, get_session_kafe
-
-from app.model.kafe.AIKnowledge import AIKnowledge
-from app.model.kafe.bboreder import Bborder
-from app.model.kafe.belanja import Belanja
-from app.model.kafe.orderstock import Orderstock
-from app.model.kafe.jnsstock import Jnsstock
-from app.model.kafe.dailybill import dailybill
-from app.model.kafe.member import Member
-from app.model.kafe.Pricedetail import Pricedetail
-from app.model.kafe.Price import Price
-
-from app.services.OpenAiService import ask_openai
-import json
-import os
-from datetime import date, datetime
-
-from app.model.kafe.ai_conversation import AIConversation
-from app.model.kafe.ai_message import AIMessage
-from app.model.kafe.ai_feedback import AIFeedback
-
-# SQLAlchemy select wrapper:
-# Pylance sometimes cannot infer SQLModel column expression types in aggregate queries.
-# Runtime still uses the normal SQLAlchemy db_select() implementation.
-def db_select(*entities: Any) -> Any:
-    select_function: Any = sqlalchemy_select
-    return select_function(*entities)
-
+from app.auth import get_current_user_farm
+from app.database import SessionDB1
+from app.model.farm.ai_memory import (
+    FarmAIConversation,
+    FarmAIMessage,
+    FarmAIFeedback,
+    FarmAIKnowledge,
+)
+from app.services.farm import self_learning as belajar
+from app.api.v1.farm.intelligence_router import _require_farm_ai_level
+from app.model.farm.ai_manual_scan import FarmAIManualScan
+from app.model.farm.ai_warning_state import FarmAIWarningAck
+from app.services.farm.scan_explanasion import add_ai_explanations
+from app.services.farm.global_learning import (
+    contribute_global_learning,
+    global_knowledge_for_question,
+)
+from app.services.farm.analytical_memory import load_plan
+from app.services.farm.mcp_tools import pelajaran
+from app.services.farm.agent import _pelajaran_relevan
 
 router = APIRouter()
+logger = logging.getLogger('farm_ai.chat')
 
 
-# ==========================================================
-# REQUEST
-# ==========================================================
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    conversation_id: int | None = None
+    warning_id: str | None = Field(default=None, max_length=120)
+    date_from: date | None = None
+    date_to: date | None = None
+    force_continue: bool = False
 
-class AIKnowledgeCreateRequest(BaseModel):
-    title: str = Field(min_length=1, max_length=255)
-    content: str = Field(min_length=1)
-    category: str | None = Field(default=None, max_length=100)
 
-
-class AIKnowledgeUpdateRequest(BaseModel):
-    title: str | None = Field(default=None, max_length=255)
-    content: str | None = None
-    category: str | None = Field(default=None, max_length=100)
-    status: Literal["active", "archived"] | None = None
-class AIFeedbackRequest(BaseModel):
+class FeedbackRequest(BaseModel):
     message_id: int
     rating: int = Field(ge=1, le=5)
+    is_correct: bool = True
     correction: str | None = Field(default=None, max_length=10000)
     comment: str | None = Field(default=None, max_length=3000)
 
 
-class AIReviewRequest(BaseModel):
-    status: Literal["approved", "rejected"]
-class ChatMessage(BaseModel):
-    role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=4000)
+class ReviewRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    category: str = Field(default="operasional", max_length=100)
 
 
-
-class AIChatRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=2000)
-    conversation_id: int | None = None
+class ContextPreviewRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+    days: int | None = Field(default=None, ge=1)
     date_from: date | None = None
     date_to: date | None = None
-    history: list[ChatMessage] = Field(default_factory=list, max_length=12)
 
 
-# ==========================================================
-# HELPER
-# ==========================================================
+def _user_key(user: dict) -> str:
+    return str(user.get("Username") or user.get("IDMember") or user.get("User") or "")
 
-def safe_float(value):
-    try:
-        if value is None:
-            return 0.0
 
-        return float(str(value).replace(",", "."))
-    except (ValueError, TypeError):
-        return 0.0
-def _is_ai_admin(user: Member) -> bool:
-    """Hanya ADMIN yang boleh mengelola approval dan AIKnowledge bersama."""
+def _is_admin(user: dict) -> bool:
+    # Hanya akun Admin yang boleh menyetujui pengetahuan; SPV bukan Admin.
     return (
-        (user.Divisi or "").strip().lower() == "admin"
-        or (user.Status or "").strip().lower() == "admin"
+        str(user.get("User") or "").strip().lower() == "admin"
+        or str(user.get("Tingkat") or "").strip().lower() == "admin"
     )
 
-def date_text(value):
-    if isinstance(value, date):
-        return value.isoformat()
 
-    return str(value) if value is not None else None
-
-
-
-
-
-def get_period(message: str):
-    """Periode eksplisit tidak dipotong; default ringan 30 hari bila tidak disebut."""
-    today = date.today()
-    text = message.lower().strip()
-
-    if "hari ini" in text:
-        return today, today
-    if "kemarin" in text:
-        yesterday = today - timedelta(days=1)
-        return yesterday, yesterday
-    if "bulan ini" in text:
-        return today.replace(day=1), today
-    if "bulan lalu" in text:
-        first_this_month = today.replace(day=1)
-        last_month = first_this_month - timedelta(days=1)
-        return last_month.replace(day=1), last_month
-    if "minggu ini" in text:
-        start = today - timedelta(days=today.weekday())
-        return start, today
-    if "minggu lalu" in text:
-        end = today - timedelta(days=today.weekday() + 1)
-        start = end - timedelta(days=6)
-        return start, end
-
-    # Periode eksplisit diproses penuh tanpa batas 180 hari.
-    period_match = re.search(r"\b(\d+)\s*(tahun|thn|th|bulan|minggu|hari)\b", text)
-    if period_match:
-        amount = int(period_match.group(1))
-        unit = period_match.group(2)
-        if unit in ("tahun", "thn", "th"):
-            requested_days = amount * 365
-        elif unit == "bulan":
-            requested_days = amount * 30
-        elif unit == "minggu":
-            requested_days = amount * 7
-        else:
-            requested_days = amount
-        return today - timedelta(days=requested_days), today
-
-    # Default efisien; rentang eksplisit tetap tidak dibatasi secara sepihak.
-    return today - timedelta(days=29), today
-
-
-def is_admin_user(user: Member):
-    division = (user.Divisi or "").strip().lower()
-    status = (user.Status or "").strip().lower()
-
-    return division == "admin" or status == "spv"
-
-
-# ==========================================================
-# DATABASE ANALYTICS
-# ==========================================================
-
-
-def build_database_context(
-    session,
-    session_login,
-    user: Member,
-    question: str,
-    date_from: date | None = None,
-    date_to: date | None = None,
+@router.post("/context/preview")
+def preview_context(
+    request: ContextPreviewRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
 ):
-    today = date.today()
+    """Endpoint pemeriksaan: tampilkan data DB yang akan diberikan kepada AI tanpa memanggil model."""
+    _require_farm_ai_level(current_user)
+    from app.services.farm.farm_query_engine import build_question_context
 
-    if date_from or date_to:
-        start_date = date_from or date.min
-        end_date = date_to or today
-        if start_date > end_date:
-            raise HTTPException(status_code=422, detail="Tanggal mulai tidak boleh melewati tanggal akhir.")
-    else:
-        start_date, end_date = get_period(question)
-
-    is_admin = is_admin_user(user)
-    division = (user.Divisi or "").strip()
-
-    def number(value):
-        return safe_float(value if value is not None else 0)
-
-    def month_label(year, month):
-        if year is None or month is None:
-            return "Tidak diketahui"
-        return f"{int(year):04d}-{int(month):02d}"
-
-    context = {
-        "tanggal_analisis": today.isoformat(),
-
-        "periode": {
-            "mulai": date_text(start_date),
-            "sampai": date_text(end_date)
-        },
-
-        "hak_akses": {
-            "admin": is_admin,
-            "divisi": division,
-            "cakupan": (
-                "seluruh data"
-                if is_admin
-                else f"Data divisi {division} dan data pengguna yang diizinkan"
-            )
-        },
-
-        "metode_pengolahan": (
-            "Seluruh transaksi yang sesuai periode dan hak akses "
-            "dihitung melalui agregasi database. Angka total bukan "
-            "hasil penjumlahan sampel transaksi."
-        ),
-
-        "data": {}
-    }
-
-    # ======================================================
-    # 1. STOK SEKARANG
-    # ======================================================
-
-    stock_rows = session.exec(
-        sqlmodel_select(Jnsstock)
-        .where(Jnsstock.Aktif == True)
-        .order_by(Jnsstock.Jenis)
-    ).all()
-
-    context["data"]["stok"] = [
-        {
-            "jenis": row.Jenis,
-            "jumlah": number(row.Jmlh),
-            "unit": row.Unit,
-            "unit_alternatif": row.Unit1
+    try:
+        return {
+            "success": True,
+            "context": build_question_context(
+                session=session,
+                question=request.question,
+                days=request.days,
+                start_date=request.date_from,
+                end_date=request.date_to,
+            ),
         }
-        for row in stock_rows
-    ]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        import logging
 
-    # ======================================================
-    # 2. ORDER STOCK
-    # ======================================================
-
-    stock_query = db_select(
-        func.substring(Orderstock.Tgl, 1, 7),
-        Orderstock.Jenis,
-        Orderstock.Divisi,
-        func.count(),
-        func.sum(Orderstock.Jmlh),
-        func.sum(Orderstock.JmlhInp),
-        func.sum(Orderstock.JmlhPengiriman),
-        func.sum(
-            case(
-                (Orderstock.Checked == 1, 1),
-                else_=0
-            )
-        )
-    )
-
-    if not is_admin:
-        stock_query = stock_query.where(
-            Orderstock.Divisi == division
-        )
-
-    if start_date and end_date:
-        stock_query = stock_query.where(
-            Orderstock.Tgl >= start_date.isoformat(),
-            Orderstock.Tgl <= end_date.isoformat()
-        )
-
-    stock_query = stock_query.group_by(
-        func.substring(Orderstock.Tgl, 1, 7),
-        Orderstock.Jenis,
-        Orderstock.Divisi
-    ).order_by(
-        func.substring(Orderstock.Tgl, 1, 7),
-        Orderstock.Jenis
-    )
-
-    stock_results = session.execute(stock_query).all()
-
-    context["data"]["order_stock"] = [
-        {
-            "bulan": row[0],
-            "jenis": row[1],
-            "divisi": row[2],
-            "jumlah_transaksi": int(row[3] or 0),
-            "total_order": number(row[4]),
-            "total_input": number(row[5]),
-            "total_pengiriman": number(row[6]),
-            "jumlah_checked": int(row[7] or 0)
-        }
-        for row in stock_results
-    ]
-
-    # ======================================================
-    # 3. HEADER PEMBELIAN
-    # ======================================================
-
-    order_query = db_select(
-        func.year(Bborder.Tgl),
-        func.month(Bborder.Tgl),
-        Bborder.Category,
-        Bborder.Checked,
-        func.count(),
-        func.sum(Bborder.Total),
-        func.sum(Bborder.PengambilanUang),
-        func.sum(Bborder.PenambahanUang)
-    )
-
-    if start_date and end_date:
-        order_query = order_query.where(
-            Bborder.Tgl >= start_date,
-            Bborder.Tgl <= end_date
-        )
-
-    if not is_admin:
-        order_query = order_query.where(
-            Bborder.Inputer == user.ID
-        )
-
-    order_query = order_query.group_by(
-        func.year(Bborder.Tgl),
-        func.month(Bborder.Tgl),
-        Bborder.Category,
-        Bborder.Checked
-    ).order_by(
-        func.year(Bborder.Tgl),
-        func.month(Bborder.Tgl)
-    )
-
-    order_results = session.execute(order_query).all()
-
-    context["data"]["header_pembelian"] = [
-        {
-            "bulan": month_label(row[0], row[1]),
-            "kategori": row[2],
-            "checked": row[3],
-            "jumlah_order": int(row[4] or 0),
-            "total_tercatat": number(row[5]),
-            "total_pengambilan_uang": number(row[6]),
-            "total_penambahan_uang": number(row[7])
-        }
-        for row in order_results
-    ]
-
-    # ======================================================
-    # 4. DETAIL PEMBELIAN
-    #    JOIN BBOrder.IDOrder = Belanja.ID
-    # ======================================================
-
-    purchase_query = db_select(
-        func.year(Bborder.Tgl),
-        func.month(Bborder.Tgl),
-        Belanja.Jenis,
-        Belanja.Divisi,
-        func.count(),
-        func.sum(Belanja.JmlhOrder),
-        func.sum(Belanja.JmlhPenerima),
-        func.sum(Belanja.Jmlh),
-        func.sum(
-            Belanja.Jmlh * Belanja.Price
-        ),
-        func.avg(Belanja.Price)
-    ).select_from(
-        Bborder
-    ).join(
-        Belanja,
-        Belanja.ID == Bborder.IDOrder
-    )
-
-    if start_date and end_date:
-        purchase_query = purchase_query.where(
-            Bborder.Tgl >= start_date,
-            Bborder.Tgl <= end_date
-        )
-
-    if not is_admin:
-        purchase_query = purchase_query.where(
-            Bborder.Inputer == user.ID,
-            Belanja.Divisi == division
-        )
-
-    purchase_query = purchase_query.group_by(
-        func.year(Bborder.Tgl),
-        func.month(Bborder.Tgl),
-        Belanja.Jenis,
-        Belanja.Divisi
-    ).order_by(
-        func.year(Bborder.Tgl),
-        func.month(Bborder.Tgl),
-        Belanja.Jenis
-    )
-
-    purchase_results = session.execute(purchase_query).all()
-
-    # Audit per transaksi: agregasi detail lebih dulu agar header tidak terduplikasi.
-    detail_per_order = (
-        db_select(
-            Belanja.ID.label("order_id"),
-            func.count().label("jumlah_baris"),
-            func.sum(Belanja.Jmlh * Belanja.Price).label("total_detail"),
-        )
-        .group_by(Belanja.ID)
-        .subquery()
-    )
-    audit_query = db_select(
-        Bborder.IDOrder, Bborder.Tgl, Bborder.Category, Bborder.Total,
-        detail_per_order.c.jumlah_baris, detail_per_order.c.total_detail,
-    ).select_from(Bborder).outerjoin(
-        detail_per_order, detail_per_order.c.order_id == Bborder.IDOrder
-    )
-    if start_date and end_date:
-        audit_query = audit_query.where(Bborder.Tgl >= start_date, Bborder.Tgl <= end_date)
-    if not is_admin:
-        audit_query = audit_query.where(Bborder.Inputer == user.ID)
-    audit_rows = session.execute(audit_query.order_by(Bborder.Tgl.desc())).all()
-    audit_orders = []
-    for row in audit_rows:
-        header_total = number(row[3])
-        if row[4] is None:
-            audit_orders.append({
-                "id_order": int(row[0]), "tanggal": date_text(row[1]),
-                "kategori": row[2], "bborder_total": header_total,
-                "belanja_total_hasil_hitung": None,
-                "selisih_detail_minus_header": None,
-                "jumlah_baris_detail": 0,
-                "status": "TIDAK ADA DETAIL - PERLU VERIFIKASI",
-            })
-            continue
-        detail_total = number(row[5])
-        difference = detail_total - header_total
-        if abs(difference) > 0.01:
-            audit_orders.append({
-                "id_order": int(row[0]), "tanggal": date_text(row[1]),
-                "kategori": row[2], "bborder_total": header_total,
-                "belanja_total_hasil_hitung": detail_total,
-                "selisih_detail_minus_header": difference,
-                "jumlah_baris_detail": int(row[4] or 0),
-                "status": "SELISIH",
-            })
-
-    # OrderStok menyimpan kuantitas, bukan nominal rupiah; tidak disamakan.
-    context["data"]["audit_kejanggalan_pembelian"] = audit_orders
-
-    context["data"]["detail_pembelian"] = [
-        {
-            "bulan": month_label(row[0], row[1]),
-            "jenis": row[2],
-            "divisi": row[3],
-            "jumlah_baris_transaksi": int(row[4] or 0),
-            "total_jumlah_order": number(row[5]),
-            "total_jumlah_penerima": number(row[6]),
-            "total_jumlah": number(row[7]),
-            "total_nilai_pembelian": number(row[8]),
-            "rata_rata_harga": number(row[9])
-        }
-        for row in purchase_results
-    ]
-
-    # ======================================================
-    # 5. HARGA SEKARANG
-    # ======================================================
-
-    price_rows = session.exec(
-        sqlmodel_select(Price).order_by(Price.Jenis)
-    ).all()
-
-    context["data"]["harga_sekarang"] = [
-        {
-            "jenis": row.Jenis,
-            "harga": number(row.Price)
-        }
-        for row in price_rows
-    ]
-
-    # ======================================================
-    # 6. RIWAYAT HARGA
-    # ======================================================
-
-    price_history_query = db_select(
-        Pricedetail.Jenis,
-        func.count(),
-        func.min(Pricedetail.Jmlh),
-        func.max(Pricedetail.Jmlh),
-        func.avg(Pricedetail.Jmlh),
-        func.max(Pricedetail.Tgl)
-    )
-
-    if start_date and end_date:
-        price_history_query = price_history_query.where(
-            Pricedetail.Tgl >= start_date,
-            Pricedetail.Tgl <= end_date
-        )
-
-    price_history_query = price_history_query.group_by(
-        Pricedetail.Jenis
-    ).order_by(
-        Pricedetail.Jenis
-    )
-
-    price_history_results = session.execute(
-        price_history_query
-    ).all()
-
-    context["data"]["riwayat_harga"] = [
-        {
-            "jenis": row[0],
-            "jumlah_perubahan": int(row[1] or 0),
-            "harga_terendah": number(row[2]),
-            "harga_tertinggi": number(row[3]),
-            "rata_rata_harga": number(row[4]),
-            "perubahan_terakhir": date_text(row[5])
-        }
-        for row in price_history_results
-    ]
-
-    # ======================================================
-    # 7. DAILY BILL DAN PINJAMAN
-    # ======================================================
-
-    bill_query = db_select(
-        func.year(dailybill.Bulan),
-        func.month(dailybill.Bulan),
-        dailybill.Ket,
-        dailybill.Lunas,
-        func.count(),
-        func.sum(
-            cast(dailybill.Jmlh, Float)
-        )
-    )
-
-    if start_date and end_date:
-        bill_query = bill_query.where(
-            dailybill.Bulan >= start_date,
-            dailybill.Bulan <= end_date
-        )
-
-    if not is_admin:
-        bill_query = bill_query.where(
-            dailybill.ID == user.ID
-        )
-
-    bill_query = bill_query.group_by(
-        func.year(dailybill.Bulan),
-        func.month(dailybill.Bulan),
-        dailybill.Ket,
-        dailybill.Lunas
-    ).order_by(
-        func.year(dailybill.Bulan),
-        func.month(dailybill.Bulan)
-    )
-
-    bill_results = session_login.execute(bill_query).all()
-
-    context["data"]["daily_bill"] = [
-        {
-            "bulan": month_label(row[0], row[1]),
-            "kategori": row[2],
-            "lunas": row[3],
-            "jumlah_transaksi": int(row[4] or 0),
-            "total_jumlah": number(row[5])
-        }
-        for row in bill_results
-    ]
-
-    # ======================================================
-    # 8. RINGKASAN JUMLAH KELOMPOK
-    # ======================================================
-
-    jumlah_kelompok = {
-        "stok": len(stock_rows),
-        "order_stock": len(stock_results),
-        "header_pembelian": len(order_results),
-        "detail_pembelian": len(purchase_results),
-        "harga_sekarang": len(price_rows),
-        "riwayat_harga": len(price_history_results),
-        "daily_bill": len(bill_results),
-        "audit_kejanggalan_pembelian": len(audit_orders)
-    }
-
-    context["catatan"] = {
-        "data_penjualan": False,
-        "data_laba": False,
-
-        "data_pinjaman": (
-            "Kategori pinjaman dan bon dikenali melalui kolom Ket. "
-            "Status lunas tersedia. Riwayat cicilan terpisah belum tersedia."
-        ),
-
-        "jumlah_kelompok": jumlah_kelompok,
-
-        "keterangan": (
-            "Data transaksi dihitung menggunakan agregasi database "
-            "berdasarkan seluruh baris yang sesuai periode dan hak akses. "
-            "Jumlah kelompok bukan jumlah transaksi mentah."
-        ),
-
-        "catatan_perhitungan": (
-            "Nilai pembelian detail dihitung dari jumlah dikalikan harga. "
-            "Nilai tersebut merupakan nilai detail, bukan otomatis "
-            "total kas yang dibayarkan."
-        )
-    }
-
-    return context
+        logging.getLogger("farm_ai").exception("Farm AI context preview failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Gagal menyusun konteks database Farm: {type(exc).__name__}: {str(exc)[:300]}",
+        ) from exc
 
 
 @router.post("/chat")
-def chat_with_ai(
-    request: AIChatRequest,
-    session: SessionDBKafe,
-    session_login: SessionDBKafeLogin,
-    current_user: Member = Depends(get_current_user),
+def chat(
+    request: ChatRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
 ):
-    start = time.time()
+    import logging
+
+    logger = logging.getLogger("farm_ai.chat")
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    if not user_key:
+        raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
+    pesan = request.message.strip()
+
+    conversation = None
+    riwayat: list[dict[str, Any]] = []
+    if request.conversation_id:
+        conversation = session.exec(
+            select(FarmAIConversation).where(
+                FarmAIConversation.ID == request.conversation_id,
+                FarmAIConversation.UserKey == user_key,
+                FarmAIConversation.IsArchived == False,
+            )
+        ).first()
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
+        rows = session.exec(
+            select(FarmAIMessage)
+            .where(FarmAIMessage.ConversationID == conversation.ID, FarmAIMessage.UserKey == user_key)
+            .order_by(FarmAIMessage.ID.desc())
+            .limit(8)
+        ).all()
+        riwayat = [{"role": r.Role, "content": str(r.Content)[:2000]}
+                   for r in reversed(rows) if r.Role in ("user", "assistant")]
+
+    warning = None
+    if request.warning_id:
+        scans = session.exec(
+            select(FarmAIManualScan)
+            .where(FarmAIManualScan.UserKey == user_key)
+            .order_by(FarmAIManualScan.ScannedAt.desc())
+            .limit(20)
+        ).all()
+        for scan in scans:
+            try:
+                items = json.loads(scan.WarningsJson or "[]")
+            except (TypeError, ValueError):
+                continue
+            warning = next((i for i in items if str(i.get("id")) == request.warning_id), None)
+            if warning:
+                break
+        if not warning:
+            raise HTTPException(status_code=404, detail="Warning tidak ditemukan atau sudah tidak tersedia.")
+    session.commit()  # lepas koneksi DB selama menunggu model
 
     try:
-        print("[AI] Memulai chat")
+        from app.services.farm.agent import jawab
 
-        # --------------------------------------------------
-        # 1. VALIDASI USER
-        # --------------------------------------------------
+        reply, usage, model = jawab(pesan, riwayat, user_key, warning, (request.date_from, request.date_to))
+    except Exception as exc:
+        logger.exception("Farm AI gagal")
+        raise HTTPException(status_code=502, detail=f"Farm AI gagal: {type(exc).__name__}: {str(exc)[:300]}") from exc
 
-        if not current_user or not current_user.Active:
-            raise HTTPException(
-                status_code=403,
-                detail="Akun tidak aktif"
-            )
-
-        # --------------------------------------------------
-        # 2. AMBIL ATAU BUAT CONVERSATION
-        # --------------------------------------------------
-
-        conversation = None
-
-        if request.conversation_id:
-            conversation = session.exec(
-                sqlmodel_select(AIConversation).where(
-                    AIConversation.ID == request.conversation_id,
-                    AIConversation.UserID == current_user.ID
-                )
-            ).first()
-
-            if not conversation:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Percakapan tidak ditemukan"
-                )
-
-        else:
-            conversation = AIConversation(
-                UserID=current_user.ID,
-                Title=request.message[:100],
-            )
-
-            session.add(conversation)
-            session.commit()
-            session.refresh(conversation)
-
-        print(
-            "[AI] Conversation siap:",
-            f"{time.time() - start:.2f}s"
-        )
-
-        # --------------------------------------------------
-        # 3. DATABASE CONTEXT
-        # --------------------------------------------------
-
-        print("[AI] Membuat database context")
-
-        context = build_database_context(
-            session,
-            session_login,
-            current_user,
-            request.message,
-            request.date_from,
-            request.date_to,
-        )
-
-        context_json = json.dumps(
-            context,
-            ensure_ascii=False,
-            default=str
-        )
-
-        print(
-            "[AI CONTEXT] Ukuran JSON:",
-            len(context_json),
-            "karakter"
-        )
-
-        print(
-            "[AI CONTEXT] Jumlah baris:",
-            context.get("catatan", {}).get("jumlah_kelompok", {})
-        )
-
-        print(
-            "[AI] Database context selesai:",
-            f"{time.time() - start:.2f}s"
-        )
-
-        # --------------------------------------------------
-        # 4. RIWAYAT PERCAKAPAN
-        # --------------------------------------------------
-
-        history = session.exec(
-            sqlmodel_select(AIMessage)
-            .where(
-                AIMessage.ConversationID == conversation.ID
-            )
-            .order_by(AIMessage.CreatedAt)
-        ).all()
-
-        # --------------------------------------------------
-        # 5. SYSTEM PROMPT
-        # --------------------------------------------------
-
-        # Prefix instruksi dibuat stabil untuk memaksimalkan prompt caching.
-        system_prompt = """
-Kamu adalah CoffeeDay Intelligence, AI analis operasional dan keuangan.
-Gunakan bahasa Indonesia yang jelas, profesional, teliti, dan tidak kaku.
-Gunakan hanya data yang diberikan dan sesuai hak akses pengguna.
-Hitung ulang angka penting; jangan sekadar mengulang ringkasan.
-Jangan mengarang angka, tanggal, relasi tabel, atau nilai nol.
-Bedakan FAKTA DATABASE, HASIL HITUNG, INDIKASI, dan HIPOTESIS.
-Jika data tidak tersedia atau relasi belum terbukti, katakan secara eksplisit.
-Untuk analisis lintas tabel, cocokkan ID transaksi dan cegah penggandaan baris.
-Untuk anomali, tampilkan ID, tanggal, sumber angka, rumus, selisih,
-tingkat kepastian, dan langkah pemeriksaan. Jangan langsung menuduh fraud.
-Jangan mencampur kuantitas (kg/pcs/unit) dengan nilai uang.
-OrderStok adalah kuantitas; jangan bandingkan dengan rupiah tanpa harga satuan
-yang tersedia dan relasinya tervalidasi.
-
-ATURAN AUDIT BBORDER:
-BBOrder.Total adalah total header tercatat.
-Total detail Belanja dihitung per ID menggunakan SUM(Jmlh * Price).
-Cocokkan Belanja.ID dengan BBOrder.IDOrder dan bandingkan per IDOrder.
-Jika berbeda, WAJIB tampilkan kedua nilai dan selisih (detail - header).
-Jangan menutupi selisih dengan memilih salah satu angka.
-Jika detail tidak ada, nyatakan tidak tersedia, bukan Rp0.
-Jangan menjumlahkan BBOrder.Total dengan nilai detail karena mewakili transaksi sama.
-Jangan menyebutnya pengeluaran kas aktual tanpa bukti pembayaran.
-
-SELF-LEARNING:
-Pengetahuan aktif yang telah disetujui ADMIN adalah aturan bantu,
-bukan fakta yang mengalahkan database. Koreksi belum disetujui bukan aturan.
-Jelaskan konflik sumber data dan jangan mengubah transaksi dari percakapan.
-""".strip()
-
-        # --------------------------------------------------
-        # 6. INISIALISASI MESSAGES + TAMBAHKAN HISTORY
-        # --------------------------------------------------
-
-        # messages harus dibuat sebelum append history/konteks.
-        # System prompt menjadi pesan pertama sesuai format Chat Completions.
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": system_prompt,
-            }
-        ]
-
-        for item in history[-12:]:
-            role = (item.Role or "").strip().lower()
-            content = item.Content or ""
-            if role in ("user", "assistant") and content.strip():
-                messages.append({
-                    "role": role,
-                    "content": content,
-                })
-
-        # --------------------------------------------------
-        # 7. PERTANYAAN TERBARU
-        # --------------------------------------------------
-
-        # Hanya knowledge aktif (yang disetujui ADMIN) dipakai sebagai aturan.
-        approved_knowledge = session.exec(
-            sqlmodel_select(AIKnowledge)
-            .where(AIKnowledge.Status == "active")
-            .order_by(AIKnowledge.UpdatedAt.desc())
-        ).all()
-        dynamic_context = {
-            "hak_akses": context.get("hak_akses", {}),
-            "periode": context.get("periode", {}),
-            "data_database": context.get("data", {}),
-            "catatan": context.get("catatan", {}),
-            "pengetahuan_disetujui": [
-                {"judul": x.Title, "kategori": x.Category, "aturan": x.Content}
-                for x in approved_knowledge[:40]
-            ],
-        }
-        messages.append({
-            "role": "user",
-            "content": (
-                "KONTEKS DATA TERSTRUKTUR:\n"
-                + json.dumps(dynamic_context, ensure_ascii=False, default=str)
-                + "\n\nPERTANYAAN PENGGUNA:\n"
-                + request.message
-            )
-        })
-
-        # --------------------------------------------------
-        # 8. HITUNG ESTIMASI TOKEN
-        # --------------------------------------------------
-
-        try:
-            total_text = "\n".join(message["content"] for message in messages)
-            estimated_tokens = len(total_text) // 4
-            print("[AI CONTEXT] Estimasi token kasar:", estimated_tokens)
-        except Exception as token_error:
-            print("[AI TOKEN ERROR]", repr(token_error))
-            estimated_tokens = None
-
-        # --------------------------------------------------
-        # 9. KIRIM KE OPENAI
-        # --------------------------------------------------
-
-        print("[AI] Mengirim request ke OpenAI")
-        session.commit()
-        session_login.commit()
-
-        reply, usage = ask_openai(messages)
-
-        print("[AI] OpenAI berhasil")
-        print("[AI] Usage:", usage)
-        print("[AI] Panjang jawaban:", len(reply or ""))
-
-        print(
-            "[AI] OpenAI selesai:",
-            f"{time.time() - start:.2f}s"
-        )
-
-        # --------------------------------------------------
-        # 10. SIMPAN PESAN USER
-        # --------------------------------------------------
-
-        user_message = AIMessage(
-            ConversationID=conversation.ID,
-            UserID=current_user.ID,
-            Role="user",
-            Content=request.message
-        )
-
-        session.add(user_message)
-        session.commit()
-        session.refresh(user_message)
-
-        # --------------------------------------------------
-        # 11. SIMPAN JAWABAN AI
-        # --------------------------------------------------
-
-        assistant_message = AIMessage(
-            ConversationID=conversation.ID,
-            UserID=current_user.ID,
-            Role="assistant",
-            Content=reply,
-            Provider="openai",
-            Model=os.getenv(
-                "OPENAI_MODEL",
-                "gpt-6.1-sol"
-            ),
-            PromptTokens=int(
-                (usage or {}).get("prompt_tokens") or 0
-            ),
-            CompletionTokens=int(
-                (usage or {}).get("completion_tokens") or 0
-            ),
-        )
-
-        session.add(assistant_message)
-
-        # --------------------------------------------------
-        # 12. UPDATE CONVERSATION
-        # --------------------------------------------------
-
-        conversation.UpdatedAt = datetime.now()
-
+    if conversation is None:
+        conversation = FarmAIConversation(UserKey=user_key, Title=pesan[:100])
         session.add(conversation)
         session.commit()
-        session.refresh(assistant_message)
-
-        print(
-            "[AI] Chat selesai total:",
-            f"{time.time() - start:.2f}s"
-        )
-
-        # --------------------------------------------------
-        # 13. RESPONSE
-        # --------------------------------------------------
-
-        return {
-            "conversation_id": conversation.ID,
-            "user_message_id": user_message.ID,
-            "assistant_message_id": assistant_message.ID,
-            "reply": reply,
-            "provider": "openai",
-            "model": os.getenv(
-                "OPENAI_MODEL",
-                "gpt-6.1-sol"
-            ),
-            "usage": usage,
-            "estimated_tokens": estimated_tokens
-        }
-
-    except HTTPException:
-        try:
-            session.rollback()
-        except Exception as rollback_error:
-            print("[AI] Rollback Kafe error:", repr(rollback_error))
-
-        try:
-            session_login.rollback()
-        except Exception as rollback_error:
-            print("[AI] Rollback Login error:", repr(rollback_error))
-
-        raise
-
-    except Exception as e:
-        try:
-            session.rollback()
-        except Exception as rollback_error:
-            print("[AI] Rollback Kafe error:", repr(rollback_error))
-
-        try:
-            session_login.rollback()
-        except Exception as rollback_error:
-            print("[AI] Rollback Login error:", repr(rollback_error))
-
-        print("[AI ERROR]", repr(e))
-        traceback.print_exc()
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Gagal memproses AI: {str(e)}"
+        session.refresh(conversation)
+    else:
+        conversation = session.get(FarmAIConversation, request.conversation_id)
+    conversation_id = int(conversation.ID)
+    session.add(FarmAIMessage(ConversationID=conversation_id, UserKey=user_key, Role="user", Content=pesan))
+    jawaban = FarmAIMessage(
+        ConversationID=conversation_id, UserKey=user_key, Role="assistant", Content=reply,
+        Model=model[:100], PromptTokens=usage["prompt_tokens"], CompletionTokens=usage["completion_tokens"],
     )
-@router.get("/conversations")
-def get_ai_conversations(
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user),
-):
-    conversations = session.exec(
-        sqlmodel_select(AIConversation)
-        .where(
-            AIConversation.UserID == current_user.ID
-        )
-        .order_by(
-            AIConversation.UpdatedAt.desc()
-        )
-    ).all()
-
-    return {
-        "total": len(conversations),
-        "conversations": conversations,
-    }
-
-@router.get("/conversations/{conversation_id}/messages")
-def get_conversation_messages(
-    conversation_id: int,
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user),
-):
-    conversation = session.exec(
-        sqlmodel_select(AIConversation).where(
-            AIConversation.ID == conversation_id,
-            AIConversation.UserID == current_user.ID,
-        )
-    ).first()
-
-    if not conversation:
-        raise HTTPException(
-            status_code=404,
-            detail="Percakapan tidak ditemukan."
-        )
-
-    messages = session.exec(
-        sqlmodel_select(AIMessage)
-        .where(
-            AIMessage.ConversationID == conversation_id,
-            AIMessage.UserID == current_user.ID,
-        )
-        .order_by(AIMessage.CreatedAt.asc())
-    ).all()
-
+    session.add(jawaban)
+    conversation.UpdatedAt = datetime.now()
+    session.add(conversation)
+    session.commit()
+    session.refresh(jawaban)
     return {
         "conversation_id": conversation_id,
-        "messages": messages,
+        "message_id": jawaban.ID,
+        "reply": reply,
+        "model": model,
+        "usage": usage,
     }
-@router.post("/feedback")
-def submit_ai_feedback(
-    request: AIFeedbackRequest,
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user)
+
+
+@router.delete("/conversations")
+def delete_all_conversations(
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
 ):
-    message = session.exec(
-        sqlmodel_select(AIMessage).where(
-            AIMessage.ID == request.message_id,
-            AIMessage.UserID == current_user.ID,
-            AIMessage.Role == "assistant"
-        )
-    ).first()
-
-    if not message:
-        raise HTTPException(
-            status_code=404,
-            detail="Jawaban AI tidak ditemukan."
-        )
-
-    existing = session.exec(
-        sqlmodel_select(AIFeedback).where(
-            AIFeedback.MessageID == request.message_id,
-            AIFeedback.UserID == current_user.ID
-        )
-    ).first()
-
-    if existing:
-        existing.Rating = request.rating
-        existing.Correction = request.correction
-        existing.Comment = request.comment
-        existing.Status = "pending"
-        existing.ReviewedBy = None
-        session.add(existing)
-    else:
-        feedback = AIFeedback(
-            MessageID=request.message_id,
-            UserID=current_user.ID,
-            Rating=request.rating,
-            Correction=request.correction,
-            Comment=request.comment,
-            Status="pending"
-        )
-        session.add(feedback)
-
-    session.commit()
-
-    return {
-        "message": "Feedback berhasil disimpan.",
-        "status": "pending"
-    }
-@router.get("/feedback/pending")
-def get_pending_ai_feedback(
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user)
-):
-    if not _is_ai_admin(current_user):
-        raise HTTPException(
-            status_code=403,
-            detail="Hanya ADMIN yang dapat melihat antrean koreksi AI."
-        )
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    if not user_key:
+        raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
 
     rows = session.exec(
-        sqlmodel_select(AIFeedback)
-        .where(AIFeedback.Status == "pending")
-        .order_by(AIFeedback.CreatedAt.asc())
+        select(FarmAIConversation).where(
+            FarmAIConversation.UserKey == user_key,
+            FarmAIConversation.IsArchived == False,
+        )
+    ).all()
+    for row in rows:
+        row.IsArchived = True
+        session.add(row)
+    session.commit()
+    return {
+        "success": True,
+        "deleted": len(rows),
+        "message": "Semua riwayat percakapan berhasil dihapus.",
+    }
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: int,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    if not user_key:
+        raise HTTPException(status_code=401, detail="Identitas pengguna tidak valid.")
+
+    conversation = session.exec(
+        select(FarmAIConversation).where(
+            FarmAIConversation.ID == conversation_id,
+            FarmAIConversation.UserKey == user_key,
+            FarmAIConversation.IsArchived == False,
+        )
+    ).first()
+    if not conversation:
+        raise HTTPException(status_code=404, detail="Percakapan tidak ditemukan.")
+
+    conversation.IsArchived = True
+    session.add(conversation)
+    session.commit()
+    return {
+        "success": True,
+        "conversation_id": conversation_id,
+        "message": "Percakapan berhasil dihapus.",
+    }
+
+
+@router.get("/conversations")
+def conversations(session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    rows = session.exec(
+        select(FarmAIConversation)
+        .where(
+            FarmAIConversation.UserKey == user_key,
+            FarmAIConversation.IsArchived == False,
+        )
+        .order_by(FarmAIConversation.UpdatedAt.desc())
+        .limit(100)
     ).all()
     return {"total": len(rows), "data": rows}
 
 
-@router.patch("/feedback/{feedback_id}/review")
-def review_ai_feedback(
-    feedback_id: int,
-    request: AIReviewRequest,
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user)
+@router.get("/conversations/{conversation_id}/messages")
+def conversation_messages(
+    conversation_id: int,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
 ):
-    # Pemeriksaan role wajib di backend; SPV tidak memiliki hak approval.
-    if not _is_ai_admin(current_user):
-        raise HTTPException(
-            status_code=403,
-            detail="Hanya ADMIN yang dapat menyetujui atau menolak feedback AI."
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    conversation = session.exec(
+        select(FarmAIConversation).where(
+            FarmAIConversation.ID == conversation_id,
+            FarmAIConversation.UserKey == user_key,
         )
-
-    feedback = session.get(AIFeedback, feedback_id)
-
-    if not feedback:
-        raise HTTPException(
-            status_code=404,
-            detail="Feedback tidak ditemukan."
+    ).first()
+    if not conversation:
+        raise HTTPException(404, "Percakapan tidak ditemukan.")
+    rows = session.exec(
+        select(FarmAIMessage)
+        .where(
+            FarmAIMessage.ConversationID == conversation_id,
+            FarmAIMessage.UserKey == user_key,
         )
+        .order_by(FarmAIMessage.CreatedAt.asc())
+    ).all()
+    return {"conversation_id": conversation_id, "data": rows}
 
-    if feedback.Status != "pending":
-        raise HTTPException(
-            status_code=400,
-            detail="Feedback sudah pernah ditinjau."
+
+@router.post("/feedback")
+def feedback(
+    request: FeedbackRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    message = session.exec(
+        select(FarmAIMessage).where(
+            FarmAIMessage.ID == request.message_id,
+            FarmAIMessage.UserKey == user_key,
+            FarmAIMessage.Role == "assistant",
         )
-
-    correction_text = (feedback.Correction or "").strip()
-    if request.status == "approved" and not correction_text:
-        raise HTTPException(
-            status_code=422,
-            detail="Feedback tidak memiliki isi koreksi sehingga tidak dapat diaktifkan sebagai AIKnowledge."
+    ).first()
+    if not message:
+        raise HTTPException(404, "Jawaban AI tidak ditemukan.")
+    existing = session.exec(
+        select(FarmAIFeedback).where(
+            FarmAIFeedback.MessageID == request.message_id,
+            FarmAIFeedback.UserKey == user_key,
         )
-
-    feedback.Status = request.status
-    feedback.ReviewedBy = current_user.ID
-
-    correction_text = (feedback.Correction or "").strip()
-    if request.status == "approved" and correction_text:
-        existing_knowledge = session.exec(
-            sqlmodel_select(AIKnowledge).where(
-                AIKnowledge.SourceFeedbackID == feedback.ID
-            )
+    ).first()
+    if existing:
+        existing.Rating = request.rating
+        existing.IsCorrect = request.is_correct
+        existing.Correction = request.correction
+        existing.Comment = request.comment
+        existing.Status = "auto_processed"
+        existing.ReviewedBy = None
+        session.add(existing)
+    else:
+        feedback_row = FarmAIFeedback(
+            MessageID=request.message_id,
+            UserKey=user_key,
+            Rating=request.rating,
+            IsCorrect=request.is_correct,
+            Correction=request.correction,
+            Comment=request.comment,
+            Status="auto_processed",
+        )
+        session.add(feedback_row)
+    session.flush()
+    # Jawaban salah -> resep query untuk pertanyaan itu dibuang agar dipelajari ulang.
+    if not request.is_correct or request.rating <= 2:
+        asked = session.exec(
+            select(FarmAIMessage.Content).where(
+                FarmAIMessage.ConversationID == message.ConversationID,
+                FarmAIMessage.Role == "user",
+                FarmAIMessage.ID < message.ID,
+            ).order_by(FarmAIMessage.ID.desc()).limit(1)
         ).first()
-        content = (
-            f"Koreksi yang disetujui: {correction_text}\\n"
-            f"Komentar: {(feedback.Comment or '').strip()}"
-        ).strip()
-        if existing_knowledge:
-            existing_knowledge.Content = content
-            existing_knowledge.Status = "active"
-            existing_knowledge.UpdatedAt = datetime.now()
-            session.add(existing_knowledge)
-        else:
-            session.add(AIKnowledge(
-                SourceFeedbackID=feedback.ID,
-                Title=f"Aturan dari koreksi CoffeeDay #{feedback.ID}",
-                Content=content,
-                Category="koreksi_terverifikasi",
-                Status="active",
-                CreatedBy=current_user.ID,
-            ))
+        if asked:
+            from app.services.farm.farm_query_engine import _find_house, _house_directory
 
-    session.add(feedback)
+            house = _find_house(asked, _house_directory(session)[0])
+            rules = " ".join(belajar.load_rules(session, user_key))
+            belajar.forget_recipe(session, belajar.question_key(asked, (house or {}).get("kandang"), rules))
+    if not request.is_correct and request.correction and request.correction.strip():
+        from app.services.farm.mcp_tools import tambah_pelajaran
+
+        tambah_pelajaran(session, user_key, request.correction)
+        session.commit()
+    global_result = {"status": "not_eligible"}
+    if not request.is_correct and request.correction and request.correction.strip():
+        try:
+            with session.begin_nested():
+                global_result = contribute_global_learning(
+                    session,
+                    user_key=user_key,
+                    correction=request.correction,
+                    category="operasional",
+                )
+        except Exception:
+            logger.exception("Global learning gagal; feedback pribadi tetap dipertahankan.")
+            global_result = {"status": "unavailable", "reason": "Tabel global learning belum siap atau database bermasalah."}
     session.commit()
+    return {
+        "message": "Feedback diproses otomatis. Pengetahuan global aktif setelah didukung minimal 2 akun berbeda dan lolos validasi.",
+        "status": "auto_processed",
+        "global_learning": global_result,
+    }
+
+
+@router.get("/feedback/pending")
+def pending_feedback(session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    _require_farm_ai_level(current_user)
+    if not _is_admin(current_user):
+        raise HTTPException(403, "Hanya Admin yang dapat melihat review.")
+    rows = session.exec(
+        select(FarmAIFeedback)
+        .where(FarmAIFeedback.Status == "pending")
+        .order_by(FarmAIFeedback.CreatedAt.desc())
+        .limit(200)
+    ).all()
+    result = []
+    for row in rows:
+        message = session.get(FarmAIMessage, row.MessageID)
+        result.append({"feedback": row, "answer": message.Content if message else None})
+    return {"total": len(result), "data": result}
+
+
+@router.post("/feedback/{feedback_id}/review")
+def review_feedback(
+    feedback_id: int,
+    request: ReviewRequest,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
+):
+    _require_farm_ai_level(current_user)
+    if not _is_admin(current_user):
+        raise HTTPException(403, "Hanya Admin yang dapat menyetujui pengetahuan AI.")
+    row = session.get(FarmAIFeedback, feedback_id)
+    if not row:
+        raise HTTPException(404, "Review tidak ditemukan.")
+    if row.Status != "pending":
+        raise HTTPException(409, "Review sudah diproses.")
+    row.Status = "approved" if request.decision == "approve" else "rejected"
+    row.ReviewedBy = _user_key(current_user)
+    session.add(row)
+    if request.decision == "approve" and row.Correction and row.Correction.strip():
+        source = session.get(FarmAIMessage, row.MessageID)
+        session.add(FarmAIKnowledge(
+            SourceFeedbackID=row.ID,
+            Title=f"Koreksi terverifikasi: {(source.Content[:90] if source else 'Analisis AI')}",
+            Content=row.Correction.strip(),
+            Category=request.category,
+            CreatedBy=_user_key(current_user),
+        ))
+    session.commit()
+    return {"message": "Review diproses.", "status": row.Status}
+
+
+@router.post("/warnings/scan")
+def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    """Pemindaian manual (hanya jalan saat tombol scan dipencet)."""
+    _require_farm_ai_level(current_user)
+    from datetime import date, timedelta
+    from app.api.v1.farm.intelligence_router import analyze_farm_anomalies
+
+    result = analyze_farm_anomalies(session)
+    warnings = [
+        item for item in (result.get("data", []) or [])
+        if isinstance(item, dict) and str(item.get("kandang") or "").strip()
+    ]
+    analysis_meta = result.get("meta", {})
+    period_days = 30
+    period_start = date.today() - timedelta(days=period_days - 1)
+    now = datetime.now()
+    user_key = _user_key(current_user)
+
+    for warning in warnings:
+        warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
+
+    try:
+        notes = load_notes(session, user_key, limit=8)
+    except Exception:
+        session.rollback()
+        notes = []
+    session.commit()  # lepas koneksi DB selama menunggu model AI
+    ai_status = analysis_meta.get("ai_scan_status") or add_ai_explanations(warnings, notes)
+
+    row = FarmAIManualScan(
+        UserKey=user_key,
+        ScannedAt=now,
+        WarningCount=len(warnings),
+        WarningsJson=json.dumps(warnings, ensure_ascii=False, default=str),
+        PeriodStart=period_start.isoformat(),
+        PeriodEnd=date.today().isoformat(),
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+
+    house_meta = (analysis_meta.get("kategori") or {}).get("analisis_per_kandang") or {}
+    if house_meta.get("status") == "error":
+        status = "data_error"
+        message = "Scan tersimpan, tetapi query analisis per kandang gagal. Periksa detail meta; data tidak dianggap normal atau nol."
+    elif warnings:
+        status = "anomali"
+        message = "Ditemukan kejanggalan yang perlu diperiksa."
+    elif int(house_meta.get("jumlah_kandang_data_pembanding_cukup", 0) or 0) == 0:
+        status = "data_belum_cukup"
+        message = "Belum cukup histori bertanggal untuk membandingkan kematian dan produksi per kandang. Hasil ini tidak berarti semua kandang normal."
+    else:
+        status = "normal"
+        message = "Tidak ditemukan anomali pada kandang yang memiliki data pembanding cukup. Periksa kandang berstatus data belum cukup secara terpisah."
 
     return {
-        "message": "Feedback berhasil ditinjau.",
-        "status": feedback.Status
+        "success": True,
+        "status": status,
+        "scan_id": row.ID,
+        "data": warnings,
+        "meta": {
+            **analysis_meta,
+            "total_anomali": len(warnings),
+            "message": message,
+            "penjelasan_ai": ai_status,
+            "periode_mulai": period_start.isoformat(),
+            "periode_sampai": date.today().isoformat(),
+        },
     }
-@router.get("/knowledge")
-def get_ai_knowledge(
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user)
-):
-    if not _is_ai_admin(current_user):
-        raise HTTPException(status_code=403, detail="Akses ditolak")
+
+
+@router.get("/warnings/latest")
+def latest_warnings(session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    """Ambil warning dari scan TERBARU akun ini saja; jangan gabungkan scan lama."""
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+
+    latest_scan = session.exec(
+        select(FarmAIManualScan)
+        .where(FarmAIManualScan.UserKey == user_key)
+        .order_by(FarmAIManualScan.ScannedAt.desc())
+        .limit(1)
+    ).first()
+
+    if latest_scan is None:
+        return {
+            "data": [],
+            "meta": {
+                "total_anomali": 0,
+                "message": "Belum ada hasil scan.",
+            },
+        }
+
+    try:
+        items = json.loads(latest_scan.WarningsJson or "[]")
+    except (TypeError, ValueError):
+        items = []
+
+    ack_rows = session.exec(
+        select(FarmAIWarningAck).where(FarmAIWarningAck.UserKey == user_key)
+    ).all()
+    acknowledged = {str(item.WarningID) for item in ack_rows}
+
+    data = [
+        item for item in items
+        if isinstance(item, dict)
+        and str(item.get("kandang") or "").strip()
+        and str(item.get("id") or "") not in acknowledged
+    ]
+
+    return {
+        "data": data,
+        "meta": {
+            "scan_id": latest_scan.ID,
+            "scanned_at": latest_scan.ScannedAt.isoformat(),
+            "total_anomali": len(data),
+            "message": (
+                "Tidak ditemukan kandang yang janggal pada scan terbaru."
+                if not data
+                else f"Ditemukan {len(data)} temuan pada kandang yang perlu diperiksa."
+            ),
+        },
+    }
+
+
+@router.get("/warnings/history")
+def warning_history(session: SessionDB1, current_user=Depends(get_current_user_farm)):
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
 
     rows = session.exec(
-        sqlmodel_select(AIKnowledge)
-        .order_by(AIKnowledge.CreatedAt.desc())
+        select(FarmAIManualScan)
+        .where(FarmAIManualScan.UserKey == user_key)
+        .order_by(FarmAIManualScan.ScannedAt.desc())
+        .limit(100)
     ).all()
+    data = []
+    for row in rows:
+        try:
+            warnings = json.loads(row.WarningsJson or "[]")
+        except (TypeError, ValueError):
+            warnings = []
+        data.append({
+            "scan_id": row.ID,
+            "scanned_at": row.ScannedAt.isoformat(),
+            "period_start": row.PeriodStart,
+            "period_end": row.PeriodEnd,
+            "warning_count": row.WarningCount,
+            "warnings": warnings,
+        })
+    return {"total": len(data), "data": data}
 
-    return {
-        "total": len(rows),
-        "data": rows
-    }
-@router.patch("/knowledge/{knowledge_id}")
-def update_ai_knowledge(
-    knowledge_id: int,
-    request: AIKnowledgeUpdateRequest,
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user)
+
+@router.post("/warnings/{warning_id}/acknowledge")
+def acknowledge_warning(
+    warning_id: str,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
 ):
-    if not _is_ai_admin(current_user):
-        raise HTTPException(status_code=403, detail="Akses ditolak")
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
 
-    knowledge = session.get(AIKnowledge, knowledge_id)
+    rows = session.exec(
+        select(FarmAIManualScan)
+        .where(FarmAIManualScan.UserKey == user_key)
+        .order_by(FarmAIManualScan.ScannedAt.desc())
+        .limit(100)
+    ).all()
+    found = False
+    for scan in rows:
+        try:
+            items = json.loads(scan.WarningsJson or "[]")
+        except (TypeError, ValueError):
+            items = []
+        if any(str(x.get("id")) == warning_id for x in items):
+            found = True
+            break
+    if not found:
+        raise HTTPException(404, "Warning tidak ditemukan.")
+    existing = session.exec(
+        select(FarmAIWarningAck).where(
+            FarmAIWarningAck.WarningID == warning_id,
+            FarmAIWarningAck.UserKey == user_key,
+        )
+    ).first()
+    if not existing:
+        session.add(FarmAIWarningAck(WarningID=warning_id, UserKey=user_key))
+        session.commit()
+    return {"success": True, "message": "Warning disembunyikan untuk akun ini."}
 
-    if not knowledge:
-        raise HTTPException(status_code=404, detail="Knowledge tidak ditemukan")
 
-    if request.title is not None:
-        title = request.title.strip()
-        if not title:
-            raise HTTPException(status_code=422, detail="Judul tidak boleh kosong")
-        knowledge.Title = title
-
-    if request.content is not None:
-        content = request.content.strip()
-        if not content:
-            raise HTTPException(status_code=422, detail="Isi tidak boleh kosong")
-        knowledge.Content = content
-
-    if request.category is not None:
-        knowledge.Category = request.category.strip() or None
-
-    if request.status is not None:
-        knowledge.Status = request.status
-
-    knowledge.UpdatedAt = datetime.now()
-
-    session.add(knowledge)
-    session.commit()
-    session.refresh(knowledge)
-
-    return {
-        "message": "Knowledge berhasil diperbarui",
-        "data": knowledge
-    }
-@router.delete("/knowledge/{knowledge_id}")
-def delete_ai_knowledge(
-    knowledge_id: int,
-    session: SessionDBKafe,
-    current_user: Member = Depends(get_current_user)
+@router.get("/learning/verify")
+def verify_learning(
+    question: str,
+    session: SessionDB1,
+    current_user=Depends(get_current_user_farm),
 ):
-    if not _is_ai_admin(current_user):
-        raise HTTPException(status_code=403, detail="Akses ditolak")
+    """Periksa apakah koreksi akun ini benar-benar ditemukan kembali untuk pertanyaan baru."""
+    _require_farm_ai_level(current_user)
+    user_key = _user_key(current_user)
+    if not question.strip():
+        raise HTTPException(422, "Pertanyaan uji tidak boleh kosong.")
 
-    knowledge = session.get(AIKnowledge, knowledge_id)
+    private_rows = pelajaran(session, user_key)
+    selected = _pelajaran_relevan(question, private_rows, limit=8)
+    selected_ids = []
+    for item in selected:
+        match = re.search(r"\[Pelajaran pribadi #(\d+)\]", item)
+        if match:
+            selected_ids.append(int(match.group(1)))
 
-    if not knowledge:
-        raise HTTPException(status_code=404, detail="Knowledge tidak ditemukan")
+    try:
+        global_items = global_knowledge_for_question(session, question, limit=5)
+    except Exception:
+        logger.exception("Gagal membaca global learning pada endpoint verifikasi.")
+        global_items = []
 
-    session.delete(knowledge)
-    session.commit()
+    try:
+        analytical_items = load_plan(session, user_key, question)
+    except Exception:
+        logger.exception("Gagal membaca analytical memory pada endpoint verifikasi.")
+        analytical_items = []
 
     return {
-        "message": "Knowledge berhasil dihapus"
+        "question": question,
+        "private_learning": {
+            "stored_count": len(private_rows),
+            "retrieved_count": len(selected_ids),
+            "retrieved_ids": selected_ids,
+            "retrieved": selected,
+        },
+        "global_learning": {
+            "retrieved_count": len(global_items),
+            "retrieved": global_items,
+        },
+        "analytical_memory": {
+            "retrieved_count": len(analytical_items),
+            "retrieved": analytical_items,
+        },
+        "note": "Endpoint ini menguji retrieval konteks, bukan menjamin model selalu mengikuti koreksi. Uji jawaban chat setelah retrieval.",
     }
