@@ -20,13 +20,18 @@ mysql_url_kafe_login = f"mysql+pymysql://{mysql_user}:{mysql_password}@{mysql_ho
 # engine_db_kafe_login = create_engine(mysql_url_kafe_login, echo=True, pool_pre_ping=True, pool_recycle=3600,max_overflow=1000)
 
 
-def _buat_engine(url: str):
+def _buat_engine(url: str, ukuran: int, cadangan: int):
     return create_engine(
         url,
         echo=os.getenv("SQL_ECHO", "false").lower() == "true",
         pool_pre_ping=True,   # cek koneksi sebelum dipakai
         pool_recycle=int(os.getenv("DB_POOL_RECYCLE", "280")),  # buang koneksi tua sebelum diputus server
         pool_use_lifo=True,
+        # Batasi koneksi agar tidak melewati max_user_connections (error 1203).
+        # Total maksimum per proses = jumlah (ukuran + cadangan) ketiga engine.
+        pool_size=ukuran,
+        max_overflow=cadangan,
+        pool_timeout=30,  # antre menunggu koneksi kosong, bukan membuka yang baru
         connect_args={
             "connect_timeout": 10,
             "read_timeout": 120,
@@ -37,9 +42,13 @@ def _buat_engine(url: str):
     )
 
 
-engine_db = _buat_engine(mysql_url)
-engine_db_kafe = _buat_engine(mysql_url_kafe)
-engine_db_kafe_login = _buat_engine(mysql_url_kafe_login)
+def _angka(nama: str, bawaan: int) -> int:
+    return int(os.getenv(nama, str(bawaan)))
+
+
+engine_db = _buat_engine(mysql_url, _angka("DB_POOL_FARM", 3), _angka("DB_OVERFLOW_FARM", 2))
+engine_db_kafe = _buat_engine(mysql_url_kafe, _angka("DB_POOL_KAFE", 2), _angka("DB_OVERFLOW_KAFE", 2))
+engine_db_kafe_login = _buat_engine(mysql_url_kafe_login, _angka("DB_POOL_LOGIN", 1), _angka("DB_OVERFLOW_LOGIN", 2))
 def get_session():
     session = Session(engine_db)
     try:

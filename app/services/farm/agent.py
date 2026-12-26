@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as BatasHabis
 from datetime import date
 
 import requests
@@ -23,7 +27,19 @@ from app.services.farm.tool_validation import validate_arguments
 logger = logging.getLogger("farm_ai.agent")
 MAKS_PUTARAN = 6
 MAKS_HASIL = 14000
-MAKS_TOOL_CALLS = 8
+MAKS_TOOL_CALLS = int(os.getenv("FARM_MAX_TOOL_CALLS", "16"))
+# Waktu yang selalu disisakan untuk menyusun jawaban akhir.
+CADANGAN_DETIK = float(os.getenv("FARM_FINAL_RESERVE", "30"))
+# Tiap tool paralel memakai satu koneksi database: jangan dinaikkan sembarangan.
+PARALEL_TOOL = int(os.getenv("FARM_TOOL_PARALLEL", "3"))
+_TOOL_TULIS = {"simpan_pelajaran", "hapus_pelajaran", "ajari_sumber_pakan"}
+_HTTP = threading.local()
+# Batas keras: request dijawab paling lambat segini, apa pun yang sedang lambat.
+BATAS_KERAS = float(os.getenv("FARM_HARD_TIMEOUT", "100"))
+_PEKERJA = ThreadPoolExecutor(max_workers=int(os.getenv("FARM_CHAT_WORKERS", "4")),
+                              thread_name_prefix="farm-chat")
+# Hasil tool milik request berjalan, dipakai bila batas keras terlewati.
+_TERKUMPUL: contextvars.ContextVar[list | None] = contextvars.ContextVar("farm_hasil", default=None)
 # Cadangan bila model lupa memanggil simpan_pelajaran.
 _KOREKSI = re.compile(
     r"\b(salah|keliru|(?:se)?harusnya|maksud(?:ku| saya| aku)|bukan (?:itu|begitu|gitu)|ingat|lain kali|"
@@ -148,6 +164,46 @@ def _jalankan(nama: str, argumen: str) -> str:
     return teks
 
 
+def _jalankan_banyak(daftar: list[tuple]) -> dict[tuple, str]:
+    """Jalankan tool baca secara paralel; tool yang menulis tetap berurutan."""
+    for nama, argumen in daftar:
+        logger.info("[FARM AGENT] tool=%s args=%s", nama, argumen)
+    if len(daftar) < 2 or any(nama in _TOOL_TULIS for nama, _ in daftar):
+        return {k: _jalankan(*k) for k in daftar}
+    with ThreadPoolExecutor(max_workers=PARALEL_TOOL) as pool:
+        # copy_context: USER_KEY dan batas waktu ikut terbawa ke thread
+        tugas = {k: pool.submit(contextvars.copy_context().run, _jalankan, *k) for k in daftar}
+        return {k: t.result() for k, t in tugas.items()}
+
+
+def _jawaban_darurat(tool_results: list[dict]) -> str:
+    """Angka langsung dari hasil tool bila model tidak menjawab."""
+    baris: list[str] = []
+
+    def telusuri(nilai, label: str = "") -> None:
+        if len(baris) >= 40:
+            return
+        if isinstance(nilai, dict):
+            for k, v in nilai.items():
+                if not str(k).startswith("_"):
+                    telusuri(v, f"{label} {str(k).replace('_', ' ')}".strip())
+        elif isinstance(nilai, list):
+            for i, v in enumerate(nilai, 1):
+                telusuri(v, f"{label} {i}".strip())
+        elif nilai not in (None, ""):
+            baris.append(f"- {label}: {nilai}")
+
+    for item in tool_results:
+        try:
+            telusuri(json.loads(item["result"]))
+        except (TypeError, ValueError):
+            continue
+    if not baris:
+        return "Model AI tidak merespons dan data belum terbaca. Coba lagi sebentar."
+    return ("Model AI sedang lambat. Berikut data langsung dari database, belum dianalisis "
+            "(bisa terpotong):\n\n" + "\n".join(baris))
+
+
 # Diisi setelah provider menolak tools di /chat/completions, agar tidak dicoba ulang tiap kali.
 _MODE: dict[str, str] = {}
 
@@ -155,7 +211,23 @@ _MODE: dict[str, str] = {}
 def _post(jalur: str, payload: dict) -> requests.Response:
     url = os.getenv("FARM_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/") + jalur
     headers = {"Authorization": f"Bearer {os.getenv('FARM_OPENAI_API_KEY')}", "Content-Type": "application/json"}
-    return requests.post(url, headers=headers, json=payload, timeout=(10, max(5, min(60, sisa_waktu()))))
+    if not hasattr(_HTTP, "sesi"):
+        _HTTP.sesi = requests.Session()  # koneksi HTTPS dipakai ulang agar lebih cepat
+
+    def kirim() -> requests.Response:
+        return _HTTP.sesi.post(url, headers=headers, json=payload,
+                               timeout=(10, max(10, min(60, sisa_waktu()))))
+
+    r = kirim()
+    # Limit sesaat / gangguan server: tunggu sebentar lalu coba sekali lagi.
+    if r.status_code in (429, 500, 502, 503) and "insufficient_quota" not in r.text and sisa_waktu() > 8:
+        try:
+            jeda = float(r.headers.get("retry-after", 2))
+        except ValueError:
+            jeda = 2
+        time.sleep(min(max(jeda, 1), 5))
+        r = kirim()
+    return r
 
 
 def _cek(r: requests.Response) -> dict:
@@ -240,15 +312,30 @@ def _tanpa_html(teks: str) -> str:
 def jawab(pesan: str, riwayat: list[dict], user_key: str, warning: dict | None = None,
           rentang: tuple = (None, None)) -> tuple[str, dict, str]:
     token = USER_KEY.set(user_key)
+    hasil: list[dict] = []
+    token_hasil = _TERKUMPUL.set(hasil)
     try:
-        return _jawab_dengan_konteks(pesan, riwayat, user_key, warning, rentang)
+        tugas = _PEKERJA.submit(contextvars.copy_context().run, _jawab_dengan_konteks,
+                                pesan, riwayat, user_key, warning, rentang)
+        try:
+            return tugas.result(timeout=BATAS_KERAS)
+        except BatasHabis:
+            tugas.cancel()  # batal bila masih antre
+            logger.error("Farm AI melewati batas keras %s detik (tool selesai: %s)",
+                         BATAS_KERAS, [x["name"] for x in hasil])
+            teks = (_jawaban_darurat(list(hasil)) if hasil else
+                    "Server sedang lambat dan data belum sempat terbaca. Coba lagi sebentar.")
+            usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+            return teks, usage, "cadangan-tanpa-ai"
     finally:
+        _TERKUMPUL.reset(token_hasil)
         USER_KEY.reset(token)
 
 
 def _jawab_dengan_konteks(pesan: str, riwayat: list[dict], user_key: str,
                           warning: dict | None, rentang: tuple) -> tuple[str, dict, str]:
-    atur_batas_waktu(float(os.getenv("FARM_TOTAL_TIMEOUT", "90")))
+    total = float(os.getenv("FARM_TOTAL_TIMEOUT", "90"))
+    atur_batas_waktu(max(15.0, total - CADANGAN_DETIK))
     with Session(engine_db) as s:
         ajaran = _pelajaran_relevan(pesan, pelajaran(s, user_key), limit=6)
         ajaran += [f"[Aturan pribadi] {item[:500]}"
@@ -300,85 +387,111 @@ def _jawab_dengan_konteks(pesan: str, riwayat: list[dict], user_key: str,
     model = resolve_farm_model("smart")
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
 
-    total_tool_calls = 0
-    tool_results: list[dict] = []
+    tool_results = _TERKUMPUL.get()
+    if tool_results is None:
+        tool_results = []
     successful_plan: list[dict] = []
-    for putaran in range(MAKS_PUTARAN):
-        # Jangan memaksa model menjawab tanpa data hanya karena putaran hampir habis.
-        # Batas jumlah tool mencegah loop, lalu satu finalisasi dilakukan setelah hasil tersedia.
-        payload = {"model": model, "messages": messages, "tools": tools,
-                   "tool_choice": "auto",
-                   "max_completion_tokens": int(os.getenv("FARM_OPENAI_MAX_COMPLETION_TOKENS", "1200"))}
-        if os.getenv("FARM_OPENAI_REASONING_EFFORT", "").strip():
-            payload["reasoning_effort"] = os.getenv("FARM_OPENAI_REASONING_EFFORT").strip()
+    cache: dict[tuple, str] = {}
+    total_tool_calls = 0
+
+    def minta(tool_choice: str) -> dict:
+        payload = {"model": model, "messages": messages, "tools": tools, "tool_choice": tool_choice,
+                   "max_completion_tokens": int(os.getenv("FARM_OPENAI_MAX_COMPLETION_TOKENS", "2000"))}
+        effort = os.getenv("FARM_OPENAI_REASONING_EFFORT", "low").strip()
+        if effort:
+            payload["reasoning_effort"] = effort
         data = _panggil(payload)
-        usage_data = data.get("usage") or {}
-        details = usage_data.get("prompt_tokens_details") or usage_data.get("input_tokens_details") or {}
-        usage["prompt_tokens"] += int(usage_data.get("prompt_tokens") or usage_data.get("input_tokens") or 0)
-        usage["completion_tokens"] += int(usage_data.get("completion_tokens") or usage_data.get("output_tokens") or 0)
-        usage["cached_tokens"] += int(usage_data.get("cached_tokens") or details.get("cached_tokens") or 0)
+        pakai = data.get("usage") or {}
+        details = pakai.get("prompt_tokens_details") or pakai.get("input_tokens_details") or {}
+        usage["prompt_tokens"] += int(pakai.get("prompt_tokens") or pakai.get("input_tokens") or 0)
+        usage["completion_tokens"] += int(pakai.get("completion_tokens") or pakai.get("output_tokens") or 0)
+        usage["cached_tokens"] += int(pakai.get("cached_tokens") or details.get("cached_tokens") or 0)
+        return data
+
+    def selesai(teks: str, data: dict) -> tuple[str, dict, str]:
+        teks = _tanpa_html(teks)
+        assessment = assess_answer(asli, teks, tool_results)
+        if not assessment["ok"]:
+            logger.warning("[FARM ANSWER VERIFICATION] blocked: %s", assessment["issues"])
+            teks = safe_fallback(asli, assessment)
+        elif successful_plan and not assessment["failed_tools"]:
+            try:
+                with Session(engine_db) as memory_session:
+                    save_plan(memory_session, user_key, asli, successful_plan)
+            except Exception:
+                logger.exception("Gagal menyimpan pola analisis; jawaban tetap dikirim.")
+        pastikan_belajar()
+        return teks, usage, str(data.get("model") or model)
+
+    for _ in range(MAKS_PUTARAN):
+        if sisa_waktu() < 5:
+            break
+        try:
+            data = minta("auto")
+        except (requests.RequestException, RuntimeError) as exc:
+            logger.warning("Panggilan model gagal: %s", exc)
+            if tool_results:
+                break  # data sudah ada: langsung susun jawaban
+            if isinstance(exc, requests.Timeout):
+                continue
+            raise
         msg = data["choices"][0]["message"]
         panggilan = msg.get("tool_calls")
         if not panggilan:
             teks = (msg.get("content") or "").strip()
-            if not teks:
-                raise RuntimeError("Model mengembalikan jawaban kosong.")
-            teks = _tanpa_html(teks)
-            assessment = assess_answer(asli, teks, tool_results)
-            if not assessment["ok"]:
-                logger.warning("[FARM ANSWER VERIFICATION] blocked: %s", assessment["issues"])
-                teks = safe_fallback(asli, assessment)
-            else:
-                if successful_plan and not assessment["failed_tools"]:
-                    try:
-                        with Session(engine_db) as memory_session:
-                            save_plan(memory_session, user_key, asli, successful_plan)
-                    except Exception:
-                        logger.exception("Gagal menyimpan pola analisis; jawaban tetap dikirim.")
-            pastikan_belajar()
-            return teks, usage, str(data.get("model") or model)
-        total_tool_calls += len(panggilan)
-        if total_tool_calls > MAKS_TOOL_CALLS:
-            raise RuntimeError("Batas pemanggilan tools tercapai. Persempit kandang atau periode.")
+            if teks:
+                return selesai(teks, data)
+            break
+
+        # Panggilan yang sama persis tidak dijalankan ulang dan tidak memakan jatah.
+        baru: dict[tuple, dict] = {}
+        for p in panggilan:
+            kunci = (p["function"]["name"], p["function"]["arguments"])
+            if kunci not in cache and kunci not in baru and total_tool_calls + len(baru) < MAKS_TOOL_CALLS:
+                baru[kunci] = p
+        total_tool_calls += len(baru)
+        cache.update(_jalankan_banyak(list(baru)))
+
         messages.append({"role": "assistant", "content": msg.get("content"), "tool_calls": panggilan})
         if msg.get("_output"):
             messages[-1]["_output"] = msg["_output"]
+        habis = False
         for p in panggilan:
             nama_tool = p["function"]["name"]
-            logger.info("[FARM AGENT] tool=%s args=%s", nama_tool, p["function"]["arguments"])
-            hasil_tool = _jalankan(nama_tool, p["function"]["arguments"])
-            tool_results.append({"name": nama_tool, "result": hasil_tool})
-            if not hasil_tool.lstrip().startswith("ERROR"):
-                try:
-                    parsed_args = json.loads(p["function"]["arguments"] or "{}")
-                except (TypeError, ValueError):
-                    parsed_args = {}
-                successful_plan.append({"name": nama_tool, "arguments": parsed_args})
-            if nama_tool == "simpan_pelajaran" and not hasil_tool.lstrip().startswith("ERROR"):
-                disimpan = True
+            kunci = (nama_tool, p["function"]["arguments"])
+            if kunci not in cache:
+                habis = True
+                hasil_tool = "Tidak dijalankan: jatah tool habis. Jawab dari data yang sudah ada."
+            else:
+                hasil_tool = cache[kunci]
+                if kunci in baru:
+                    tool_results.append({"name": nama_tool, "result": hasil_tool})
+                    if not hasil_tool.lstrip().startswith("ERROR"):
+                        try:
+                            parsed_args = json.loads(p["function"]["arguments"] or "{}")
+                        except (TypeError, ValueError):
+                            parsed_args = {}
+                        successful_plan.append({"name": nama_tool, "arguments": parsed_args})
+                        if nama_tool == "simpan_pelajaran":
+                            disimpan = True
             messages.append({"role": "tool", "tool_call_id": p["id"], "content": hasil_tool})
-    # Finalisasi satu kali tanpa tools setelah semua hasil tool terkumpul.
-    payload = {"model": model, "messages": messages, "tools": tools, "tool_choice": "none",
-               "max_completion_tokens": int(os.getenv("FARM_OPENAI_MAX_COMPLETION_TOKENS", "1200"))}
-    data = _panggil(payload)
-    usage_data = data.get("usage") or {}
-    details = usage_data.get("prompt_tokens_details") or usage_data.get("input_tokens_details") or {}
-    usage["prompt_tokens"] += int(usage_data.get("prompt_tokens") or usage_data.get("input_tokens") or 0)
-    usage["completion_tokens"] += int(usage_data.get("completion_tokens") or usage_data.get("output_tokens") or 0)
-    usage["cached_tokens"] += int(usage_data.get("cached_tokens") or details.get("cached_tokens") or 0)
-    teks = (data["choices"][0]["message"].get("content") or "").strip()
-    if not teks:
-        raise RuntimeError("Model tidak menyelesaikan jawaban setelah hasil tools tersedia.")
-    teks = _tanpa_html(teks)
-    assessment = assess_answer(asli, teks, tool_results)
-    if not assessment["ok"]:
-        logger.warning("[FARM ANSWER VERIFICATION] blocked after finalization: %s", assessment["issues"])
-        teks = safe_fallback(asli, assessment)
-    elif successful_plan and not assessment["failed_tools"]:
-        try:
-            with Session(engine_db) as memory_session:
-                save_plan(memory_session, user_key, asli, successful_plan)
-        except Exception:
-            logger.exception("Gagal menyimpan pola analisis; jawaban tetap dikirim.")
-    pastikan_belajar()
-    return teks, usage, str(data.get("model") or model)
+        if habis or total_tool_calls >= MAKS_TOOL_CALLS:
+            break
+
+    # Jatah tool/waktu habis: susun jawaban dari data yang sudah terkumpul, jangan melempar error.
+    atur_batas_waktu(CADANGAN_DETIK)
+    messages.append({"role": "system", "content":
+                     "Jawab sekarang memakai hasil tool yang sudah ada. Sebutkan singkat bagian "
+                     "yang belum dapat diperiksa. Jangan mengarang angka."})
+    try:
+        data = minta("none")
+        teks = (data["choices"][0]["message"].get("content") or "").strip()
+        if not teks:
+            raise RuntimeError("Jawaban akhir kosong.")
+    except (requests.RequestException, RuntimeError) as exc:
+        if not tool_results:
+            raise RuntimeError("Model AI tidak merespons. Coba lagi sebentar.") from exc
+        logger.error("Finalisasi gagal, kirim angka langsung: %s", exc)
+        pastikan_belajar()
+        return _jawaban_darurat(tool_results), usage, "cadangan-tanpa-ai"
+    return selesai(teks, data)
