@@ -47,9 +47,10 @@ def _empty_payload(text: str) -> bool:
         return False
     if value in ([], None, ""):
         return True
-    if _contains_source_error(value):
-        return True
     if isinstance(value, dict):
+        status = str(value.get("status", "")).lower()
+        if status in {"error", "failed", "gagal"}:
+            return True
         for key in ("rows", "data", "items", "records"):
             if key in value and value[key] in ([], None, ""):
                 return True
@@ -64,7 +65,7 @@ def _empty_payload(text: str) -> bool:
 
 
 def assess_answer(question: str, answer: str, tool_results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Validasi deterministik; tidak mencoba menebak angka yang benar."""
+    """Validasi deterministik; hasil parsial tetap dapat dipakai secara transparan."""
     data_tools = [x for x in tool_results
                   if x.get("name") not in {"simpan_pelajaran", "hapus_pelajaran", "ajari_sumber_pakan"}]
     successful = [x for x in data_tools
@@ -74,17 +75,32 @@ def assess_answer(question: str, answer: str, tool_results: list[dict[str, Any]]
               if _tool_error(str(x.get("result", ""))) or _empty_payload(str(x.get("result", "")))]
     numeric_claims = _NUMBER.findall(answer or "")
     issues: list[str] = []
+
+    partial_source_error = False
+    for item in successful:
+        try:
+            parsed = json.loads(str(item.get("result", "")))
+        except (TypeError, ValueError):
+            continue
+        if _contains_source_error(parsed):
+            partial_source_error = True
+            break
+
     if (_DATA_INTENT.search(question or "")
             and not _FOLLOWUP_TRANSFORM.search(question or "")
             and not successful):
         if numeric_claims:
             issues.append("Jawaban memuat angka tetapi tidak ada hasil tools yang berhasil.")
         issues.append("Pertanyaan membutuhkan data Farm tetapi tidak ada sumber data terverifikasi.")
-    if failed and numeric_claims:
-        issues.append("Jawaban memuat angka ketika setidaknya satu sumber data gagal/kosong.")
-    if failed and not re.search(r"(tidak tersedia|gagal dibaca|belum dapat|tidak berhasil|data kosong|tidak bisa diverifikasi)", answer or "", re.I):
-        issues.append("Ada sumber data gagal tetapi jawaban tidak mengungkapkan keterbatasannya.")
-    if re.search(r"</?(?:html|table|script|div)\\b", answer or "", re.I):
+
+    # Kegagalan satu sumber tidak membatalkan hasil tool lain yang valid.
+    # Jawaban parsial diperbolehkan, tetapi wajib menyebut keterbatasan datanya.
+    if (failed or partial_source_error) and successful and not re.search(
+        r"(tidak tersedia|gagal dibaca|belum dapat|tidak berhasil|data kosong|tidak bisa diverifikasi|parsial|sebagian data)",
+        answer or "", re.I,
+    ):
+        issues.append("Ada sumber data yang gagal/kosong; jawaban harus menjelaskan keterbatasan tersebut.")
+    if re.search(r"</?(?:html|table|script|div)\b", answer or "", re.I):
         issues.append("Jawaban mengandung HTML yang tidak boleh dikirim ke aplikasi.")
     if (answer or "").strip().startswith("{") and (answer or "").strip().endswith("}"):
         try:
@@ -93,7 +109,8 @@ def assess_answer(question: str, answer: str, tool_results: list[dict[str, Any]]
         except ValueError:
             pass
     return {"ok": not issues, "issues": issues,
-            "successful_tools": len(successful), "failed_tools": len(failed)}
+            "successful_tools": len(successful), "failed_tools": len(failed),
+            "partial_source_error": partial_source_error}
 
 
 def safe_fallback(question: str, assessment: dict[str, Any]) -> str:

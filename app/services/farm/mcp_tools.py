@@ -338,9 +338,14 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
             d = _to_date(r.Tgl)
             if d:
                 keluar[r.ID].append((d, (r.mati or 0) + (r.sakit or 0) + (r.jual or 0)))
-        for r in s.execute(sa_select(ps.Telurpro.__table__)).all():
+        # Dorong filter periode ke MariaDB. Tanpa ini pertanyaan satu hari tetap
+        # memuat seluruh histori Telurpro ke RAM sebelum menyaring di Python.
+        telur_stmt = sa_select(ps.Telurpro.__table__).where(ps.Telurpro.Tgl <= akhir)
+        if awal is not None:
+            telur_stmt = telur_stmt.where(ps.Telurpro.Tgl >= awal)
+        for r in s.execute(telur_stmt).all():
             d = _to_date(r.Tgl)
-            if d and d <= akhir and r.Jmlh is not None:
+            if d and d <= akhir and (awal is None or d >= awal) and r.Jmlh is not None:
                 telur[r.ID][d].append(r)
 
         baris, lewat, tanpa = [], 0, []
