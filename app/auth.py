@@ -1,11 +1,16 @@
 from datetime import datetime, time, timedelta, timezone
+from math import e
 from multiprocessing import Value
+import os
+import re
+import secrets
 from typing import Optional
-from fastapi import Depends, HTTPException, status, BackgroundTasks
+from fastapi import Depends, HTTPException, Security, status, BackgroundTasks
 from jose import JWTError
 import jwt
 from passlib.context import CryptContext
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
+from sqlalchemy import true
 from app.model.farm.login import Login
 from app.model.kafe.member import Member
 from sqlmodel import select
@@ -16,6 +21,8 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_DAYS = 1
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+
+
 
 def verify_password(plain_password, hashed_password):
     return pwd_context.verify(plain_password, hashed_password)
@@ -33,6 +40,34 @@ def decode_access_token(token: str):
         return payload
     except JWTError:
         return None
+
+def machine_auth(
+    
+) :
+    ori_api_key = os.getenv("MESIN_API_KEY", "")
+    request_api_key = request.get("api_key", "")
+    if ori_api_key != request_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid API Key",
+            headers={"WWW-Authenticate": "Bearer"},
+        )   
+
+# auto_error=False agar kita bisa mengatur pesan error 401 sendiri
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+async def verifikasi_api_key(api_key: str = Security(api_key_header)):
+
+    ori_api_key = os.getenv("MESIN_API_KEY", "")
+
+
+    if not api_key or not ori_api_key or not secrets.compare_digest(api_key.strip(), ori_api_key.strip()):
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="API Key tidak valid atau tidak ditemukan",
+        )
+
+        
 def get_current_user(
     session: SessionDBKafeLogin,
     token: str = Depends(oauth2_scheme),
