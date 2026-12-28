@@ -4,7 +4,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1.farm import  ai_chat_router, peringatan_vaksin_router, ayamklr_router, ayammini_router, farm_ai_router, inputprice_router, intelligence_router, isigudang_router, biometric_router as biometric_farm_router, langsir_router, pickuptelur_router, produksiluar_router, report_router, update_router, vaksin_router, auth_router as auth_farm_router
+from app.api.v1.farm import  ai_chat_router, ayamklr_router, ayammini_router, farm_ai_router, inputprice_router, intelligence_router, isigudang_router, biometric_router as biometric_farm_router, langsir_router, pickuptelur_router, produksiluar_router, report_router, update_router, vaksin_router, auth_router as auth_farm_router, vaksin_monitoring_router
 
 from app.api.v1.kafe import alat_router, biometric_router, notifikasi_router, payrol, price_router
 from app.database import test_database_connection
@@ -117,7 +117,7 @@ app.include_router(pickuptelur_router.router, prefix=base_farm_url+"/pickuptelur
 app.include_router(produksiluar_router.router, prefix=base_farm_url+"/produksiluar", tags=["Produksiluar"])
 app.include_router(inputprice_router.router, prefix=base_farm_url+"/inputprice", tags=["Inputprice"])
 app.include_router(vaksin_router.router, prefix=base_farm_url+"/vaksin", tags=["Vaksin"])
-app.include_router(peringatan_vaksin_router.router, prefix=base_farm_url+"/peringatan-vaksin", tags=["Peringatan Vaksin"])
+app.include_router(vaksin_monitoring_router.router, prefix=base_farm_url+"/vaksin", tags=["Vaksin Monitoring"])
 app.include_router(auth_farm_router.router, prefix=base_farm_url+"/auth", tags=["Auth"])
 app.include_router(isigudang_router.router, prefix=base_farm_url+"/isigudang", tags=["Isigudang"])
 app.include_router(biometric_farm_router.router, prefix=base_farm_url+"/biometric", tags=["Biometric"])
