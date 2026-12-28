@@ -117,7 +117,7 @@ app.include_router(pickuptelur_router.router, prefix=base_farm_url+"/pickuptelur
 app.include_router(produksiluar_router.router, prefix=base_farm_url+"/produksiluar", tags=["Produksiluar"])
 app.include_router(inputprice_router.router, prefix=base_farm_url+"/inputprice", tags=["Inputprice"])
 app.include_router(vaksin_router.router, prefix=base_farm_url+"/vaksin", tags=["Vaksin"])
-app.include_router(vaksin_monitoring_router.router, prefix=base_farm_url+"/vaksin", tags=["Vaksin Monitoring"])
+app.include_router(vaksin_monitoring_router.router, prefix=base_farm_url+"/vaksin_monitor", tags=["Vaksin Monitoring"])
 app.include_router(auth_farm_router.router, prefix=base_farm_url+"/auth", tags=["Auth"])
 app.include_router(isigudang_router.router, prefix=base_farm_url+"/isigudang", tags=["Isigudang"])
 app.include_router(biometric_farm_router.router, prefix=base_farm_url+"/biometric", tags=["Biometric"])
