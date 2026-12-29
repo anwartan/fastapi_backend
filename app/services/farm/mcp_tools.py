@@ -226,6 +226,76 @@ def pakan_ayam_besar(kandang: str = "", dari: str = "", sampai: str = "") -> str
 
 
 @mcp.tool()
+def total_produksi_kandang(kandang: str, dari: str = "", sampai: str = "") -> str:
+    """Hitung TOTAL BUTIR TELUR AKTUAL dari Telurpro.Jmlh untuk satu kandang.
+    Gunakan untuk pertanyaan berapa total telur/produksi kandang tertentu, sejak awal,
+    sepanjang masa, dari awal sampai sekarang, atau rentang tanggal tertentu.
+    Tanggal YYYY-MM-DD; tanggal kosong berarti seluruh histori sampai hari ini.
+    Jangan gunakan bandingkan_produksi untuk menjawab total aktual saja.
+    """
+    from app.model.farm.telurpro import Telurpro
+    from app.services.farm.farm_query_engine import _to_date
+
+    nama = _rapi(kandang)
+    if not nama:
+        return "Nama kandang wajib disebutkan."
+    awal, akhir = _tgl(dari), _tgl(sampai) or date.today()
+    if awal and awal > akhir:
+        return "Rentang tanggal tidak valid: tanggal awal melewati tanggal akhir."
+    with Session(engine_db) as s:
+        ayam_rows = s.execute(sa_select(Ayam.__table__).where(Ayam.Kandang.is_not(None))).all()
+        selected = [a for a in ayam_rows if _rapi(a.Kandang) == nama]
+        if not selected:
+            return _json({"status": "not_found", "kandang": kandang,
+                          "message": "Kandang tidak ditemukan pada data Ayam.Kandang."})
+        mini_by_id = {m.ID: m for m in s.execute(sa_select(Ayammini.__table__)).all()}
+        batch_by_id = {b.ID: b for b in s.execute(sa_select(Mskanakayam.__table__)).all()}
+        masuk_by_ayam = {}
+        for a in selected:
+            mini = mini_by_id.get(a.ID_Mini)
+            batch = batch_by_id.get(mini.ID_kcl) if mini else None
+            masuk_by_ayam[int(a.ID)] = _to_date(batch.TglMsk) if batch else None
+        ids = list(masuk_by_ayam)
+        stmt = sa_select(Telurpro.__table__).where(
+            Telurpro.ID.in_(ids), Telurpro.Tgl <= akhir
+        )
+        if awal:
+            stmt = stmt.where(Telurpro.Tgl >= awal)
+        rows = s.execute(stmt).all()
+        valid = []
+        skipped_missing_entry = 0
+        for row in rows:
+            hari = _to_date(row.Tgl)
+            masuk = masuk_by_ayam.get(int(row.ID))
+            if hari is None or row.Jmlh is None:
+                continue
+            if masuk is None:
+                skipped_missing_entry += 1
+                continue  # tanggal masuk tidak diketahui: jangan campurkan histori yang tak terverifikasi
+            if hari < masuk or (awal and hari < awal):
+                continue
+            valid.append((row, hari))
+        total = sum(int(r.Jmlh) for r, _ in valid)
+        if not valid:
+            return _json({"status": "no_data", "kandang": kandang,
+                          "periode": {"dari": awal.isoformat() if awal else "awal histori",
+                                      "sampai": akhir.isoformat()},
+                          "message": "Tidak ada catatan produksi telur pada kandang dan periode tersebut. "
+                                     "Ini bukan berarti produksinya nol."})
+        return _json({
+            "status": "ok", "kandang": kandang,
+            "total_butir": total, "jumlah_catatan": len(valid),
+            "periode_data_tersedia": {
+                "dari": min(d for _, d in valid).isoformat(),
+                "sampai": max(d for _, d in valid).isoformat(),
+            },
+            "filter_periode": {"dari": awal.isoformat() if awal else "awal histori",
+                               "sampai": akhir.isoformat()},
+            "sumber": "Telurpro.Jmlh; ID ayam terhubung ke Ayam.Kandang saat ini dan tanggal produksi tidak mendahului tanggal masuk batch ayam.",
+        })
+
+
+@mcp.tool()
 def rekap(jenis: list[str], kelompok: list[str] | None = None, kelas: str = "", kandang: list[str] | None = None,
           dari: str = "", sampai: str = "", rinci: str = "total", hanya_aktif: bool = True, urut: str = "") -> str:
     """Rekap mati, sakit, jual, telur, populasi, vaksin, obat.
