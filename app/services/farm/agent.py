@@ -35,8 +35,8 @@ PARALEL_TOOL = max(1, min(2, int(os.getenv("FARM_TOOL_PARALLEL", "2"))))
 _TOOL_TULIS = {"simpan_pelajaran", "hapus_pelajaran", "ajari_sumber_pakan"}
 _HTTP = threading.local()
 # Batas keras: request dijawab paling lambat segini, apa pun yang sedang lambat.
-BATAS_KERAS = min(65.0, max(35.0, float(os.getenv("FARM_HARD_TIMEOUT", "55"))))
-_PEKERJA = ThreadPoolExecutor(max_workers=max(1, min(2, int(os.getenv("FARM_CHAT_WORKERS", "2")))),
+BATAS_KERAS = min(50.0, max(20.0, float(os.getenv("FARM_HARD_TIMEOUT", "45"))))
+_PEKERJA = ThreadPoolExecutor(max_workers=max(2, min(4, int(os.getenv("FARM_CHAT_WORKERS", "4")))),
                               thread_name_prefix="farm-chat")
 # Hasil tool milik request berjalan, dipakai bila batas keras terlewati.
 _TERKUMPUL: contextvars.ContextVar[list | None] = contextvars.ContextVar("farm_hasil", default=None)
@@ -221,8 +221,11 @@ def _post(jalur: str, payload: dict) -> requests.Response:
         _HTTP.sesi = requests.Session()  # koneksi HTTPS dipakai ulang agar lebih cepat
 
     def kirim() -> requests.Response:
+        sisa = sisa_waktu()
+        if sisa <= 1.5:
+            raise requests.Timeout(f"Sisa waktu habis ({sisa:.1f}s).")
         return _HTTP.sesi.post(url, headers=headers, json=payload,
-                               timeout=(8, max(8, min(25, sisa_waktu() - 3))))
+                               timeout=(min(5.0, sisa), max(3.0, min(20.0, sisa - 1.0))))
 
     r = kirim()
     # Limit sesaat / gangguan server: tunggu sebentar lalu coba sekali lagi.
@@ -316,8 +319,30 @@ def _tanpa_html(teks: str) -> str:
     return "\n".join(b.strip() for b in teks.split("\n") if b.strip())
 
 
+def _coba_fast_path_total_telur(pesan: str, rentang: tuple) -> tuple[str, dict, str] | None:
+    from app.services.farm.fast_produksi import (
+        format_total_produksi_jawaban,
+        hitung_total_produksi_kandang,
+        parse_total_produksi_kandang,
+    )
+
+    parsed = parse_total_produksi_kandang(pesan, date.today())
+    if not parsed:
+        return None
+    dari = (rentang[0].isoformat() if rentang and rentang[0] else None) or parsed.get("dari") or ""
+    sampai = (rentang[1].isoformat() if rentang and rentang[1] else None) or parsed.get("sampai") or ""
+    with Session(engine_db) as s:
+        hasil = hitung_total_produksi_kandang(s, kandang=parsed["kandang"], dari=dari, sampai=sampai)
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+    return format_total_produksi_jawaban(hasil), usage, "fast-path-db"
+
+
 def jawab(pesan: str, riwayat: list[dict], user_key: str, warning: dict | None = None,
           rentang: tuple = (None, None)) -> tuple[str, dict, str]:
+    if not warning:
+        fast = _coba_fast_path_total_telur(pesan, rentang)
+        if fast is not None:
+            return fast
     token = USER_KEY.set(user_key)
     hasil: list[dict] = []
     token_hasil = _TERKUMPUL.set(hasil)
@@ -341,7 +366,7 @@ def jawab(pesan: str, riwayat: list[dict], user_key: str, warning: dict | None =
 
 def _jawab_dengan_konteks(pesan: str, riwayat: list[dict], user_key: str,
                           warning: dict | None, rentang: tuple) -> tuple[str, dict, str]:
-    total = min(50.0, max(25.0, float(os.getenv("FARM_TOTAL_TIMEOUT", "45"))))
+    total = min(42.0, max(20.0, float(os.getenv("FARM_TOTAL_TIMEOUT", "38"))))
     atur_batas_waktu(max(15.0, total - min(CADANGAN_DETIK, 22.0)))
     with Session(engine_db) as s:
         ajaran = _pelajaran_relevan(pesan, pelajaran(s, user_key), limit=6)
@@ -492,7 +517,8 @@ def _jawab_dengan_konteks(pesan: str, riwayat: list[dict], user_key: str,
             break
 
     # Jatah tool/waktu habis: susun jawaban dari data yang sudah terkumpul, jangan melempar error.
-    atur_batas_waktu(CADANGAN_DETIK)
+    if sisa_waktu() < 6.0:
+        atur_batas_waktu(min(CADANGAN_DETIK, 10.0))
     messages.append({"role": "system", "content":
                      "Jawab sekarang memakai hasil tool yang sudah ada. Sebutkan singkat bagian "
                      "yang belum dapat diperiksa. Jangan mengarang angka."})

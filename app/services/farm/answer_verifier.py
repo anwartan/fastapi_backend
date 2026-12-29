@@ -10,6 +10,7 @@ _DATA_INTENT = re.compile(
     r"konsumsi|mati|kematian|sakit|vaksin|persentase|persen|naik|turun|"
     r"analisis|kondisi|rekap|ranking|urutkan)\b", re.I
 )
+_HOUSE_LABEL = re.compile(r"\b(?:kandang|kdg|kd|knd|house)\s*[-:#]?\s*\d+[a-z]?\b", re.I)
 _NUMBER = re.compile(r"(?<![A-Za-z])\d+(?:[.,]\d+)?%?")
 _FOLLOWUP_TRANSFORM = re.compile(
     r"\b(urutkan|susun|gabungkan|ringkas|buat tabel|ubah jadi|jelaskan sumber|"
@@ -73,7 +74,7 @@ def assess_answer(question: str, answer: str, tool_results: list[dict[str, Any]]
                   and not _empty_payload(str(x.get("result", "")))]
     failed = [x for x in data_tools
               if _tool_error(str(x.get("result", ""))) or _empty_payload(str(x.get("result", "")))]
-    numeric_claims = _NUMBER.findall(answer or "")
+    numeric_claims = _NUMBER.findall(_HOUSE_LABEL.sub("", answer or ""))
     issues: list[str] = []
 
     partial_source_error = False

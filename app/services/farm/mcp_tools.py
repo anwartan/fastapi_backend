@@ -233,67 +233,10 @@ def total_produksi_kandang(kandang: str, dari: str = "", sampai: str = "") -> st
     Tanggal YYYY-MM-DD; tanggal kosong berarti seluruh histori sampai hari ini.
     Jangan gunakan bandingkan_produksi untuk menjawab total aktual saja.
     """
-    from app.model.farm.telurpro import Telurpro
-    from app.services.farm.farm_query_engine import _to_date
+    from app.services.farm.fast_produksi import hitung_total_produksi_kandang
 
-    nama = _rapi(kandang)
-    if not nama:
-        return "Nama kandang wajib disebutkan."
-    awal, akhir = _tgl(dari), _tgl(sampai) or date.today()
-    if awal and awal > akhir:
-        return "Rentang tanggal tidak valid: tanggal awal melewati tanggal akhir."
     with Session(engine_db) as s:
-        ayam_rows = s.execute(sa_select(Ayam.__table__).where(Ayam.Kandang.is_not(None))).all()
-        selected = [a for a in ayam_rows if _rapi(a.Kandang) == nama]
-        if not selected:
-            return _json({"status": "not_found", "kandang": kandang,
-                          "message": "Kandang tidak ditemukan pada data Ayam.Kandang."})
-        mini_by_id = {m.ID: m for m in s.execute(sa_select(Ayammini.__table__)).all()}
-        batch_by_id = {b.ID: b for b in s.execute(sa_select(Mskanakayam.__table__)).all()}
-        masuk_by_ayam = {}
-        for a in selected:
-            mini = mini_by_id.get(a.ID_Mini)
-            batch = batch_by_id.get(mini.ID_kcl) if mini else None
-            masuk_by_ayam[int(a.ID)] = _to_date(batch.TglMsk) if batch else None
-        ids = list(masuk_by_ayam)
-        stmt = sa_select(Telurpro.__table__).where(
-            Telurpro.ID.in_(ids), Telurpro.Tgl <= akhir
-        )
-        if awal:
-            stmt = stmt.where(Telurpro.Tgl >= awal)
-        rows = s.execute(stmt).all()
-        valid = []
-        skipped_missing_entry = 0
-        for row in rows:
-            hari = _to_date(row.Tgl)
-            masuk = masuk_by_ayam.get(int(row.ID))
-            if hari is None or row.Jmlh is None:
-                continue
-            if masuk is None:
-                skipped_missing_entry += 1
-                continue  # tanggal masuk tidak diketahui: jangan campurkan histori yang tak terverifikasi
-            if hari < masuk or (awal and hari < awal):
-                continue
-            valid.append((row, hari))
-        total = sum(int(r.Jmlh) for r, _ in valid)
-        if not valid:
-            return _json({"status": "no_data", "kandang": kandang,
-                          "periode": {"dari": awal.isoformat() if awal else "awal histori",
-                                      "sampai": akhir.isoformat()},
-                          "message": "Tidak ada catatan produksi telur pada kandang dan periode tersebut. "
-                                     "Ini bukan berarti produksinya nol."})
-        return _json({
-            "status": "ok", "kandang": kandang,
-            "total_butir": total, "jumlah_catatan": len(valid),
-            "periode_data_tersedia": {
-                "dari": min(d for _, d in valid).isoformat(),
-                "sampai": max(d for _, d in valid).isoformat(),
-            },
-            "filter_periode": {"dari": awal.isoformat() if awal else "awal histori",
-                               "sampai": akhir.isoformat()},
-            "sumber": "Telurpro.Jmlh; ID ayam terhubung ke Ayam.Kandang saat ini dan tanggal produksi tidak mendahului tanggal masuk batch ayam.",
-        })
-
+        return _json(hitung_total_produksi_kandang(s, kandang=kandang, dari=dari, sampai=sampai))
 
 @mcp.tool()
 def rekap(jenis: list[str], kelompok: list[str] | None = None, kelas: str = "", kandang: list[str] | None = None,
@@ -410,7 +353,8 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
                 keluar[r.ID].append((d, (r.mati or 0) + (r.sakit or 0) + (r.jual or 0)))
         # Dorong filter periode ke MariaDB. Tanpa ini pertanyaan satu hari tetap
         # memuat seluruh histori Telurpro ke RAM sebelum menyaring di Python.
-        telur_stmt = sa_select(ps.Telurpro.__table__).where(ps.Telurpro.Tgl <= akhir)
+        from datetime import timedelta
+        telur_stmt = sa_select(ps.Telurpro.__table__).where(ps.Telurpro.Tgl < (akhir + timedelta(days=1)))
         if awal is not None:
             telur_stmt = telur_stmt.where(ps.Telurpro.Tgl >= awal)
         for r in s.execute(telur_stmt).all():
@@ -427,10 +371,11 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
             if not masuk:
                 tanpa.append(str(a.Kandang).strip())
                 continue
-            aktual = standar = 0
+            aktual = standar = aktual_semua = 0
             for d, isi in sorted(telur.get(a.ID, {}).items()):
                 if (awal and d < awal) or d < masuk:
                     continue
+                aktual_semua += sum(x.Jmlh for x in isi)
                 st = ps.standard_for_age(std, (d - masuk).days)
                 sebelum = [x for x in ubah.get(a.ID, []) if x[0] <= d]
                 pop = None
@@ -439,8 +384,8 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
                     pop = max(0, jumlah - sum(n for t, n in keluar.get(a.ID, []) if tgl_ubah < t <= d))
                 else:
                     r = isi[-1]
-                    if r.Jmlh and r.Persen:
-                        pop = round(r.Jmlh * 100 / (r.Persen * (100 if r.Persen <= 1.5 else 1)))
+                    if r.Jmlh and r.Persen and r.Persen >= 5:
+                        pop = round(r.Jmlh * 100 / r.Persen)
                     elif m.Jmlh:
                         pop = m.Jmlh
                 if pop is None or st["persen"] is None:
@@ -450,7 +395,7 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
                 aktual += sum(x.Jmlh for x in isi)
                 standar += round(pop * st["persen"] / 100)
             if aktual or standar:
-                baris.append((str(a.Kandang).strip(), aktual, standar))
+                baris.append((str(a.Kandang).strip(), aktual, standar, aktual_semua))
     if kandang:
         baris = [x for x in baris if _rapi(x[0]) == _rapi(kandang)]
     if not baris:
@@ -463,11 +408,14 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
         return f"🟢 +{fmt(n)}" if n > 0 else f"🔴 -{fmt(-n)}" if n < 0 else "⚪ 0"
 
     jml_a, jml_s = sum(x[1] for x in baris), sum(x[2] for x in baris)
+    jml_all = sum(x[3] for x in baris)
     teks = [f"## Total selisih: {tanda(jml_a - jml_s)} butir",
             f"Aktual {fmt(jml_a)} · Pembanding {fmt(jml_s)}",
             f"Data {min(dipakai)} s.d. {max(dipakai)}, hanya hari yang telurnya sudah diinput.",
             "", "No. Kandang: aktual / pembanding (selisih)"]
-    teks += [f"- {i}. 🏠 **{n}**: {fmt(x)} / {fmt(y)} ({tanda(x - y)})" for i, (n, x, y) in enumerate(baris, 1)]
+    teks += [f"- {i}. 🏠 **{n}**: {fmt(x)} / {fmt(y)} ({tanda(x - y)})" for i, (n, x, y, _) in enumerate(baris, 1)]
+    if jml_all != jml_a:
+        teks.append(f"Catatan: total aktual semua hari termasuk yang dilewati pembanding = {fmt(jml_all)} butir.")
     teks += ["", "🟢 lebih · 🔴 kurang · ⚪ sama",
              "Dihitung untuk ayam yang sekarang ada (sejak tanggal masuknya), bukan ayam periode sebelumnya."]
     if tanpa:

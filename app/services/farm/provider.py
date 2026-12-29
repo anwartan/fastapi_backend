@@ -26,7 +26,7 @@ async def ask_provider(system_prompt: str, user_prompt: str) -> str:
             {"role": "user", "content": user_prompt},
         ],
     }
-    timeout = float(os.getenv("FARM_OPENAI_TIMEOUT", "120"))
+    timeout = float(os.getenv("FARM_OPENAI_TIMEOUT", "45"))
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(
             f"{base_url}/chat/completions",
