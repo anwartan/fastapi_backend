@@ -34,8 +34,8 @@ def _buat_engine(url: str, ukuran: int, cadangan: int):
         pool_timeout=30,  # antre menunggu koneksi kosong, bukan membuka yang baru
         connect_args={
             "connect_timeout": 10,
-            "read_timeout": 120,
-            "write_timeout": 120,
+            "read_timeout": int(os.getenv("DB_READ_TIMEOUT", "30")),
+            "write_timeout": int(os.getenv("DB_WRITE_TIMEOUT", "30")),
             # minta server tidak memutus koneksi yang diam sebentar
             "init_command": "SET SESSION wait_timeout=600",
         },
