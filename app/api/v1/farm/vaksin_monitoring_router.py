@@ -1,11 +1,14 @@
 """Read-only monitoring pengingat vaksin Farm.
 
-Jadwal dibaca langsung dari standard_vaksin.Vaksin. Endpoint ini tidak
-mengubah tabel vaksin maupun tabel standar.
+Jadwal dibaca langsung dari seluruh kolom tabel standard_vaksin menggunakan
+SQLAlchemy Core agar tidak terduplikasi oleh ORM identity map dan agar kolom
+tambahan di tabel ikut terbaca. Endpoint ini tidak mengubah tabel vaksin
+maupun tabel standar.
 """
 from collections import defaultdict
 
 from fastapi import APIRouter, Depends
+from sqlalchemy import MetaData, Table, select as sa_select
 from sqlmodel import select
 
 from app.auth import get_current_user_farm
@@ -15,7 +18,6 @@ from app.model.farm.ayammini import Ayammini
 from app.model.farm.ayamvaksin import Ayamvaksin
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.datakandang import Datakandang
-from app.model.farm.Standard_Vaksin import standard_vaksin
 
 router = APIRouter()
 
@@ -31,6 +33,34 @@ def _date_value(value):
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
+def _read_standard_vaksin(session) -> list[dict]:
+    """Baca semua baris dan kolom standard_vaksin tanpa ORM identity map."""
+    tabel = Table("standard_vaksin", MetaData(), autoload_with=session.connection())
+    urut = list(tabel.primary_key.columns) or list(tabel.columns)[:1]
+    rows = session.execute(sa_select(tabel).order_by(*urut)).mappings().all()
+
+    standar = []
+    for row in rows:
+        lower_map = {k.lower(): v for k, v in row.items()}
+        nomor = lower_map.get("nomor")
+        vaksin = lower_map.get("vaksin")
+        entry = {
+            "nomor": _date_value(nomor) if nomor is not None else None,
+            "vaksin": "" if vaksin is None else str(vaksin).strip(),
+        }
+        for key, value in row.items():
+            key_lower = key.lower()
+            if key_lower in ("nomor", "vaksin"):
+                continue
+            if value is not None and str(value).strip() != "":
+                entry[key_lower] = _date_value(value)
+
+        if entry["vaksin"] or any(k not in ("nomor", "vaksin") for k in entry):
+            standar.append(entry)
+
+    return standar
+
+
 @router.get("/monitoring")
 def get_vaccination_monitoring(
     session: SessionDB1,
@@ -40,11 +70,12 @@ def get_vaccination_monitoring(
     ayam_rows = session.exec(select(Ayam)).all()
     mini_rows = session.exec(select(Ayammini)).all()
     batch_rows = session.exec(select(Mskanakayam)).all()
-    vaccine_rows = session.exec(select(Ayamvaksin)).all()
     master_rows = session.exec(select(Datakandang)).all()
-    standard_rows = session.exec(
-        select(standard_vaksin).order_by(standard_vaksin.Nomor)
-    ).all()
+
+    # Gunakan SQLAlchemy Core mappings agar baris dengan composite PK sama/NULL
+    # tidak tertimpa oleh ORM identity map.
+    vaccine_rows = session.execute(sa_select(Ayamvaksin.__table__)).mappings().all()
+    standard_list = _read_standard_vaksin(session)
 
     mini_by_id = {_id(row.ID): row for row in mini_rows if _id(row.ID)}
     batch_by_id = {_id(row.ID): row for row in batch_rows if _id(row.ID)}
@@ -94,14 +125,14 @@ def get_vaccination_monitoring(
 
     # Map all three vaccine ID paths to a unique house.
     for vaccine in vaccine_rows:
-        direct = bird_by_id.get(_id(vaccine.ID_Bsr))
+        direct = bird_by_id.get(_id(vaccine.get("ID_Bsr")))
         candidates = set()
         if direct and direct.Kandang:
             # ID_Bsr is the direct, strongest relationship.
             candidates = {str(direct.Kandang).strip()}
         else:
-            mini_id = _id(vaccine.ID_Mini)
-            batch_id = _id(vaccine.ID_Kcl)
+            mini_id = _id(vaccine.get("ID_Mini"))
+            batch_id = _id(vaccine.get("ID_Kcl"))
             if mini_id:
                 candidates.update(houses_by_mini.get(mini_id, set()))
             if batch_id:
@@ -113,9 +144,9 @@ def get_vaccination_monitoring(
         if pen is None:
             continue
         pen["riwayat_vaksin"].append({
-            "tanggal": _date_value(vaccine.Tgl) or "",
-            "vaksin": vaccine.Vaksin or "",
-            "per_vaksin": vaccine.PerVaksin or "",
+            "tanggal": _date_value(vaccine.get("Tgl")) or "",
+            "vaksin": vaccine.get("Vaksin") or "",
+            "per_vaksin": vaccine.get("PerVaksin") or "",
         })
 
     result = []
@@ -139,8 +170,5 @@ def get_vaccination_monitoring(
     result.sort(key=lambda item: item["kandang"].casefold())
     return {
         "data": result,
-        "standar_vaksin": [
-            {"nomor": item.Nomor, "vaksin": item.Vaksin or ""}
-            for item in standard_rows
-        ],
+        "standar_vaksin": standard_list,
     }
