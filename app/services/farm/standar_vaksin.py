@@ -835,7 +835,7 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
         vaksin_txt = str(v.get("Vaksin") or "").strip()
         per_txt = str(v.get("PerVaksin") or "").strip()
         ket_txt = str(v.get("KetUmum") or "").strip()
-        if not (vaksin_txt or per_txt or ket_txt):
+        if not vaksin_txt:
             continue
         b_id = _id(v.get("ID_Bsr"))
         m_id = _id(v.get("ID_Mini"))
@@ -1087,16 +1087,9 @@ def evaluasi_vaksin_kandang(
             same_kcl = bool(lin.get("id_kcl")) and rec.get("id_kcl") == lin.get("id_kcl")
             if not same_kcl and tgl_v < tgl_masuk - timedelta(days=HISTORY_GRACE_BEFORE_ENTRY):
                 continue
-            combined = " ".join(
-                part for part in (
-                    rec.get("vaksin") or "",
-                    rec.get("per_vaksin") or "",
-                    rec.get("ket_umum") or "",
-                )
-                if part.strip()
-            )
-            if combined:
-                parsed_history.append((tgl_v, combined))
+            vaksin_only = str(rec.get("vaksin") or "").strip()
+            if vaksin_only:
+                parsed_history.append((tgl_v, vaksin_only))
         parsed_history.sort(key=lambda x: x[0])
 
         id_tag = "/".join(x for x in (
