@@ -61,6 +61,32 @@ _NOISE_WORDS = (
 
 _LIVE_TOKENS = {"live", "aktif"}
 _KILL_TOKENS = {"kill", "killed", "inaktif", "inactivated", "mati"}
+_PATHOGEN_CANON = {
+    "nd": "nd",
+    "ai": "ai",
+    "ib": "ib",
+    "eds": "eds",
+    "ilt": "ilt",
+    "cacar": "fowlpox",
+    "pox": "fowlpox",
+    "fowpox": "fowlpox",
+    "fowlpox": "fowlpox",
+    "coryza": "coryza",
+    "coriza": "coryza",
+    "korisa": "coryza",
+    "koriza": "coryza",
+    "snot": "coryza",
+    "gumboro": "gumboro",
+    "gemboro": "gumboro",
+    "gomboro": "gumboro",
+    "gamboro": "gumboro",
+    "gumbro": "gumboro",
+    "gembora": "gumboro",
+    "ibd": "gumboro",
+    "ae": "ae",
+    "reovirus": "reovirus",
+    "marek": "marek",
+}
 
 
 def _kunci(v: Any) -> str:
@@ -186,6 +212,17 @@ def _norm_tokens(text: str) -> list[str]:
     return [t for t in cleaned.split() if t]
 
 
+def _strip_outer_parens(text: str) -> str:
+    """Hilangkan tanda kurung pembungkus berlebih namun pertahankan penanda dosis di luar kurung."""
+    s = str(text or "").strip()
+    m_wrap = re.match(r"^\(([^()]+)\)\s*(\*\s*(?:\d{1,2}|[ur]))?$", s, flags=re.IGNORECASE)
+    if m_wrap:
+        inner = m_wrap.group(1).strip()
+        tag = re.sub(r"\s+", "", m_wrap.group(2) or "")
+        return f"{inner} {tag}".strip()
+    return s.replace("(", " ").replace(")", " ")
+
+
 def _clean_vaccine_name(raw: str) -> str:
     """Rapikan nama vaksin hasil potongan regex."""
     text = str(raw or "").strip()
@@ -196,13 +233,25 @@ def _clean_vaccine_name(raw: str) -> str:
     text = re.sub(r"(?i)\s+(?:diulang\s+|ulang(?:i|an)?\s+)?(?:setiap|tiap|per|every)\s*(?:\d{1,3}\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?|tahun|thn|years?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:setiap|tiap|every)\s*$", "", text)
     text = re.sub(r"(?i)\s+(?:artinya|ket(?:erangan)?|note|catatan)\b.*$", "", text)
+    text = _strip_outer_parens(text)
     text = text.strip(" \t\r\n.,;:-/")
     return re.sub(r"\s+", " ", text)
 
 
+def _extract_trailing_star_tag(raw: str) -> str:
+    """Ambil penanda dosis di akhir ekspresi (mis. '(IB 120 - IB Varian) *1' -> '*1')."""
+    s = str(raw or "").strip()
+    m = re.search(r"(\*\s*(?:\d{1,2}|[ur]))\s*$", s, flags=re.IGNORECASE)
+    if not m:
+        return ""
+    return re.sub(r"\s+", "", m.group(1)).lower()
+
+
 def _split_target_vaccines(raw: str) -> list[str]:
-    """Pisahkan kombinasi vaksin seperti 'IB 120 - IB Varian' menjadi daftar."""
-    cleaned = _clean_vaccine_name(raw)
+    """Pisahkan kombinasi vaksin seperti '(IB 120 - IB Varian) *1' menjadi daftar."""
+    raw_clean = str(raw or "").strip()
+    trailing_tag = _extract_trailing_star_tag(raw_clean)
+    cleaned = _clean_vaccine_name(raw_clean)
     if not cleaned:
         return []
     parts = re.split(r"\s+(?:[-+/&]|dan|and)\s+|\s*[,;/+]\s*", cleaned, flags=re.IGNORECASE)
@@ -212,12 +261,40 @@ def _split_target_vaccines(raw: str) -> list[str]:
         name = _clean_vaccine_name(part)
         if not name or len(name) < 2:
             continue
+        if trailing_tag and _extract_dose_tag(name) is None:
+            name = f"{name} {trailing_tag}"
         key = name.casefold()
         if key in _NOISE_WORDS or key in seen:
             continue
         seen.add(key)
         hasil.append(name)
     return hasil if hasil else ([cleaned] if len(cleaned) >= 2 else [])
+
+
+def _parse_targets_with_mode(raw: str) -> tuple[list[str], str]:
+    """Pisahkan target vaksin; kembalikan (daftar_target, 'any'|'all').
+
+    Jika ada kata 'atau'/'or', salah satu target yang sudah tercatat memenuhi aturan.
+    """
+    cleaned = _clean_vaccine_name(raw)
+    if not cleaned:
+        return [], "all"
+    if re.search(r"\s+(?:atau|or)\s+", cleaned, flags=re.IGNORECASE):
+        alt_parts = re.split(r"\s+(?:atau|or)\s+", cleaned, flags=re.IGNORECASE)
+        hasil: list[str] = []
+        seen: set[str] = set()
+        for alt in alt_parts:
+            name = _clean_vaccine_name(alt)
+            if not name or len(name) < 2:
+                continue
+            key = name.casefold()
+            if key in _NOISE_WORDS or key in seen:
+                continue
+            seen.add(key)
+            hasil.append(name)
+        if len(hasil) >= 2:
+            return hasil, "any"
+    return _split_target_vaccines(raw), "all"
 
 
 def _extract_sources(text: str, target_vaccines: list[str]) -> dict[str, str]:
@@ -303,60 +380,105 @@ def cocok_nama_vaksin(target: str, record_text: str) -> bool:
     if target_wants_live and record_is_kill and not record_is_live:
         return False
 
-    t_joined = "".join(t_tokens)
-    r_joined = "".join(r_tokens)
-    if len(t_joined) >= 4 and t_joined in r_joined:
+    def _canon_pathogens(tokens: list[str]) -> set[str]:
+        found: set[str] = set()
+        tset = set(tokens)
+        for tok in tset:
+            if tok in _PATHOGEN_CANON:
+                found.add(_PATHOGEN_CANON[tok])
+        if "ndls" in tset:
+            found.add("nd")
+        if "ndai" in tset:
+            found.update({"nd", "ai"})
+        if "ibvar" in tset or "ibvarian" in tset or "ib120" in tset:
+            found.add("ib")
+        return found
+
+    def _match_single_segment(seg_text: str) -> bool:
+        seg_tokens = _norm_tokens(seg_text)
+        if not seg_tokens:
+            return False
+        seg_set = set(seg_tokens)
+        seg_kill = bool(seg_set & _KILL_TOKENS)
+        seg_live = bool(seg_set & _LIVE_TOKENS)
+        if target_wants_kill and seg_live and not seg_kill:
+            return False
+        if target_wants_live and seg_kill and not seg_live:
+            return False
+
+        t_path = _canon_pathogens(t_tokens)
+        s_path = _canon_pathogens(seg_tokens)
+        # Cegah vaksin tunggal (mis. 'AI Kill') cocok ke kombinasi berbeda (mis. 'ND AI Kill'),
+        # dan 'ND EDS IB' cocok ke 'ND EDS IB Coryza'.
+        if t_path and s_path and (s_path - t_path):
+            return False
+
+        t_joined = "".join(t_tokens)
+        s_joined = "".join(seg_tokens)
+        if len(t_joined) >= 4 and t_joined in s_joined:
+            return True
+
+        expanded = set(seg_set)
+        if "lasota" in seg_set or "ls" in seg_set:
+            expanded.update({"lasota", "ls"})
+        if "ndls" in seg_set:
+            expanded.update({"nd", "ls"})
+        if "ndai" in seg_set:
+            expanded.update({"nd", "ai"})
+        if "variant" in seg_set or "varian" in seg_set or "var" in seg_set:
+            expanded.update({"variant", "varian", "var"})
+        if "ibvar" in seg_set or "ibvarian" in seg_set:
+            expanded.update({"ib", "varian", "variant", "var"})
+        if "ib120" in seg_set:
+            expanded.update({"ib", "120"})
+        gumboro_alias = {"gumboro", "gemboro", "gomboro", "gamboro", "gumbro", "gembora", "ibd"}
+        if seg_set & gumboro_alias:
+            expanded.update(gumboro_alias)
+        coryza_alias = {"coryza", "coriza", "korisa", "koriza", "snot"}
+        if seg_set & coryza_alias:
+            expanded.update(coryza_alias)
+        pox_alias = {"fowlpox", "fowpox", "pox", "cacar"}
+        if seg_set & pox_alias:
+            expanded.update(pox_alias)
+        if seg_set & _KILL_TOKENS:
+            expanded.update(_KILL_TOKENS)
+        if seg_set & _LIVE_TOKENS:
+            expanded.update(_LIVE_TOKENS)
+
+        norm_t_tokens = []
+        for tok in t_tokens:
+            if tok in gumboro_alias:
+                norm_t_tokens.append("gumboro")
+            elif tok in coryza_alias:
+                norm_t_tokens.append("coryza")
+            elif tok in pox_alias:
+                norm_t_tokens.append("fowlpox")
+            else:
+                norm_t_tokens.append(tok)
+
+        if all(tok in expanded for tok in norm_t_tokens):
+            return True
+
+        ignorable = {"live", "kill", "killed", "inaktif", "inactivated", "vaksin", "vaccine"}
+        core_tokens = [tok for tok in norm_t_tokens if tok not in ignorable]
+        if len(core_tokens) >= 2 and all(tok in expanded for tok in core_tokens):
+            return True
+        return False
+
+    # Jika catatan berisi beberapa vaksin yang dipisah koma/plus/'dan'/strip berspasi,
+    # cek per segmen terlebih dahulu agar 'IB 120 - IB Varian' cocok untuk 'IB 120' maupun 'IB Varian',
+    # sementara 'ND AI Kill' tetap dianggap satu vaksin kombinasi tunggal.
+    if _match_single_segment(record_text):
         return True
-
-    expanded = set(r_set)
-    if "lasota" in r_set or "ls" in r_set:
-        expanded.update({"lasota", "ls"})
-    if "ndls" in r_set:
-        expanded.update({"nd", "ls"})
-    if "ndai" in r_set:
-        expanded.update({"nd", "ai"})
-    if "variant" in r_set or "varian" in r_set or "var" in r_set:
-        expanded.update({"variant", "varian", "var"})
-    if "ibvar" in r_set or "ibvarian" in r_set:
-        expanded.update({"ib", "varian", "variant", "var"})
-    if "ib120" in r_set:
-        expanded.update({"ib", "120"})
-    gumboro_alias = {"gumboro", "gemboro", "gomboro", "gamboro", "gumbro", "gembora", "ibd"}
-    if r_set & gumboro_alias:
-        expanded.update(gumboro_alias)
-    coryza_alias = {"coryza", "coriza", "korisa", "koriza", "snot"}
-    if r_set & coryza_alias:
-        expanded.update(coryza_alias)
-    pox_alias = {"fowlpox", "fowpox", "pox", "cacar"}
-    if r_set & pox_alias:
-        expanded.update(pox_alias)
-    if r_set & _KILL_TOKENS:
-        expanded.update(_KILL_TOKENS)
-    if r_set & _LIVE_TOKENS:
-        expanded.update(_LIVE_TOKENS)
-
-    # Normalisasi ejaan alias di sisi target (mis. 'gemboro' <-> 'gumboro' <-> 'ibd')
-    norm_t_tokens = []
-    for tok in t_tokens:
-        if tok in gumboro_alias:
-            norm_t_tokens.append("gumboro")
-        elif tok in coryza_alias:
-            norm_t_tokens.append("coryza")
-        elif tok in pox_alias:
-            norm_t_tokens.append("fowlpox")
-        else:
-            norm_t_tokens.append(tok)
-
-    if all(tok in expanded for tok in norm_t_tokens):
-        return True
-
-    # Token inti tanpa kata jenis live/kill/vaksin: cocok bila minimal 2 token spesifik sama
-    # dan sudah lolos pemeriksaan kill-vs-live di atas.
-    ignorable = {"live", "kill", "killed", "inaktif", "inactivated", "vaksin", "vaccine"}
-    core_tokens = [tok for tok in norm_t_tokens if tok not in ignorable]
-    if len(core_tokens) >= 2 and all(tok in expanded for tok in core_tokens):
-        return True
-
+    segments = [
+        seg.strip()
+        for seg in re.split(r"\s+(?:[-+/&]|dan|and|atau|or)\s+|\s*[,;/+]\s*", str(record_text or ""), flags=re.IGNORECASE)
+        if seg.strip()
+    ]
+    if len(segments) > 1:
+        for seg in segments:
+            if _match_single_segment(seg):
+                return True
     return False
 
 
@@ -402,9 +524,12 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         key = (
             rule["tipe"],
             tuple(sorted(t.casefold() for t in rule["target_vaksin"])),
+            rule.get("mode_target", "all"),
             rule.get("umur_hari"),
             (rule.get("anchor_vaksin") or "").casefold(),
             rule.get("jeda_hari"),
+            rule.get("produksi_min_persen"),
+            rule.get("produksi_max_persen"),
         )
         if key in seen_keys:
             return
@@ -426,7 +551,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         if m_prod:
             min_pct = float(m_prod.group(1))
             max_pct = float(m_prod.group(2))
-            targets = _split_target_vaccines(m_prod.group(3))
+            targets, mode_target = _parse_targets_with_mode(m_prod.group(3))
             if 0 <= min_pct <= max_pct <= 100 and targets:
                 _tambah({
                     "nomor": nomor,
@@ -434,6 +559,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                     "produksi_min_persen": min_pct,
                     "produksi_max_persen": max_pct,
                     "target_vaksin": targets,
+                    "mode_target": mode_target,
                     "sources": _extract_sources(full_text, targets),
                     "teks_asli": full_text,
                     "anchor_vaksin": None,
@@ -444,21 +570,21 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
 
         # --- POLA 1: "5 days / 1 bulan setelah Vaksin ND LS Live di 40 an day baru vaksin IB 120 - IB Varian..." ---
         m_rel = re.search(
-            r"(?i)(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:setelah|sesudah|after)\s+"
-            r"(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
+            r"(?i)(\d{1,3})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:setelah|sesudah|after)\s+"
+            r"(?:vaksin(?:asi)?\s+)?([A-Za-z0-9(][A-Za-z0-9\s\-/+*()]{1,55}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
-            r"([A-Za-z0-9][^.\n;]{2,90})",
+            r"([A-Za-z0-9(][^.\n;]{2,110})",
             full_text,
         )
         if m_rel:
             jeda = _unit_to_days(int(m_rel.group(1)), m_rel.group(2))
             anchor_raw = _clean_vaccine_name(m_rel.group(3))
             anchor_age = _unit_to_days(int(m_rel.group(4)), m_rel.group(5) or "hari") if m_rel.group(4) else None
-            targets = _split_target_vaccines(m_rel.group(6))
-            if 0 < jeda <= 60 and anchor_raw and targets:
+            targets, mode_target = _parse_targets_with_mode(m_rel.group(6))
+            if 0 < jeda <= 365 and anchor_raw and targets:
                 sources = _extract_sources(full_text, targets)
-                if anchor_age is not None and 0 < anchor_age <= 180:
+                if anchor_age is not None and 0 < anchor_age <= 730:
                     _tambah({
                         "nomor": nomor,
                         "tipe": "umur",
@@ -481,6 +607,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                     "anchor_umur_hari": anchor_age,
                     "jeda_hari": jeda,
                     "target_vaksin": targets,
+                    "mode_target": mode_target,
                     "sources": sources,
                     "teks_asli": full_text,
                     "turunan_acuan": False,
@@ -489,21 +616,21 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
 
         # --- POLA 1B: "setelah vaksin X, Y hari/minggu/bulan kemudian vaksin Z" ---
         m_rel_alt = re.search(
-            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
+            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9(][A-Za-z0-9\s\-/+*()]{1,55}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
-            r"[,;\s]+(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:kemudian|setelahnya|later)?"
+            r"[,;\s]+(\d{1,3})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:kemudian|setelahnya|later)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
-            r"([A-Za-z0-9][^.\n;]{2,90})",
+            r"([A-Za-z0-9(][^.\n;]{2,110})",
             full_text,
         )
         if m_rel_alt:
             anchor_raw = _clean_vaccine_name(m_rel_alt.group(1))
             anchor_age = _unit_to_days(int(m_rel_alt.group(2)), m_rel_alt.group(3) or "hari") if m_rel_alt.group(2) else None
             jeda = _unit_to_days(int(m_rel_alt.group(4)), m_rel_alt.group(5))
-            targets = _split_target_vaccines(m_rel_alt.group(6))
-            if 0 < jeda <= 60 and anchor_raw and targets:
+            targets, mode_target = _parse_targets_with_mode(m_rel_alt.group(6))
+            if 0 < jeda <= 365 and anchor_raw and targets:
                 sources = _extract_sources(full_text, targets)
-                if anchor_age is not None and 0 < anchor_age <= 180:
+                if anchor_age is not None and 0 < anchor_age <= 730:
                     _tambah({
                         "nomor": nomor,
                         "tipe": "umur",
@@ -526,6 +653,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                     "anchor_umur_hari": anchor_age,
                     "jeda_hari": jeda,
                     "target_vaksin": targets,
+                    "mode_target": mode_target,
                     "sources": sources,
                     "teks_asli": full_text,
                     "turunan_acuan": False,
@@ -534,15 +662,15 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
 
         # --- POLA 1C: "setelah vaksin X baru vaksin Y" (tanpa angka jeda hari) ---
         m_rel_no_days = re.search(
-            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
+            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9(][A-Za-z0-9\s\-/+*()]{1,55}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
-            r"\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?([A-Za-z0-9][^.\n;]{2,90})",
+            r"\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?([A-Za-z0-9(][^.\n;]{2,110})",
             full_text,
         )
         if m_rel_no_days:
             anchor_raw = _clean_vaccine_name(m_rel_no_days.group(1))
             anchor_age = _unit_to_days(int(m_rel_no_days.group(2)), m_rel_no_days.group(3) or "hari") if m_rel_no_days.group(2) else None
-            targets = _split_target_vaccines(m_rel_no_days.group(4))
+            targets, mode_target = _parse_targets_with_mode(m_rel_no_days.group(4))
             if anchor_raw and targets:
                 _tambah({
                     "nomor": nomor,
@@ -553,6 +681,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                     "anchor_umur_hari": anchor_age,
                     "jeda_hari": 0,
                     "target_vaksin": targets,
+                    "mode_target": mode_target,
                     "sources": _extract_sources(full_text, targets),
                     "teks_asli": full_text,
                     "turunan_acuan": False,
@@ -573,8 +702,8 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         if m_age_range:
             umur_awal = _unit_to_days(int(m_age_range.group(1)), m_age_range.group(3))
             umur_akhir = _unit_to_days(int(m_age_range.group(2)), m_age_range.group(3))
-            targets = _split_target_vaccines(m_age_range.group(4))
-            if 0 <= umur_awal <= umur_akhir <= 365 and targets:
+            targets, mode_target = _parse_targets_with_mode(m_age_range.group(4))
+            if 0 <= umur_awal <= umur_akhir <= 730 and targets:
                 _tambah({
                     "nomor": nomor,
                     "tipe": "umur",
@@ -585,6 +714,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                     "anchor_umur_hari": None,
                     "jeda_hari": None,
                     "target_vaksin": targets,
+                    "mode_target": mode_target,
                     "sources": _extract_sources(full_text, targets),
                     "teks_asli": full_text,
                     "turunan_acuan": False,
@@ -610,9 +740,9 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
             else:
                 target_raw = m_age.group(1)
                 umur = _unit_to_days(int(m_age.group(2)), m_age.group(3))
-            if not (0 <= umur <= 365):
+            if not (0 <= umur <= 730):
                 continue
-            targets = _split_target_vaccines(target_raw)
+            targets, mode_target = _parse_targets_with_mode(target_raw)
             if not targets:
                 continue
             _tambah({
@@ -624,6 +754,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                 "anchor_umur_hari": None,
                 "jeda_hari": None,
                 "target_vaksin": targets,
+                "mode_target": mode_target,
                 "sources": _extract_sources(full_text, targets),
                 "teks_asli": full_text,
                 "turunan_acuan": False,
@@ -884,18 +1015,21 @@ def evaluasi_vaksin_kandang(
     # Telurpro menyimpan Persen dan Tgl; ambil tanggal pertama produksi melewati
     # ambang minimum. Jika data sudah melewati batas atas, vaksin tetap perlu
     # diproses (jangan sampai jendela 25%-40% terlewat hanya karena scan terlambat).
-    produksi_rows: list[dict[str, Any]] = []
+    produksi_by_bsr: dict[str, list[dict[str, Any]]] = defaultdict(list)
     try:
-        produksi_rows = [
-            {"tanggal": _to_date(r.Tgl), "persen": float(r.Persen)}
-            for r in session.exec(sa_select(Telurpro)).all()
-            if r.Tgl and r.Persen is not None and _to_date(r.Tgl) is not None
-        ]
-        produksi_rows.sort(key=lambda x: x["tanggal"])
+        for r in session.execute(sa_select(Telurpro.__table__)).mappings().all():
+            b_id = _id(r.get("ID"))
+            tgl_p = _to_date(r.get("Tgl"))
+            persen_val = r.get("Persen")
+            if not b_id or tgl_p is None or persen_val is None:
+                continue
+            produksi_by_bsr[b_id].append({"tanggal": tgl_p, "persen": float(persen_val)})
+        for rows in produksi_by_bsr.values():
+            rows.sort(key=lambda x: x["tanggal"])
     except Exception:
         # Kegagalan membaca data produksi tidak boleh mengubah aturan menjadi
         # aturan umur atau membuat pengingat palsu. Rule produksi akan dilewati.
-        produksi_rows = []
+        produksi_by_bsr = defaultdict(list)
 
     pengingat: list[dict[str, Any]] = []
     peringatan_scan: list[dict[str, Any]] = []
@@ -956,15 +1090,21 @@ def evaluasi_vaksin_kandang(
             check_since: date = tgl_masuk
 
             if rule["tipe"] == "produksi":
+                id_bsr_lin = lin.get("id_bsr") or ""
+                if not id_bsr_lin:
+                    continue
                 ambang = float(rule.get("produksi_min_persen", 25))
-                pemicu = next((r for r in produksi_rows if r["persen"] >= ambang), None)
+                pemicu = next(
+                    (r for r in produksi_by_bsr.get(id_bsr_lin, ()) if r["persen"] >= ambang),
+                    None,
+                )
                 if pemicu is None:
-                    # Belum mencapai produksi minimal: nomor 14 belum aktif.
+                    # Kandang ini belum mencapai produksi minimal: rule produksi belum aktif.
                     continue
                 due_date = pemicu["tanggal"]
                 check_since = due_date
                 patokan_teks = (
-                    f"produksi mencapai {pemicu['persen']:g}% "
+                    f"produksi kandang mencapai {pemicu['persen']:g}% "
                     f"(ambang {ambang:g}%; tgl {due_date:%d-%m-%Y})"
                 )
 
@@ -991,17 +1131,46 @@ def evaluasi_vaksin_kandang(
                 anchor_age = rule.get("anchor_umur_hari")
                 jeda = rule["jeda_hari"]
 
+                anchor_parts = _split_target_vaccines(anchor_name)
                 anchor_order = _extract_dose_tag(anchor_name)
+
+                def _anchor_hit_dates(req_n: int | None = None) -> list[date]:
+                    # Utamakan kecocokan langsung nama acuan utuh
+                    if req_n is not None:
+                        direct = {
+                            d for d, txt in parsed_history
+                            if _record_matches_order(anchor_name, txt, req_n)
+                        }
+                    else:
+                        direct = {
+                            d for d, txt in parsed_history
+                            if cocok_nama_vaksin(anchor_name, txt)
+                        }
+                    if direct or len(anchor_parts) <= 1:
+                        return sorted(direct)
+                    # Untuk acuan kombinasi (mis. 'IB 120 - IB Varian *1'), cocokkan tanggal
+                    # yang memiliki seluruh komponennya tercatat pada hari yang sama.
+                    by_date: dict[date, list[str]] = defaultdict(list)
+                    for d, txt in parsed_history:
+                        by_date[d].append(txt)
+                    combo_dates = []
+                    for d, txts in by_date.items():
+                        if all(
+                            any(
+                                _record_matches_order(ap, t, req_n)
+                                if req_n is not None
+                                else cocok_nama_vaksin(ap, t)
+                                for t in txts
+                            )
+                            for ap in anchor_parts
+                        ):
+                            combo_dates.append(d)
+                    return sorted(combo_dates)
+
                 if anchor_order and anchor_order.startswith("n:"):
                     req_anchor = int(anchor_order[2:])
-                    explicit_dates = sorted({
-                        d for d, txt in parsed_history
-                        if _record_matches_order(anchor_name, txt, req_anchor)
-                    })
-                    all_anchor_dates = sorted({
-                        d for d, txt in parsed_history
-                        if cocok_nama_vaksin(anchor_name, txt)
-                    })
+                    explicit_dates = _anchor_hit_dates(req_anchor)
+                    all_anchor_dates = _anchor_hit_dates(None)
                     if explicit_dates:
                         anchor_dates = explicit_dates
                     elif len(all_anchor_dates) >= req_anchor:
@@ -1011,9 +1180,7 @@ def evaluasi_vaksin_kandang(
                         # Belum pernah melakukan vaksin acuan ke-N (mis. ke-2 belum dilakukan)
                         continue
                 else:
-                    anchor_dates = sorted({
-                        d for d, txt in parsed_history if cocok_nama_vaksin(anchor_name, txt)
-                    })
+                    anchor_dates = _anchor_hit_dates(None)
                 if not anchor_dates:
                     continue
 
@@ -1145,8 +1312,16 @@ def evaluasi_vaksin_kandang(
                     belum_label.append(_format_target_label(tv, sources, interval_days=repeat_interval))
             due_date = effective_due
 
-            if not belum_nama:
-                continue
+            mode_target = rule.get("mode_target", "all")
+            if mode_target == "any":
+                # Salah satu alternatif sudah dilakukan -> aturan terpenuhi
+                if len(belum_nama) < len(targets):
+                    continue
+                judul = " atau ".join(belum_nama)
+            else:
+                if not belum_nama:
+                    continue
+                judul = " + ".join(belum_nama)
 
             sisa_hari = (due_date - hari_ini).days
             if sisa_hari < -max_overdue_days:
@@ -1154,8 +1329,6 @@ def evaluasi_vaksin_kandang(
                 continue
             if sisa_hari > upcoming_days:
                 continue
-
-            judul = " + ".join(belum_nama)
             status = _status_text(sisa_hari)
             batch_key = lin.get("id_kcl") or lin.get("id_mini") or lin.get("id_bsr") or "0"
             stable_id = f"{_kunci(nama_kandang)}|{batch_key}|{_kunci(judul)}|{due_date.isoformat()}"
