@@ -127,16 +127,33 @@ def _record_matches_order(target: str, record_text: str, required_count: int) ->
 
 
 def _extract_repeat_interval_days(text: str) -> int | None:
-    """Ekstrak interval pengulangan (mis. 'setiap 30 hari', 'tiap 1 bulan', 'per 2 minggu')."""
+    """Ekstrak interval pengulangan (*u) untuk hari, minggu, bulan, maupun tahun sesuai isi DB."""
     raw = _normalize_duration_text(str(text or "").lower())
+    # 1) Dengan angka: 'setiap 30 hari', 'tiap 1 bulan', 'per 2 minggu', 'setiap 1 tahun', 'diulang tiap 6 bulan'
     m = re.search(
-        r"\b(?:setiap|tiap|per|every|ulang\s+(?:setiap|tiap|per)?)\s*(\d{1,3})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b",
+        r"\b(?:diulang|ulang(?:i|an)?\s+)?(?:setiap|tiap|per|every)\s*(\d{1,3})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?|tahun|thn|years?)\b",
         raw,
     )
-    if not m:
-        return None
-    days = _unit_to_days(int(m.group(1)), m.group(2))
-    return days if 1 <= days <= 365 else None
+    if m:
+        days = _unit_to_days(int(m.group(1)), m.group(2))
+        return days if 1 <= days <= 3650 else None
+    # 2) Tanpa angka: 'setiap bulan', 'tiap tahun', 'per minggu', 'setiap hari'
+    m_bare = re.search(
+        r"\b(?:diulang|ulang(?:i|an)?\s+)?(?:setiap|tiap|per|every)\s*(hari|day|minggu|mgg|week|bulan|bln|month|tahun|thn|year)\b",
+        raw,
+    )
+    if m_bare:
+        return _unit_to_days(1, m_bare.group(1))
+    # 3) Kata sifat periodik: 'harian', 'mingguan', 'bulanan', 'tahunan'
+    if re.search(r"\btahunan\b", raw):
+        return 365
+    if re.search(r"\bbulanan\b", raw):
+        return 30
+    if re.search(r"\bmingguan\b", raw):
+        return 7
+    if re.search(r"\bharian\b", raw):
+        return 1
+    return None
 
 
 def _dose_label(tag: str | None, interval_days: int | None = None) -> str:
@@ -144,6 +161,12 @@ def _dose_label(tag: str | None, interval_days: int | None = None) -> str:
         return f"Ke-{tag[2:]}"
     if tag == "u":
         if interval_days:
+            if interval_days % 365 == 0:
+                return f"Ulang tiap {interval_days // 365} tahun"
+            if interval_days % 30 == 0:
+                return f"Ulang tiap {interval_days // 30} bulan"
+            if interval_days % 7 == 0:
+                return f"Ulang tiap {interval_days // 7} minggu"
             return f"Ulang tiap {interval_days} hari"
         return "Berulang"
     return ""
@@ -169,7 +192,7 @@ def _clean_vaccine_name(raw: str) -> str:
     text = re.sub(r"\([^)]*PT\.?[^)]*\)", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?i)^(?:baru\s+|lalu\s+|kemudian\s+)?(?:di\s+)?(?:vaksin(?:asi)?|vaccine)\s+", "", text)
     text = re.sub(r"(?i)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+)?\d{1,3}\s*(?:-?\s*an\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b.*$", "", text)
-    text = re.sub(r"(?i)\s+(?:ulang\s+)?(?:setiap|tiap|per|every)\s*\d{1,3}\s*(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b.*$", "", text)
+    text = re.sub(r"(?i)\s+(?:diulang\s+|ulang(?:i|an)?\s+)?(?:setiap|tiap|per|every)\s*(?:\d{1,3}\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?|tahun|thn|years?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:setiap|tiap|every)\s*$", "", text)
     text = re.sub(r"(?i)\s+(?:artinya|ket(?:erangan)?|note|catatan)\b.*$", "", text)
     text = text.strip(" \t\r\n.,;:-/")
@@ -351,6 +374,8 @@ def _row_text(row: dict[str, Any]) -> str:
 
 def _unit_to_days(angka: int, satuan: str) -> int:
     s = (satuan or "").strip().lower()
+    if s.startswith(("thn", "tahun", "year")):
+        return angka * 365
     if s.startswith(("bln", "bulan", "month")):
         return angka * 30
     if s.startswith(("mgg", "minggu", "week")):
@@ -359,9 +384,11 @@ def _unit_to_days(angka: int, satuan: str) -> int:
 
 
 def _normalize_duration_text(text: str) -> str:
-    """Normalisasi 'sebulan'/'seminggu' menjadi angka + satuan agar regex konsisten."""
-    out = re.sub(r"(?i)\bsebulan\b", "1 bulan", text)
+    """Normalisasi 'setahun'/'sebulan'/'seminggu'/'sehari' dan bentuk tanpa angka."""
+    out = re.sub(r"(?i)\bsetahun\b", "1 tahun", text)
+    out = re.sub(r"(?i)\bsebulan\b", "1 bulan", out)
     out = re.sub(r"(?i)\bseminggu\b", "1 minggu", out)
+    out = re.sub(r"(?i)\bsehari\b", "1 hari", out)
     return out
 
 
