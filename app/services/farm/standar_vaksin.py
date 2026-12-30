@@ -915,6 +915,19 @@ def evaluasi_vaksin_kandang(
         for rule in aturan:
             targets: list[str] = rule["target_vaksin"]
             sources: dict[str, str] = rule.get("sources") or {}
+
+            # BATAS KELOMPOK: standar produksi dan vaksin EDS/EDS-Coryza
+            # bukan pengingat untuk anak ayam pada fase Kecil. Persentase
+            # Telurpro adalah produksi layer, bukan indikator umur Kecil A.
+            # Tanpa pembatas ini, produksi kandang besar dapat memicu nomor 14
+            # pada semua lineage, dan AI Kill umur awal memicu EDS pada Kecil A.
+            fase_lineage = str(lin.get("fase") or "").strip().casefold()
+            target_text = " ".join(targets).casefold()
+            if fase_lineage == "kecil" and ("eds" in target_text):
+                continue
+            if rule.get("tipe") == "produksi" and fase_lineage != "besar":
+                continue
+
             due_date: date | None = None
             patokan_teks = ""
             check_since: date = tgl_masuk
