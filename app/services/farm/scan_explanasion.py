@@ -18,7 +18,7 @@ SYSTEM_PROMPT = (
     "pemeriksaan, maksimal 60 kata. Gunakan hanya fakta yang diberikan. Jangan "
     "mengubah atau mengarang angka. Jangan mendiagnosis penyakit dan jangan "
     "menyatakan sebab-akibat sebagai pasti. Jika faktor pakan sesuai standar atau "
-    "datanya belum cukup, jangan menyalahkan pakan. Jika ada temuan vaksin terlambat/jatuh tempo, ingatkan verifikasi catatan vaksinasi dan nama produk sesuai sumbernya. Ikuti catatan_lapangan: "
+    "datanya belum cukup, jangan menyalahkan pakan. Ikuti catatan_lapangan: "
     "jangan menyarankan hal yang sudah dikonfirmasi pengguna. Balas HANYA objek JSON: "
     'kunci = nama kandang, nilai = teks penjelasan.'
 )
@@ -62,7 +62,7 @@ def add_ai_explanations(warnings: list[dict[str, Any]], notes: list[dict[str, An
             if not isinstance(explanation, str) or not explanation.strip():
                 continue
             # Kartu gabungan diprioritaskan, lalu produksi, lalu yang lain.
-            order = ["risiko_gabungan_per_kandang", "produksi_telur_per_kandang", "kematian_per_kandang", "vaksin_terlambat", "vaksin_jatuh_tempo"]
+            order = ["risiko_gabungan_per_kandang", "produksi_telur_per_kandang"]
             target = min(
                 houses[house],
                 key=lambda w: order.index(w["type"]) if w.get("type") in order else len(order),
