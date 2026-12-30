@@ -861,6 +861,73 @@ def _mortality_population_context(shared_context: dict[str, Any], today: date) -
     }
 
 
+def _group_vaccine_warnings_by_house(
+    vaccine_warnings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Kelompokkan temuan vaksin terlambat menjadi maksimal 1 baris per kandang.
+
+    Mencegah Scan Kejanggalan dipenuhi baris vaksin saja dan menutupi anomali
+    operasional (kematian, sakit, produksi telur, pakan).
+    """
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for w in vaccine_warnings:
+        if not isinstance(w, dict):
+            continue
+        # Hanya masukkan vaksin yang benar-benar terlambat (bukan jatuh tempo hari ini)
+        if w.get("type") != "vaksin_terlambat":
+            continue
+        house = str(w.get("kandang") or "").strip()
+        if not house:
+            continue
+        grouped[house].append(w)
+
+    result: list[dict[str, Any]] = []
+    for house, items in grouped.items():
+        items.sort(key=lambda x: (x.get("tanggal") or "", -(x.get("actual") or 0)))
+        if len(items) == 1:
+            result.append(items[0])
+            continue
+        oldest = items[0]
+        max_late = max(int(float(x.get("actual") or 0)) for x in items)
+        has_high = any((x.get("risk") or "").lower() == "tinggi" for x in items)
+        names = []
+        for x in items:
+            t = str(x.get("title") or "").strip()
+            t = t.replace("Vaksin ", "").split(" terlambat")[0].strip()
+            if t and t not in names:
+                names.append(t)
+        summary_names = ", ".join(names[:4])
+        if len(names) > 4:
+            summary_names += f" (+{len(names) - 4} lainnya)"
+        result.append({
+            "id": f"vaksin-ringkas-{house}-{oldest.get('tanggal') or ''}",
+            "type": "vaksin_terlambat",
+            "title": f"{len(items)} jadwal vaksin terlambat ({summary_names})",
+            "kandang": house,
+            "tanggal": oldest.get("tanggal") or "",
+            "actual": max_late,
+            "average": 0,
+            "unit": "hari terlambat",
+            "change_percent": None,
+            "risk": "tinggi" if has_high else "sedang",
+            "direction": "terlambat",
+            "baseline_days": 0,
+            "description": " ".join(str(x.get("description") or "").strip() for x in items[:5]),
+            "analysis": (
+                f"Terdapat {len(items)} jadwal vaksin terlambat di kandang {house}. "
+                "Ringkasan digabung menjadi satu baris agar tidak menutupi temuan "
+                "kematian dan produksi telur. Periksa riwayat vaksinasi di lapangan."
+            ),
+            "recommendations": [
+                f"Periksa catatan lapangan untuk vaksin yang terlambat di kandang {house}.",
+                "Pastikan penamaan vaksin dan relasi silsilah kelompok sudah sesuai.",
+                "Jika belum diberikan, jadwalkan vaksinasi bersama petugas kesehatan hewan.",
+            ],
+            "scope": "Ringkasan jadwal vaksin terlambat per kandang (dari standard_vaksin).",
+        })
+    return result
+
+
 def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[str, Any]:
     """Fungsi analisis murni yang dipakai API dan pemindai mingguan."""
     today = today or date.today()
@@ -910,13 +977,23 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         }
     )
 
+    grouped_vaccine_warnings = _group_vaccine_warnings_by_house(vaccine_warnings)
+
     warnings.extend(house_warnings)
     warnings.extend(feed_bird_warnings)
-    warnings.extend(vaccine_warnings)
+    warnings.extend(grouped_vaccine_warnings)
+
+    type_priority = {
+        "risiko_gabungan_per_kandang": 0,
+        "kematian_per_kandang": 1,
+        "produksi_telur_per_kandang": 2,
+        "vaksin_terlambat": 4,
+    }
     warnings.sort(key=lambda item: (
+        type_priority.get(item.get("type") or "", 3),
         item.get("risk") != "tinggi",
         item.get("tanggal") or "",
-        item.get("type") or "",
+        item.get("kandang") or "",
     ))
 
     return {

@@ -34,9 +34,10 @@ from app.services.farm.farm_query_engine import _to_date
 
 MAX_OVERDUE_DAYS = 14
 UPCOMING_DAYS = 14
-AGE_MATCH_TOLERANCE_EARLY = 7
+AGE_MATCH_TOLERANCE_EARLY = 21
 ANCHOR_WINDOW_BEFORE = 20
-ANCHOR_WINDOW_AFTER = 60
+ANCHOR_WINDOW_AFTER = 25
+HISTORY_GRACE_BEFORE_ENTRY = 3
 
 _NOISE_WORDS = (
     "vaksin",
@@ -214,6 +215,10 @@ def cocok_nama_vaksin(target: str, record_text: str) -> bool:
         expanded.update({"nd", "ai"})
     if "variant" in r_set or "varian" in r_set or "var" in r_set:
         expanded.update({"variant", "varian", "var"})
+    if "ibvar" in r_set or "ibvarian" in r_set:
+        expanded.update({"ib", "varian", "variant", "var"})
+    if "ib120" in r_set:
+        expanded.update({"ib", "120"})
     if r_set & _KILL_TOKENS:
         expanded.update(_KILL_TOKENS)
     if r_set & _LIVE_TOKENS:
@@ -639,7 +644,7 @@ def evaluasi_vaksin_kandang(
         parsed_history: list[tuple[date, str]] = []
         for rec in lin["riwayat_vaksin"]:
             tgl_v = _to_date(rec.get("tanggal"))
-            if tgl_v is None or tgl_v < tgl_masuk:
+            if tgl_v is None or tgl_v < tgl_masuk - timedelta(days=HISTORY_GRACE_BEFORE_ENTRY):
                 continue
             combined = " ".join(
                 part for part in (
@@ -669,7 +674,13 @@ def evaluasi_vaksin_kandang(
             if rule["tipe"] == "umur":
                 target_age = rule["umur_hari"]
                 due_date = tgl_masuk + timedelta(days=target_age)
-                check_since = tgl_masuk + timedelta(days=max(0, target_age - AGE_MATCH_TOLERANCE_EARLY))
+                if target_age <= 35:
+                    check_since = tgl_masuk - timedelta(days=HISTORY_GRACE_BEFORE_ENTRY)
+                else:
+                    check_since = max(
+                        tgl_masuk - timedelta(days=HISTORY_GRACE_BEFORE_ENTRY),
+                        tgl_masuk + timedelta(days=max(0, target_age - AGE_MATCH_TOLERANCE_EARLY)),
+                    )
                 prefix = "perkiraan " if rule.get("perkiraan_umur") else ""
                 patokan_teks = f"{prefix}umur {target_age} hari (masuk {tgl_masuk:%d-%m-%Y})"
 
@@ -685,16 +696,24 @@ def evaluasi_vaksin_kandang(
                     continue
 
                 if anchor_age is not None:
-                    low = tgl_masuk + timedelta(days=max(0, anchor_age - ANCHOR_WINDOW_BEFORE))
-                    high = tgl_masuk + timedelta(days=anchor_age + ANCHOR_WINDOW_AFTER)
+                    target_anchor = tgl_masuk + timedelta(days=anchor_age)
+                    low = target_anchor - timedelta(days=ANCHOR_WINDOW_BEFORE)
+                    high = target_anchor + timedelta(days=ANCHOR_WINDOW_AFTER)
                     in_window = [d for d in anchor_dates if low <= d <= high]
-                    anchor_date = in_window[-1] if in_window else anchor_dates[-1]
+                    if in_window:
+                        # Pilih dosis terdekat dengan umur acuan agar booster lama/berikutnya tidak memicu ulang
+                        anchor_date = min(in_window, key=lambda d: abs((d - target_anchor).days))
+                    else:
+                        closest = min(anchor_dates, key=lambda d: abs((d - target_anchor).days))
+                        if abs((closest - target_anchor).days) > ANCHOR_WINDOW_AFTER + 10:
+                            continue
+                        anchor_date = closest
                 else:
                     anchor_date = anchor_dates[-1]
 
                 due_date = anchor_date + timedelta(days=jeda)
-                # Toleransi 1 hari sebelum tanggal acuan bila urutan input lapangan terbalik
-                check_since = anchor_date - timedelta(days=1)
+                # Toleransi 3 hari sebelum tanggal acuan bila urutan input lapangan terbalik
+                check_since = anchor_date - timedelta(days=3)
                 umur_saat_acuan = (anchor_date - tgl_masuk).days
                 patokan_teks = (
                     f"{jeda} hari setelah {anchor_name} "
@@ -710,6 +729,10 @@ def evaluasi_vaksin_kandang(
                     d >= check_since and cocok_nama_vaksin(tv, txt)
                     for d, txt in parsed_history
                 )
+                # Untuk aturan umur turunan acuan, bila sudah tercatat di riwayat batch sejak masuk
+                # maka jangan tampilkan ulang.
+                if not sudah and rule.get("turunan_acuan"):
+                    sudah = any(cocok_nama_vaksin(tv, txt) for _, txt in parsed_history)
                 if not sudah:
                     belum_nama.append(tv)
                     belum_label.append(_format_target_label(tv, sources))
@@ -748,7 +771,7 @@ def evaluasi_vaksin_kandang(
                 "sources": {k: v for k, v in sources.items() if k in belum_nama},
             })
 
-            if sisa_hari <= 0:
+            if sisa_hari < 0:
                 risk = "tinggi" if sisa_hari <= -7 else "sedang"
                 peringatan_scan.append({
                     "id": f"vaksin-{stable_id}",
