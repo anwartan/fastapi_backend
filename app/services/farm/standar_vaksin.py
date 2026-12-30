@@ -29,6 +29,7 @@ from app.model.farm.ayammini import Ayammini
 from app.model.farm.ayamvaksin import Ayamvaksin
 from app.model.farm.datakandang import Datakandang
 from app.model.farm.mskanakayam import Mskanakayam
+from app.model.farm.telurpro import Telurpro
 from app.services.farm import pakan_muda as pm
 from app.services.farm.farm_query_engine import _to_date
 
@@ -195,20 +196,16 @@ def _clean_vaccine_name(raw: str) -> str:
     text = re.sub(r"(?i)\s+(?:diulang\s+|ulang(?:i|an)?\s+)?(?:setiap|tiap|per|every)\s*(?:\d{1,3}\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?|tahun|thn|years?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:setiap|tiap|every)\s*$", "", text)
     text = re.sub(r"(?i)\s+(?:artinya|ket(?:erangan)?|note|catatan)\b.*$", "", text)
-    # Format "ND LS Live/Ajs": teks setelah slash adalah distributor,
-    # bukan vaksin kedua. Buang hanya suffix distributor tersebut dari nama.
-    text = re.sub(r"\s*/\s*[A-Za-z][A-Za-z0-9 ._-]{0,24}(?=\s*\*\s*(?:\d{1,2}|[ur])\b|$)", "", text, flags=re.IGNORECASE)
     text = text.strip(" \t\r\n.,;:-/")
     return re.sub(r"\s+", " ", text)
 
 
 def _split_target_vaccines(raw: str) -> list[str]:
-    """Pisahkan kombinasi vaksin; slash tanpa spasi adalah penanda distributor."""
+    """Pisahkan kombinasi vaksin seperti 'IB 120 - IB Varian' menjadi daftar."""
     cleaned = _clean_vaccine_name(raw)
     if not cleaned:
         return []
-    # Jangan split '/' karena suffix seperti /Ajs adalah distributor.
-    parts = re.split(r"\s+(?:[-+&]|dan|and)\s+|\s*[,;+]\s*", cleaned, flags=re.IGNORECASE)
+    parts = re.split(r"\s+(?:[-+/&]|dan|and)\s+|\s*[,;/+]\s*", cleaned, flags=re.IGNORECASE)
     hasil: list[str] = []
     seen: set[str] = set()
     for part in parts:
@@ -420,6 +417,31 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
             continue
         nomor = row.get("nomor", row.get("Nomor", idx))
 
+        # --- POLA PRODUKSI: "setelah persen produksi mulai dari 25%-40% vaksin ..." ---
+        # Ini bukan jadwal umur dan bukan relasi setelah vaksin lain.
+        m_prod = re.search(
+            r"(?i)(?:setelah\s+)?(?:persen(?:tase)?\s+)?produksi\s+(?:mulai\s+)?(?:dari\s+)?(\d{1,3})\s*%\s*(?:-|sampai(?:\s+dengan)?|s\s*d)\s*(\d{1,3})\s*%\s*(?:baru\s+)?vaksin(?:asi)?\s+(.+)$",
+            full_text,
+        )
+        if m_prod:
+            min_pct = float(m_prod.group(1))
+            max_pct = float(m_prod.group(2))
+            targets = _split_target_vaccines(m_prod.group(3))
+            if 0 <= min_pct <= max_pct <= 100 and targets:
+                _tambah({
+                    "nomor": nomor,
+                    "tipe": "produksi",
+                    "produksi_min_persen": min_pct,
+                    "produksi_max_persen": max_pct,
+                    "target_vaksin": targets,
+                    "sources": _extract_sources(full_text, targets),
+                    "teks_asli": full_text,
+                    "anchor_vaksin": None,
+                    "jeda_hari": None,
+                    "umur_hari": None,
+                })
+                continue
+
         # --- POLA 1: "5 days / 1 bulan setelah Vaksin ND LS Live di 40 an day baru vaksin IB 120 - IB Varian..." ---
         m_rel = re.search(
             r"(?i)(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:setelah|sesudah|after)\s+"
@@ -540,6 +562,34 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         # Jangan pernah salah tafsir kalimat "X hari setelah ..." sebagai aturan umur X hari
         if re.search(r"(?i)\b(?:setelah|sesudah|after)\b", full_text):
             continue
+
+        # --- POLA 2A: rentang umur eksplisit, mis. "42-45 day Vaksin ..." ---
+        # Simpan awal rentang sebagai tanggal mulai due; status tidak boleh aktif
+        # sebelum batas bawah rentang tercapai.
+        m_age_range = re.search(
+            r"(?i)(?:umur\s+|usia\s+|hari\s+ke[-\s]*)?(\d{1,3})\s*-\s*(\d{1,3})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:vaksin(?:asi)?|vaccine|:|-)?\s*([A-Za-z0-9][^.\n;]{2,80})",
+            full_text,
+        )
+        if m_age_range:
+            umur_awal = _unit_to_days(int(m_age_range.group(1)), m_age_range.group(3))
+            umur_akhir = _unit_to_days(int(m_age_range.group(2)), m_age_range.group(3))
+            targets = _split_target_vaccines(m_age_range.group(4))
+            if 0 <= umur_awal <= umur_akhir <= 365 and targets:
+                _tambah({
+                    "nomor": nomor,
+                    "tipe": "umur",
+                    "umur_hari": umur_awal,
+                    "umur_hari_akhir": umur_akhir,
+                    "perkiraan_umur": False,
+                    "anchor_vaksin": None,
+                    "anchor_umur_hari": None,
+                    "jeda_hari": None,
+                    "target_vaksin": targets,
+                    "sources": _extract_sources(full_text, targets),
+                    "teks_asli": full_text,
+                    "turunan_acuan": False,
+                })
+                continue
 
         # --- POLA 2: Berbasis umur langsung (hari, minggu, bulan) ---
         age_patterns = (
@@ -808,6 +858,22 @@ def evaluasi_vaksin_kandang(
     aturan = parse_aturan_vaksin(standar_rows)
     lineages, kandang_data = _build_lineages(session)
 
+    # Telurpro menyimpan Persen dan Tgl; ambil tanggal pertama produksi melewati
+    # ambang minimum. Jika data sudah melewati batas atas, vaksin tetap perlu
+    # diproses (jangan sampai jendela 25%-40% terlewat hanya karena scan terlambat).
+    produksi_rows: list[dict[str, Any]] = []
+    try:
+        produksi_rows = [
+            {"tanggal": _to_date(r.Tgl), "persen": float(r.Persen)}
+            for r in session.exec(sa_select(Telurpro)).all()
+            if r.Tgl and r.Persen is not None and _to_date(r.Tgl) is not None
+        ]
+        produksi_rows.sort(key=lambda x: x["tanggal"])
+    except Exception:
+        # Kegagalan membaca data produksi tidak boleh mengubah aturan menjadi
+        # aturan umur atau membuat pengingat palsu. Rule produksi akan dilewati.
+        produksi_rows = []
+
     pengingat: list[dict[str, Any]] = []
     peringatan_scan: list[dict[str, Any]] = []
     terlewat_lama_count = 0
@@ -853,7 +919,20 @@ def evaluasi_vaksin_kandang(
             patokan_teks = ""
             check_since: date = tgl_masuk
 
-            if rule["tipe"] == "umur":
+            if rule["tipe"] == "produksi":
+                ambang = float(rule.get("produksi_min_persen", 25))
+                pemicu = next((r for r in produksi_rows if r["persen"] >= ambang), None)
+                if pemicu is None:
+                    # Belum mencapai produksi minimal: nomor 14 belum aktif.
+                    continue
+                due_date = pemicu["tanggal"]
+                check_since = due_date
+                patokan_teks = (
+                    f"produksi mencapai {pemicu['persen']:g}% "
+                    f"(ambang {ambang:g}%; tgl {due_date:%d-%m-%Y})"
+                )
+
+            elif rule["tipe"] == "umur":
                 target_age = rule["umur_hari"]
                 due_date = tgl_masuk + timedelta(days=target_age)
                 if target_age <= 60:
@@ -865,7 +944,11 @@ def evaluasi_vaksin_kandang(
                         tgl_masuk + timedelta(days=max(0, target_age - AGE_MATCH_TOLERANCE_EARLY)),
                     )
                 prefix = "perkiraan " if rule.get("perkiraan_umur") else ""
-                patokan_teks = f"{prefix}umur {target_age} hari (masuk {tgl_masuk:%d-%m-%Y})"
+                umur_akhir = rule.get("umur_hari_akhir")
+                rentang_label = (
+                    f"-{umur_akhir} hari" if umur_akhir is not None and umur_akhir != target_age else ""
+                )
+                patokan_teks = f"{prefix}umur {target_age}{rentang_label} (masuk {tgl_masuk:%d-%m-%Y})"
 
             elif rule["tipe"] == "setelah_vaksin":
                 anchor_name = rule["anchor_vaksin"]
@@ -897,6 +980,42 @@ def evaluasi_vaksin_kandang(
                     })
                 if not anchor_dates:
                     continue
+
+                # PENTING: jika anchor adalah dosis bernomor (contoh *2),
+                # validasi terhadap jadwal umur dosis tersebut. Ini mencegah
+                # riwayat dua catatan generik membuat kelompok umur 27 hari
+                # melompat ke nomor 9 sebelum jadwal ND LS Live *2 (42-45 hari).
+                if anchor_order and anchor_order.startswith("n:"):
+                    anchor_required = int(anchor_order[2:])
+                    prerequisite_rules = [
+                        ar for ar in aturan
+                        if ar.get("tipe") == "umur"
+                        and any(
+                            _extract_dose_tag(at) == f"n:{anchor_required}"
+                            and cocok_nama_vaksin(anchor_name, at)
+                            for at in ar.get("target_vaksin", [])
+                        )
+                    ]
+                    if prerequisite_rules:
+                        prerequisite_ages = [
+                            int(ar["umur_hari"]) for ar in prerequisite_rules
+                            if ar.get("umur_hari") is not None
+                        ]
+                        if not prerequisite_ages:
+                            continue
+                        prerequisite_age = min(prerequisite_ages)
+                        # Dosis acuan belum mungkin sah sebelum rentang umur
+                        # programnya. Toleransi 7 hari hanya untuk variasi input.
+                        if umur_hari < max(0, prerequisite_age - ANCHOR_WINDOW_BEFORE):
+                            continue
+                        prerequisite_date = tgl_masuk + timedelta(days=prerequisite_age)
+                        anchor_dates = [
+                            d for d in anchor_dates
+                            if prerequisite_date - timedelta(days=ANCHOR_WINDOW_BEFORE)
+                            <= d <= prerequisite_date + timedelta(days=ANCHOR_WINDOW_AFTER)
+                        ]
+                        if not anchor_dates:
+                            continue
 
                 if anchor_age is not None:
                     # Jangan pernah picu aturan umur 40-an pada kandang yang masih jauh lebih muda
@@ -942,14 +1061,34 @@ def evaluasi_vaksin_kandang(
                         or len(matching_dates) >= required_count
                     )
                 elif dose_tag == "u":
-                    # *u / *r = berulang: jika ada interval (mis. setiap 30 hari / tiap 1 bulan),
-                    # hitung jadwal berikutnya dari tanggal vaksin terakhir.
-                    if repeat_interval and matching_dates:
-                        next_due = matching_dates[-1] + timedelta(days=repeat_interval)
+                    # *U/*R adalah program berulang, bukan dosis yang harus diberikan
+                    # pada hari yang sama dengan vaksin acuan (jeda 0 hari).
+                    # Jika belum ada riwayat vaksin berulang, dosis pertama program
+                    # dijadwalkan setelah interval pengulangan dari tanggal acuan.
+                    # Jika sudah ada riwayat, jadwal berikutnya dihitung dari dosis
+                    # berulang terakhir yang benar-benar tercatat.
+                    if repeat_interval:
+                        basis_date = matching_dates[-1] if matching_dates else due_date
+                        next_due = basis_date + timedelta(days=repeat_interval)
                         effective_due = next_due
                         sisa_repeat = (next_due - hari_ini).days
                         sudah = sisa_repeat > upcoming_days
+                        if not matching_dates:
+                            patokan_teks = (
+                                f"{repeat_interval} hari setelah {anchor_name} "
+                                f"(tgl {anchor_date:%d-%m-%Y}); jadwal awal program berulang"
+                            ) if rule["tipe"] == "setelah_vaksin" else (
+                                f"umur {rule['umur_hari']} hari + interval pengulangan "
+                                f"{repeat_interval} hari"
+                            )
+                        elif rule["tipe"] == "setelah_vaksin":
+                            patokan_teks = (
+                                f"{repeat_interval} hari setelah {tv} terakhir "
+                                f"(tgl {matching_dates[-1]:%d-%m-%Y})"
+                            )
                     elif matching_dates:
+                        # Tanpa interval eksplisit, riwayat hanya dianggap memenuhi
+                        # siklus berjalan jika dosisnya masih dalam jendela 14 hari.
                         recurring_since = due_date - timedelta(days=14)
                         sudah = any(d >= recurring_since for d in matching_dates)
                     else:
