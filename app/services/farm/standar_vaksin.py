@@ -190,7 +190,8 @@ def _clean_vaccine_name(raw: str) -> str:
     text = str(raw or "").strip()
     text = re.split(r"(?i)(?:[.;,]\s*)?\b(?:source|sumber)\b", text)[0]
     text = re.sub(r"\([^)]*PT\.?[^)]*\)", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?i)^(?:baru\s+|lalu\s+|kemudian\s+)?(?:di\s+)?(?:vaksin(?:asi)?|vaccine)\s+", "", text)
+    text = re.sub(r"(?i)^(?:(?:baru|lalu|kemudian)\s+)?(?:program\s+)?(?:di\s+)?(?:vaksin(?:asi)?|vaccine)\s+", "", text)
+    text = re.sub(r"(?i)^program\s+", "", text)
     text = re.sub(r"(?i)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+)?\d{1,3}\s*(?:-?\s*an\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:diulang\s+|ulang(?:i|an)?\s+)?(?:setiap|tiap|per|every)\s*(?:\d{1,3}\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?|tahun|thn|years?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:setiap|tiap|every)\s*$", "", text)
@@ -940,15 +941,24 @@ def evaluasi_vaksin_kandang(
                 elif dose_tag == "u":
                     # *u / *r = berulang: jika ada interval (mis. setiap 30 hari / tiap 1 bulan),
                     # hitung jadwal berikutnya dari tanggal vaksin terakhir.
-                    if repeat_interval and matching_dates:
-                        next_due = matching_dates[-1] + timedelta(days=repeat_interval)
+                    # *U dimulai setelah vaksin acuan. Catatan sebelum jadwal
+                    # pengulangan pertama tidak dihitung sebagai booster.
+                    if repeat_interval:
+                        repeat_dates = [d for d in matching_dates if d >= due_date]
+                        last_repeat = repeat_dates[-1] if repeat_dates else None
+                        next_due = (
+                            last_repeat + timedelta(days=repeat_interval)
+                            if last_repeat is not None else due_date
+                        )
                         effective_due = next_due
-                        sisa_repeat = (next_due - hari_ini).days
-                        sudah = sisa_repeat > upcoming_days
+                        sudah = last_repeat is not None and (
+                            (next_due - hari_ini).days > upcoming_days
+                        )
                     elif matching_dates:
                         recurring_since = due_date - timedelta(days=14)
                         sudah = any(d >= recurring_since for d in matching_dates)
                     else:
+                        sudah = False
                         sudah = False
                 else:
                     sudah = any(d >= check_since for d in matching_dates)
