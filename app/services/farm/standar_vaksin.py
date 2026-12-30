@@ -678,6 +678,15 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
     vax_by_mini: dict[str, list[dict[str, Any]]] = defaultdict(list)
     vax_by_kcl: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
+    # Urutkan sumber berdasarkan ID_Kcl lalu tanggal agar seluruh riwayat
+    # batch anak ayam terbaca deterministik (bukan urutan fisik tabel MariaDB).
+    vaccine_rows.sort(key=lambda row: (
+        _id(row.get("ID_Kcl")),
+        _date_iso(row.get("Tgl")) or "",
+        _id(row.get("ID_Mini")),
+        _id(row.get("ID_Bsr")),
+    ))
+
     for v in vaccine_rows:
         tgl_iso = _date_iso(v.get("Tgl")) or ""
         vaksin_txt = str(v.get("Vaksin") or "").strip()
@@ -702,22 +711,36 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
             vax_by_kcl[k_id].append(rec)
 
     def _collect_lineage_history(id_bsr: str, id_mini: str, id_kcl: str) -> list[dict[str, Any]]:
+        """Ambil riwayat dari ID_Kcl sebagai kunci utama.
+
+        Satu ID_Bsr/ID_Mini dapat menghubungkan beberapa batch/kelompok.
+        Menggabungkan ketiga pool dengan OR dapat membuat vaksin batch lain
+        terlihat seolah-olah sudah diberikan ke batch ini atau memicu jadwal
+        terlambat palsu. Karena tabel ayamvaksin mewajibkan ID_Kcl, gunakan
+        kecocokan tepat ID_Kcl; fallback hanya untuk lineage tanpa ID_Kcl.
+        """
+        if id_kcl:
+            candidates = list(vax_by_kcl.get(id_kcl, ()))
+        elif id_mini:
+            candidates = list(vax_by_mini.get(id_mini, ()))
+        elif id_bsr:
+            candidates = list(vax_by_bsr.get(id_bsr, ()))
+        else:
+            candidates = []
+
         seen: set[tuple[str, str, str, str]] = set()
         out: list[dict[str, Any]] = []
-        for pool, key in ((vax_by_bsr, id_bsr), (vax_by_mini, id_mini), (vax_by_kcl, id_kcl)):
-            if not key:
+        for rec in candidates:
+            sig = (
+                rec["tanggal"],
+                rec["vaksin"].casefold(),
+                rec["per_vaksin"].casefold(),
+                rec["ket_umum"].casefold(),
+            )
+            if sig in seen:
                 continue
-            for rec in pool.get(key, ()):
-                sig = (
-                    rec["tanggal"],
-                    rec["vaksin"].casefold(),
-                    rec["per_vaksin"].casefold(),
-                    rec["ket_umum"].casefold(),
-                )
-                if sig in seen:
-                    continue
-                seen.add(sig)
-                out.append(rec)
+            seen.add(sig)
+            out.append(rec)
         out.sort(key=lambda item: item.get("tanggal") or "", reverse=True)
         return out
 
