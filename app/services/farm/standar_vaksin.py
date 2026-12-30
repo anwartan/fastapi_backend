@@ -102,6 +102,30 @@ def _extract_dose_tag(text: str) -> str | None:
     return None
 
 
+def _record_matches_order(target: str, record_text: str, required_count: int) -> bool:
+    """Cek apakah catatan ayamvaksin menyebut nomor urutan secara eksplisit,
+    misalnya 'gumboro 1' / 'gumboro-1' / 'gumboro ke-2' / 'gumboro 2'."""
+    if not cocok_nama_vaksin(target, record_text):
+        return False
+    base_tokens = _norm_tokens(target)
+    if not base_tokens:
+        return False
+    raw = str(record_text or "").lower()
+    # 1) Penanda eksplisit (*2, ke-2, dosis 2, kedua, dst.)
+    if _extract_dose_tag(raw) == f"n:{required_count}":
+        return True
+    # 2) Angka langsung setelah nama vaksin di ayamvaksin (mis. 'gumboro 1', 'gumboro 2')
+    r_tokens = _norm_tokens(record_text)
+    target_str = str(required_count)
+    if target_str not in r_tokens:
+        return False
+    base_set = set(base_tokens)
+    for i, tok in enumerate(r_tokens):
+        if tok == target_str and i > 0 and r_tokens[i - 1] in base_set:
+            return True
+    return False
+
+
 def _extract_repeat_interval_days(text: str) -> int | None:
     """Ekstrak interval pengulangan (mis. 'setiap 30 hari', 'tiap 1 bulan', 'per 2 minggu')."""
     raw = _normalize_duration_text(str(text or "").lower())
@@ -826,9 +850,13 @@ def evaluasi_vaksin_kandang(
                     d for d, txt in parsed_history if cocok_nama_vaksin(tv, txt)
                 })
                 if dose_tag and dose_tag.startswith("n:"):
-                    # *1 sampai *N = urutan ke-N: cek minimal N tanggal berbeda di ayamvaksin
+                    # *1 sampai *N: cocok bila catatan menyebut angka urutannya (mis. 'gumboro 1'/'gumboro 2')
+                    # ATAU sudah tercatat minimal N tanggal berbeda di ayamvaksin.
                     required_count = int(dose_tag[2:])
-                    sudah = len(matching_dates) >= required_count
+                    sudah = (
+                        any(_record_matches_order(tv, txt, required_count) for _, txt in parsed_history)
+                        or len(matching_dates) >= required_count
+                    )
                 elif dose_tag == "u":
                     # *u / *r = berulang: jika ada interval (mis. setiap 30 hari / tiap 1 bulan),
                     # hitung jadwal berikutnya dari tanggal vaksin terakhir.
