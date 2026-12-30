@@ -200,17 +200,24 @@ def _clean_vaccine_name(raw: str) -> str:
 
 
 def _split_target_vaccines(raw: str) -> list[str]:
-    """Pisahkan kombinasi vaksin seperti 'IB 120 - IB Varian' menjadi daftar."""
+    """Pisahkan kombinasi vaksin seperti 'IB 120 - IB Varian' atau '(IB 120 - IB Varian) *1' menjadi daftar."""
     cleaned = _clean_vaccine_name(raw)
     if not cleaned:
         return []
+    group_tag = ""
+    m_group = re.fullmatch(r"\(([^()]+)\)\s*(\*\s*(?:\d{1,2}|[ur]))?", cleaned)
+    if m_group:
+        cleaned = m_group.group(1).strip()
+        group_tag = (m_group.group(2) or "").strip()
     parts = re.split(r"\s+(?:[-+/&]|dan|and)\s+|\s*[,;/+]\s*", cleaned, flags=re.IGNORECASE)
     hasil: list[str] = []
     seen: set[str] = set()
     for part in parts:
-        name = _clean_vaccine_name(part)
+        name = _clean_vaccine_name(part).strip("() ")
         if not name or len(name) < 2:
             continue
+        if group_tag and not _extract_dose_tag(name):
+            name = f"{name} {group_tag}"
         key = name.casefold()
         if key in _NOISE_WORDS or key in seen:
             continue
@@ -419,7 +426,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         # --- POLA 1: "5 days / 1 bulan setelah Vaksin ND LS Live di 40 an day baru vaksin IB 120 - IB Varian..." ---
         m_rel = re.search(
             r"(?i)(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:setelah|sesudah|after)\s+"
-            r"(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
+            r"(?:vaksin(?:asi)?\s+)?([A-Za-z0-9(][A-Za-z0-9\s\-/+*()]{1,45}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
             r"([A-Za-z0-9][^.\n;]{2,90})",
@@ -463,7 +470,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
 
         # --- POLA 1B: "setelah vaksin X, Y hari/minggu/bulan kemudian vaksin Z" ---
         m_rel_alt = re.search(
-            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
+            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9(][A-Za-z0-9\s\-/+*()]{1,45}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
             r"[,;\s]+(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:kemudian|setelahnya|later)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
@@ -508,7 +515,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
 
         # --- POLA 1C: "setelah vaksin X baru vaksin Y" (tanpa angka jeda hari) ---
         m_rel_no_days = re.search(
-            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
+            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9(][A-Za-z0-9\s\-/+*()]{1,45}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
             r"\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?([A-Za-z0-9][^.\n;]{2,90})",
             full_text,
@@ -586,6 +593,64 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         r for r in aturan
         if not (r.get("turunan_acuan") and all(t.casefold() in explicit_anchors for t in r["target_vaksin"]))
     ]
+
+    def _anchor_target_match_score(anchor: str, target: str) -> int:
+        """Skor kecocokan nama acuan ke target aturan sebelumnya (0 = tidak cocok).
+
+        Skor lebih tinggi = kecocokan lebih spesifik, sehingga 'AI Kill *1' memilih
+        aturan 'AI Kill *1' (bukan 'ND AI Kill *1').
+        """
+        a_tag = _extract_dose_tag(anchor)
+        t_tag = _extract_dose_tag(target)
+        if a_tag and a_tag.startswith("n:") and t_tag and t_tag != a_tag:
+            return 0
+        a_tokens = _norm_tokens(anchor)
+        t_tokens = _norm_tokens(target)
+        if not a_tokens or not t_tokens:
+            return 0
+        if a_tokens == t_tokens:
+            return 3 if (a_tag == t_tag) else 2
+        if "(" in anchor or ")" in anchor:
+            for p in _split_target_vaccines(anchor):
+                if _norm_tokens(p) == t_tokens and (not a_tag or not t_tag or a_tag == t_tag):
+                    return 2
+        return 0
+
+    def _rule_nomor_num(rule: dict[str, Any]) -> int:
+        m = re.search(r"\d+", str(rule.get("nomor") or ""))
+        return int(m.group(0)) if m else 0
+
+    # Propagasi umur acuan berantai antar baris standard_vaksin (maks 8 pass)
+    for _ in range(8):
+        changed = False
+        for rule in aturan:
+            if rule["tipe"] != "setelah_vaksin" or rule.get("anchor_umur_hari") is not None:
+                continue
+            anchor = rule.get("anchor_vaksin") or ""
+            if not anchor:
+                continue
+            cur_no = _rule_nomor_num(rule)
+            best_score = 0
+            best_age: int | None = None
+            best_no = -1
+            for cand in aturan:
+                if cand is rule or cand.get("umur_hari") is None:
+                    continue
+                cand_no = _rule_nomor_num(cand)
+                if cur_no and cand_no and cand_no >= cur_no:
+                    continue
+                for tv in cand.get("target_vaksin") or []:
+                    sc = _anchor_target_match_score(anchor, tv)
+                    if sc > best_score or (sc == best_score and sc > 0 and cand_no > best_no):
+                        best_score = sc
+                        best_age = int(cand["umur_hari"])
+                        best_no = cand_no
+            if best_age is not None:
+                rule["anchor_umur_hari"] = best_age
+                rule["umur_hari"] = best_age + int(rule.get("jeda_hari") or 0)
+                changed = True
+        if not changed:
+            break
 
     aturan.sort(key=lambda r: (
         r["umur_hari"] if r.get("umur_hari") is not None else 9999,
