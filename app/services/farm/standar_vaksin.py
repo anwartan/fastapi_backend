@@ -35,7 +35,7 @@ from app.services.farm.farm_query_engine import _to_date
 MAX_OVERDUE_DAYS = 14
 UPCOMING_DAYS = 14
 AGE_MATCH_TOLERANCE_EARLY = 30
-ANCHOR_WINDOW_BEFORE = 20
+ANCHOR_WINDOW_BEFORE = 7
 ANCHOR_WINDOW_AFTER = 25
 HISTORY_GRACE_BEFORE_ENTRY = 3
 
@@ -716,18 +716,17 @@ def evaluasi_vaksin_kandang(
                     continue
 
                 if anchor_age is not None:
+                    # Jangan pernah picu aturan umur 40-an pada kandang yang masih jauh lebih muda
+                    if umur_hari < max(0, anchor_age - ANCHOR_WINDOW_BEFORE):
+                        continue
                     target_anchor = tgl_masuk + timedelta(days=anchor_age)
                     low = target_anchor - timedelta(days=ANCHOR_WINDOW_BEFORE)
                     high = target_anchor + timedelta(days=ANCHOR_WINDOW_AFTER)
                     in_window = [d for d in anchor_dates if low <= d <= high]
-                    if in_window:
-                        # Pilih dosis terdekat dengan umur acuan agar booster berikutnya tidak memicu ulang
-                        anchor_date = min(in_window, key=lambda d: abs((d - target_anchor).days))
-                    else:
-                        closest = min(anchor_dates, key=lambda d: abs((d - target_anchor).days))
-                        if abs((closest - target_anchor).days) > ANCHOR_WINDOW_AFTER + 10:
-                            continue
-                        anchor_date = closest
+                    if not in_window:
+                        continue
+                    # Pilih dosis terdekat dengan umur acuan agar booster berikutnya tidak memicu ulang
+                    anchor_date = min(in_window, key=lambda d: abs((d - target_anchor).days))
                 else:
                     anchor_date = anchor_dates[-1]
 
