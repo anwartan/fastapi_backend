@@ -34,7 +34,7 @@ from app.services.farm.farm_query_engine import _to_date
 
 MAX_OVERDUE_DAYS = 14
 UPCOMING_DAYS = 14
-AGE_MATCH_TOLERANCE_EARLY = 21
+AGE_MATCH_TOLERANCE_EARLY = 30
 ANCHOR_WINDOW_BEFORE = 20
 ANCHOR_WINDOW_AFTER = 25
 HISTORY_GRACE_BEFORE_ENTRY = 3
@@ -94,7 +94,7 @@ def _clean_vaccine_name(raw: str) -> str:
     text = re.split(r"(?i)(?:[.;,]\s*)?\b(?:source|sumber)\b", text)[0]
     text = re.sub(r"\([^)]*PT\.?[^)]*\)", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?i)^(?:baru\s+|lalu\s+|kemudian\s+)?(?:di\s+)?(?:vaksin(?:asi)?|vaccine)\s+", "", text)
-    text = re.sub(r"(?i)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+)?\d{1,3}\s*(?:-?\s*an\s*)?(?:hari|days?)\b.*$", "", text)
+    text = re.sub(r"(?i)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+)?\d{1,3}\s*(?:-?\s*an\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:artinya|ket(?:erangan)?|note|catatan)\b.*$", "", text)
     text = text.strip(" \t\r\n.,;:-/")
     return re.sub(r"\s+", " ", text)
@@ -250,6 +250,22 @@ def _row_text(row: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _unit_to_days(angka: int, satuan: str) -> int:
+    s = (satuan or "").strip().lower()
+    if s.startswith(("bln", "bulan", "month")):
+        return angka * 30
+    if s.startswith(("mgg", "minggu", "week")):
+        return angka * 7
+    return angka
+
+
+def _normalize_duration_text(text: str) -> str:
+    """Normalisasi 'sebulan'/'seminggu' menjadi angka + satuan agar regex konsisten."""
+    out = re.sub(r"(?i)\bsebulan\b", "1 bulan", text)
+    out = re.sub(r"(?i)\bseminggu\b", "1 minggu", out)
+    return out
+
+
 def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Ubah baris teks bebas di ``standard_vaksin`` menjadi aturan terstruktur."""
     aturan: list[dict[str, Any]] = []
@@ -269,25 +285,25 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         aturan.append(rule)
 
     for idx, row in enumerate(standar_rows, start=1):
-        full_text = _row_text(row)
+        full_text = _normalize_duration_text(_row_text(row))
         if not full_text:
             continue
         nomor = row.get("nomor", row.get("Nomor", idx))
 
-        # --- POLA 1: "5 days setelah Vaksin ND LS Live di 40 an day baru vaksin IB 120 - IB Varian..." ---
+        # --- POLA 1: "5 days / 1 bulan setelah Vaksin ND LS Live di 40 an day baru vaksin IB 120 - IB Varian..." ---
         m_rel = re.search(
-            r"(?i)(\d{1,2})\s*(?:hari|days?)\s*(?:setelah|sesudah|after)\s+"
+            r"(?i)(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:setelah|sesudah|after)\s+"
             r"(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+]{1,40}?)"
-            r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(?:hari|days?)?)?"
+            r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
             r"([A-Za-z0-9][^.\n;]{2,90})",
             full_text,
         )
         if m_rel:
-            jeda = int(m_rel.group(1))
-            anchor_raw = _clean_vaccine_name(m_rel.group(2))
-            anchor_age = int(m_rel.group(3)) if m_rel.group(3) else None
-            targets = _split_target_vaccines(m_rel.group(4))
+            jeda = _unit_to_days(int(m_rel.group(1)), m_rel.group(2))
+            anchor_raw = _clean_vaccine_name(m_rel.group(3))
+            anchor_age = _unit_to_days(int(m_rel.group(4)), m_rel.group(5) or "hari") if m_rel.group(4) else None
+            targets = _split_target_vaccines(m_rel.group(6))
             if 0 < jeda <= 60 and anchor_raw and targets:
                 sources = _extract_sources(full_text, targets)
                 if anchor_age is not None and 0 < anchor_age <= 180:
@@ -319,20 +335,20 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                 })
                 continue
 
-        # --- POLA 1B: "setelah vaksin X, Y hari kemudian vaksin Z" ---
+        # --- POLA 1B: "setelah vaksin X, Y hari/minggu/bulan kemudian vaksin Z" ---
         m_rel_alt = re.search(
             r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+]{1,40}?)"
-            r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(?:hari|days?)?)?"
-            r"[,;\s]+(\d{1,2})\s*(?:hari|days?)\s*(?:kemudian|setelahnya|later)?"
+            r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
+            r"[,;\s]+(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:kemudian|setelahnya|later)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
             r"([A-Za-z0-9][^.\n;]{2,90})",
             full_text,
         )
         if m_rel_alt:
             anchor_raw = _clean_vaccine_name(m_rel_alt.group(1))
-            anchor_age = int(m_rel_alt.group(2)) if m_rel_alt.group(2) else None
-            jeda = int(m_rel_alt.group(3))
-            targets = _split_target_vaccines(m_rel_alt.group(4))
+            anchor_age = _unit_to_days(int(m_rel_alt.group(2)), m_rel_alt.group(3) or "hari") if m_rel_alt.group(2) else None
+            jeda = _unit_to_days(int(m_rel_alt.group(4)), m_rel_alt.group(5))
+            targets = _split_target_vaccines(m_rel_alt.group(6))
             if 0 < jeda <= 60 and anchor_raw and targets:
                 sources = _extract_sources(full_text, targets)
                 if anchor_age is not None and 0 < anchor_age <= 180:
@@ -364,22 +380,25 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                 })
                 continue
 
-        # --- POLA 2: Berbasis umur langsung ---
+        # --- POLA 2: Berbasis umur langsung (hari, minggu, bulan) ---
         age_patterns = (
-            r"(?i)(?:umur\s+|usia\s+|hari\s+ke[-\s]*|day\s*)?(\d{1,3})\s*(?:-?\s*an\s*)?(?:hari|days?)\s*(?:vaksin(?:asi)?|vaccine|:|-)?\s*([A-Za-z0-9][^.\n;]{2,80})",
+            r"(?i)(?:umur\s+|usia\s+|hari\s+ke[-\s]*|day\s*)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:vaksin(?:asi)?|vaccine|:|-)?\s*([A-Za-z0-9][^.\n;]{2,80})",
             r"(?i)(?:day|hari\s+ke)[-\s]*(\d{1,3})\s*(?:vaksin(?:asi)?|vaccine|:|-)?\s*([A-Za-z0-9][^.\n;]{2,80})",
-            r"(?i)(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+]{1,45}?)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+|hari\s+ke[-\s]*|day\s*)(\d{1,3})\s*(?:-?\s*an\s*)?(?:hari|days?)",
+            r"(?i)(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+]{1,45}?)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+|hari\s+ke[-\s]*|day\s*)(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)",
         )
         for pat_idx, pat in enumerate(age_patterns):
             m_age = re.search(pat, full_text)
             if not m_age:
                 continue
-            if pat_idx < 2:
+            if pat_idx == 0:
+                umur = _unit_to_days(int(m_age.group(1)), m_age.group(2))
+                target_raw = m_age.group(3)
+            elif pat_idx == 1:
                 umur = int(m_age.group(1))
                 target_raw = m_age.group(2)
             else:
                 target_raw = m_age.group(1)
-                umur = int(m_age.group(2))
+                umur = _unit_to_days(int(m_age.group(2)), m_age.group(3))
             if not (0 <= umur <= 365):
                 continue
             targets = _split_target_vaccines(target_raw)
@@ -674,7 +693,8 @@ def evaluasi_vaksin_kandang(
             if rule["tipe"] == "umur":
                 target_age = rule["umur_hari"]
                 due_date = tgl_masuk + timedelta(days=target_age)
-                if target_age <= 35:
+                if target_age <= 60:
+                    # Termasuk aturan 1 bulan (30 hari): cek seluruh riwayat batch sejak masuk
                     check_since = tgl_masuk - timedelta(days=HISTORY_GRACE_BEFORE_ENTRY)
                 else:
                     check_since = max(
@@ -701,7 +721,7 @@ def evaluasi_vaksin_kandang(
                     high = target_anchor + timedelta(days=ANCHOR_WINDOW_AFTER)
                     in_window = [d for d in anchor_dates if low <= d <= high]
                     if in_window:
-                        # Pilih dosis terdekat dengan umur acuan agar booster lama/berikutnya tidak memicu ulang
+                        # Pilih dosis terdekat dengan umur acuan agar booster berikutnya tidak memicu ulang
                         anchor_date = min(in_window, key=lambda d: abs((d - target_anchor).days))
                     else:
                         closest = min(anchor_dates, key=lambda d: abs((d - target_anchor).days))
@@ -729,8 +749,6 @@ def evaluasi_vaksin_kandang(
                     d >= check_since and cocok_nama_vaksin(tv, txt)
                     for d, txt in parsed_history
                 )
-                # Untuk aturan umur turunan acuan, bila sudah tercatat di riwayat batch sejak masuk
-                # maka jangan tampilkan ulang.
                 if not sudah and rule.get("turunan_acuan"):
                     sudah = any(cocok_nama_vaksin(tv, txt) for _, txt in parsed_history)
                 if not sudah:
@@ -771,7 +789,7 @@ def evaluasi_vaksin_kandang(
                 "sources": {k: v for k, v in sources.items() if k in belum_nama},
             })
 
-            if sisa_hari < 0:
+            if sisa_hari <= 0:
                 risk = "tinggi" if sisa_hari <= -7 else "sedang"
                 peringatan_scan.append({
                     "id": f"vaksin-{stable_id}",
