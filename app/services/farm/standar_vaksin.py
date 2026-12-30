@@ -392,7 +392,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         # --- POLA 1: "5 days / 1 bulan setelah Vaksin ND LS Live di 40 an day baru vaksin IB 120 - IB Varian..." ---
         m_rel = re.search(
             r"(?i)(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:setelah|sesudah|after)\s+"
-            r"(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+]{1,40}?)"
+            r"(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
             r"([A-Za-z0-9][^.\n;]{2,90})",
@@ -436,7 +436,7 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
 
         # --- POLA 1B: "setelah vaksin X, Y hari/minggu/bulan kemudian vaksin Z" ---
         m_rel_alt = re.search(
-            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+]{1,40}?)"
+            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
             r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
             r"[,;\s]+(\d{1,2})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\s*(?:kemudian|setelahnya|later)?"
             r"(?:\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?|\s*(?:->|:|,|;|\s+vaksin(?:asi)?\s+))"
@@ -478,6 +478,37 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
                     "turunan_acuan": False,
                 })
                 continue
+
+        # --- POLA 1C: "setelah vaksin X baru vaksin Y" (tanpa angka jeda hari) ---
+        m_rel_no_days = re.search(
+            r"(?i)(?:setelah|sesudah|after)\s+(?:vaksin(?:asi)?\s+)?([A-Za-z0-9][A-Za-z0-9\s\-/+*]{1,40}?)"
+            r"(?:\s+(?:di|pada)\s+(?:umur\s+|usia\s+)?(\d{1,3})\s*(?:-?\s*an\s*)?(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)?)?"
+            r"\s+(?:baru|lalu|kemudian|maka)\s+(?:(?:di\s+)?vaksin(?:asi)?\s+)?([A-Za-z0-9][^.\n;]{2,90})",
+            full_text,
+        )
+        if m_rel_no_days:
+            anchor_raw = _clean_vaccine_name(m_rel_no_days.group(1))
+            anchor_age = _unit_to_days(int(m_rel_no_days.group(2)), m_rel_no_days.group(3) or "hari") if m_rel_no_days.group(2) else None
+            targets = _split_target_vaccines(m_rel_no_days.group(4))
+            if anchor_raw and targets:
+                _tambah({
+                    "nomor": nomor,
+                    "tipe": "setelah_vaksin",
+                    "umur_hari": anchor_age,
+                    "perkiraan_umur": bool(re.search(r"(?i)\d{1,3}\s*-?\s*an\s*(?:hari|days?)", full_text)),
+                    "anchor_vaksin": anchor_raw,
+                    "anchor_umur_hari": anchor_age,
+                    "jeda_hari": 0,
+                    "target_vaksin": targets,
+                    "sources": _extract_sources(full_text, targets),
+                    "teks_asli": full_text,
+                    "turunan_acuan": False,
+                })
+                continue
+
+        # Jangan pernah salah tafsir kalimat "X hari setelah ..." sebagai aturan umur X hari
+        if re.search(r"(?i)\b(?:setelah|sesudah|after)\b", full_text):
+            continue
 
         # --- POLA 2: Berbasis umur langsung (hari, minggu, bulan) ---
         age_patterns = (
