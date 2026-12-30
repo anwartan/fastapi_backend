@@ -1080,7 +1080,12 @@ def evaluasi_vaksin_kandang(
         parsed_history: list[tuple[date, str]] = []
         for rec in lin["riwayat_vaksin"]:
             tgl_v = _to_date(rec.get("tanggal"))
-            if tgl_v is None or tgl_v < tgl_masuk - timedelta(days=HISTORY_GRACE_BEFORE_ENTRY):
+            if tgl_v is None:
+                continue
+            # Baris yang ID_Kcl-nya cocok exact milik batch ini selalu dihitung
+            # sebagai sumber utama ayamvaksin (jangan dibuang karena beda tanggal masuk).
+            same_kcl = bool(lin.get("id_kcl")) and rec.get("id_kcl") == lin.get("id_kcl")
+            if not same_kcl and tgl_v < tgl_masuk - timedelta(days=HISTORY_GRACE_BEFORE_ENTRY):
                 continue
             combined = " ".join(
                 part for part in (
@@ -1118,6 +1123,7 @@ def evaluasi_vaksin_kandang(
 
             due_date: date | None = None
             patokan_teks = ""
+            sumber_tanggal = ""
             check_since: date = tgl_masuk
 
             if rule["tipe"] == "produksi":
@@ -1134,9 +1140,10 @@ def evaluasi_vaksin_kandang(
                     continue
                 due_date = pemicu["tanggal"]
                 check_since = due_date - timedelta(days=3)
+                sumber_tanggal = "telurpro_persen"
                 patokan_teks = (
-                    f"produksi kandang mencapai {pemicu['persen']:g}% "
-                    f"(ambang {ambang:g}%; tgl {due_date:%d-%m-%Y})"
+                    f"jadwal hitung dari produksi kandang mencapai {pemicu['persen']:g}% "
+                    f"(ambang {ambang:g}%; tgl {due_date:%d-%m-%Y}); belum ada di ayamvaksin"
                 )
 
             elif rule["tipe"] == "umur":
@@ -1155,7 +1162,11 @@ def evaluasi_vaksin_kandang(
                 rentang_label = (
                     f"-{umur_akhir} hari" if umur_akhir is not None and umur_akhir != target_age else ""
                 )
-                patokan_teks = f"{prefix}umur {target_age}{rentang_label} (masuk {tgl_masuk:%d-%m-%Y})"
+                sumber_tanggal = "tgl_masuk_tambah_umur"
+                patokan_teks = (
+                    f"jadwal hitung {prefix}umur {target_age}{rentang_label} "
+                    f"dari TglMsk {tgl_masuk:%d-%m-%Y}; belum tercatat di ayamvaksin"
+                )
 
             elif rule["tipe"] == "setelah_vaksin":
                 anchor_name = rule["anchor_vaksin"]
@@ -1270,9 +1281,10 @@ def evaluasi_vaksin_kandang(
                 # Toleransi 3 hari sebelum tanggal acuan bila urutan input lapangan terbalik
                 check_since = anchor_date - timedelta(days=3)
                 umur_saat_acuan = (anchor_date - tgl_masuk).days
+                sumber_tanggal = "ayamvaksin_acuan_tambah_jeda"
                 patokan_teks = (
-                    f"{jeda} hari setelah {anchor_name} "
-                    f"(umur {umur_saat_acuan} hari, tgl {anchor_date:%d-%m-%Y})"
+                    f"{jeda} hari setelah {anchor_name} tercatat di ayamvaksin "
+                    f"(umur {umur_saat_acuan} hari, tgl acuan {anchor_date:%d-%m-%Y})"
                 )
             else:
                 continue
@@ -1280,12 +1292,14 @@ def evaluasi_vaksin_kandang(
             repeat_interval = _extract_repeat_interval_days(rule.get("teks_asli") or "")
             belum_nama: list[str] = []
             belum_label: list[str] = []
+            cocok_per_target: dict[str, list[str]] = {}
             effective_due = due_date
             for tv in targets:
                 dose_tag = _extract_dose_tag(tv)
                 matching_dates = sorted({
                     d for d, txt in parsed_history if cocok_nama_vaksin(tv, txt)
                 })
+                cocok_per_target[tv] = [d.isoformat() for d in matching_dates]
                 if dose_tag and dose_tag.startswith("n:"):
                     # *1 sampai *N: cocok bila catatan menyebut angka urutannya (mis. 'gumboro 1'/'gumboro 2')
                     # ATAU sudah tercatat minimal N tanggal berbeda di ayamvaksin.
@@ -1382,6 +1396,12 @@ def evaluasi_vaksin_kandang(
                 "id_kcl": lin.get("id_kcl") or None,
                 "silsilah": id_tag,
                 "tipe_aturan": rule["tipe"],
+                "sumber_tanggal": sumber_tanggal,
+                "cek_ayamvaksin": {
+                    "tanggal_cocok_target": {k: v for k, v in cocok_per_target.items() if k in belum_nama},
+                    "vaksin_terakhir_batch": parsed_history[-1][0].isoformat() if parsed_history else None,
+                    "jumlah_riwayat_batch": len(parsed_history),
+                },
                 "sources": {k: v for k, v in sources.items() if k in belum_nama},
             })
 
