@@ -787,25 +787,52 @@ def _detect_house_anomalies(
             "Kematian dihubungkan melalui Ayamklr.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
             "Produksi dihubungkan melalui Telurpro.ID = Ayam.ID, lalu dikelompokkan memakai Ayam.Kandang.",
             "Penurunan butir dihitung per hari pencatatan; Telurpro.Persen ditampilkan sebagai pendukung.",
-            "Standar makanan tidak digunakan untuk menilai persentase produksi telur. Tabel datapebanding tidak digunakan sebagai standar produksi telur.",
+            "Standar makanan tidak digunakan untuk menilai persentase produksi telur. Standar produksi telur mengacu pada tabel datapebanding bila dihitung terpisah.",
             "Hari tanpa baris tidak dianggap nol; jika kurang dari 14 tanggal pencatatan, hasil diberi status data pembanding belum cukup.",
         ],
     }
 
 
-def _vaccine_scan_summary(shared_context: dict[str, Any], start: date, end: date) -> dict[str, Any]:
-    """Ringkasan vaksin/obat dari tiga jalur ID yang sama dengan Chat."""
+def _vaccine_scan_summary(
+    shared_context: dict[str, Any],
+    start: date,
+    end: date,
+    evaluasi_vaksin: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ringkasan vaksin/obat serta evaluasi jadwal standar_vaksin."""
     summary = shared_context.get("ringkasan_periode_historis") or {}
     per_house = summary.get("vaksin_obat_per_kandang") or []
     unmapped = summary.get("catatan_vaksin_obat_tidak_terpetakan")
+    ev = evaluasi_vaksin or {}
+    aturan = ev.get("aturan") or []
+    pengingat = ev.get("pengingat") or []
     return {
-        "status": "diperiksa",
+        "status": "diperiksa" if ev else "riwayat_saja",
         "periode_mulai": start.isoformat(),
         "periode_sampai": end.isoformat(),
         "ringkasan_per_kandang": per_house,
         "jumlah_catatan_tidak_terpetakan": unmapped,
         "aturan": summary.get("aturan_pemetaan_vaksin_obat"),
-        "batasan": "Riwayat tercatat saja; status terlambat/belum waktunya tidak dinilai karena jadwal acuan belum tersedia.",
+        "jumlah_aturan_terbaca": len(aturan),
+        "jumlah_pengingat_aktif": len(pengingat),
+        "jumlah_peringatan_scan": len(ev.get("peringatan_scan") or []),
+        "jumlah_terlewat_lama_disaring": ev.get("terlewat_lama_count", 0),
+        "aturan_terbaca": [
+            {
+                "nomor": r.get("nomor"),
+                "tipe": r.get("tipe"),
+                "umur_hari": r.get("umur_hari"),
+                "anchor_vaksin": r.get("anchor_vaksin"),
+                "jeda_hari": r.get("jeda_hari"),
+                "target_vaksin": r.get("target_vaksin"),
+                "sources": r.get("sources"),
+            }
+            for r in aturan
+        ],
+        "catatan": (
+            "Jadwal vaksin dievaluasi dari tabel standard_vaksin dengan pewarisan riwayat "
+            "ID_Kcl/ID_Mini dan filter maksimal keterlambatan agar jadwal lama ratusan hari tidak membanjiri scan."
+        ),
     }
 
 
@@ -860,7 +887,13 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         "status": "belum_dinilai",
         "catatan": "Perbandingan gram/ekor membutuhkan validasi populasi dan umur per flock pada data produksi aktual.",
     }
-    vaccine_meta = _vaccine_scan_summary(shared_context, start, today)
+    # Scan Kejanggalan khusus untuk anomali operasional (kematian, sakit, produksi, pakan).
+    # Pengingat jadwal vaksin ditangani terpisah oleh Vaksin Monitor (/vaksin-monitoring/monitoring).
+    vaccine_meta = _vaccine_scan_summary(shared_context, start, today, None)
+    vaccine_meta["catatan"] = (
+        "Jadwal dan pengingat vaksin tidak dimasukkan ke hasil Scan Kejanggalan; "
+        "pantau melalui Vaksin Monitor."
+    )
     mortality_context = _mortality_population_context(shared_context, today)
     external_comparison = (
         build_external_comparison(
