@@ -153,6 +153,8 @@ def _norm_tokens(text: str) -> list[str]:
     """Tokenisasi nama vaksin yang konsisten (mis. 'IB-120' -> ['ib', '120'])."""
     cleaned = str(text or "").lower()
     cleaned = re.sub(r"\*\s*(?:\d{1,2}|[ur])\b", " ", cleaned)
+    cleaned = re.sub(r"\b(?:dosis\s*|ke\s*-?\s*)\d{1,2}\b", " ", cleaned)
+    cleaned = re.sub(r"\b(?:pertama|kedua|ketiga)\b", " ", cleaned)
     cleaned = re.sub(r"\bla\s+sota\b", "lasota", cleaned)
     cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned)
     cleaned = re.sub(r"([a-z]+)(\d+)", r"\1 \2", cleaned)
@@ -808,9 +810,29 @@ def evaluasi_vaksin_kandang(
                 anchor_age = rule.get("anchor_umur_hari")
                 jeda = rule["jeda_hari"]
 
-                anchor_dates = [
-                    d for d, txt in parsed_history if cocok_nama_vaksin(anchor_name, txt)
-                ]
+                anchor_order = _extract_dose_tag(anchor_name)
+                if anchor_order and anchor_order.startswith("n:"):
+                    req_anchor = int(anchor_order[2:])
+                    explicit_dates = sorted({
+                        d for d, txt in parsed_history
+                        if _record_matches_order(anchor_name, txt, req_anchor)
+                    })
+                    all_anchor_dates = sorted({
+                        d for d, txt in parsed_history
+                        if cocok_nama_vaksin(anchor_name, txt)
+                    })
+                    if explicit_dates:
+                        anchor_dates = explicit_dates
+                    elif len(all_anchor_dates) >= req_anchor:
+                        # Gunakan tepat tanggal pemberian ke-N (mis. ke-2 = index 1)
+                        anchor_dates = [all_anchor_dates[req_anchor - 1]]
+                    else:
+                        # Belum pernah melakukan vaksin acuan ke-N (mis. ke-2 belum dilakukan)
+                        continue
+                else:
+                    anchor_dates = sorted({
+                        d for d, txt in parsed_history if cocok_nama_vaksin(anchor_name, txt)
+                    })
                 if not anchor_dates:
                     continue
 
