@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import MetaData, Table, select as sa_select
@@ -39,6 +39,18 @@ AGE_MATCH_TOLERANCE_EARLY = 30
 ANCHOR_WINDOW_BEFORE = 7
 ANCHOR_WINDOW_AFTER = 25
 HISTORY_GRACE_BEFORE_ENTRY = 3
+_WIB_TZ = timezone(timedelta(hours=7))
+
+
+def _today_wib() -> date:
+    return datetime.now(_WIB_TZ).date()
+
+
+def _sort_key_id(val: Any) -> tuple[int, int, str]:
+    s = _id(val)
+    if not s:
+        return (1, 0, "")
+    return (0, int(s), s) if s.isdigit() else (0, 10**12, s)
 
 _NOISE_WORDS = (
     "vaksin",
@@ -825,15 +837,18 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
         ket_txt = str(v.get("KetUmum") or "").strip()
         if not (vaksin_txt or per_txt or ket_txt):
             continue
+        b_id = _id(v.get("ID_Bsr"))
+        m_id = _id(v.get("ID_Mini"))
+        k_id = _id(v.get("ID_Kcl"))
         rec = {
             "tanggal": tgl_iso,
             "vaksin": vaksin_txt,
             "per_vaksin": per_txt,
             "ket_umum": ket_txt,
+            "id_kcl": k_id,
+            "id_mini": m_id,
+            "id_bsr": b_id,
         }
-        b_id = _id(v.get("ID_Bsr"))
-        m_id = _id(v.get("ID_Mini"))
-        k_id = _id(v.get("ID_Kcl"))
         if b_id:
             vax_by_bsr[b_id].append(rec)
         if m_id:
@@ -842,22 +857,25 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
             vax_by_kcl[k_id].append(rec)
 
     def _collect_lineage_history(id_bsr: str, id_mini: str, id_kcl: str) -> list[dict[str, Any]]:
-        """Ambil riwayat dari ID_Kcl sebagai kunci utama.
+        """Ambil seluruh riwayat vaksin untuk satu silsilah exact.
 
-        Satu ID_Bsr/ID_Mini dapat menghubungkan beberapa batch/kelompok.
-        Menggabungkan ketiga pool dengan OR dapat membuat vaksin batch lain
-        terlihat seolah-olah sudah diberikan ke batch ini atau memicu jadwal
-        terlambat palsu. Karena tabel ayamvaksin mewajibkan ID_Kcl, gunakan
-        kecocokan tepat ID_Kcl; fallback hanya untuk lineage tanpa ID_Kcl.
+        Utamakan semua baris dengan ID_Kcl yang cocok; selain itu ikut sertakan
+        baris dengan ID_Mini/ID_Bsr milik silsilah ini apabila kolom ID_Kcl-nya
+        kosong/0 (sehingga tidak pernah mencampur vaksin batch ID_Kcl lain,
+        namun vaksin fase mini/besar yang hanya mengisi ID_Mini/ID_Bsr tetap
+        terbaca dan tidak memicu status terlambat palsu).
         """
+        candidates: list[dict[str, Any]] = []
         if id_kcl:
-            candidates = list(vax_by_kcl.get(id_kcl, ()))
-        elif id_mini:
-            candidates = list(vax_by_mini.get(id_mini, ()))
-        elif id_bsr:
-            candidates = list(vax_by_bsr.get(id_bsr, ()))
-        else:
-            candidates = []
+            candidates.extend(vax_by_kcl.get(id_kcl, ()))
+        if id_mini:
+            for rec in vax_by_mini.get(id_mini, ()):
+                if not rec.get("id_kcl") or (id_kcl and rec.get("id_kcl") == id_kcl):
+                    candidates.append(rec)
+        if id_bsr:
+            for rec in vax_by_bsr.get(id_bsr, ()):
+                if not rec.get("id_kcl") or (id_kcl and rec.get("id_kcl") == id_kcl):
+                    candidates.append(rec)
 
         seen: set[tuple[str, str, str, str]] = set()
         out: list[dict[str, Any]] = []
@@ -966,9 +984,22 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
         label = f"Kecil {str(b.get('Kelas') or id_kcl).strip().upper()}"
         register_lineage(label, "kecil", "", "", id_kcl)
 
+    # Urutkan seluruh silsilah berdasarkan ID_Kcl (lalu ID_Mini, ID_Bsr) agar
+    # evaluasi ayam besar selalu berurutan dari semua ID_Kcl.
+    lineages.sort(key=lambda item: (
+        _sort_key_id(item.get("id_kcl")),
+        _sort_key_id(item.get("id_mini")),
+        _sort_key_id(item.get("id_bsr")),
+    ))
+
     kandang_data: list[dict[str, Any]] = []
     for pen in pens.values():
         pen.pop("_seen_vaccines", None)
+        pen["kelompok"].sort(key=lambda item: (
+            _sort_key_id(item.get("id_kcl")),
+            _sort_key_id(item.get("id_mini")),
+            _sort_key_id(item.get("id_bsr")),
+        ))
         pen["riwayat_vaksin"].sort(key=lambda item: item.get("tanggal") or "", reverse=True)
         kandang_data.append(pen)
     kandang_data.sort(key=lambda item: item["kandang"].casefold())
@@ -1007,7 +1038,7 @@ def evaluasi_vaksin_kandang(
     upcoming_days: int = UPCOMING_DAYS,
 ) -> dict[str, Any]:
     """Evaluasi kepatuhan jadwal vaksin per silsilah (ID_Kcl -> ID_Mini -> ID_Bsr)."""
-    hari_ini = today or date.today()
+    hari_ini = today or _today_wib()
     standar_rows = baca_standar(session)
     aturan = parse_aturan_vaksin(standar_rows)
     lineages, kandang_data = _build_lineages(session)
@@ -1102,7 +1133,7 @@ def evaluasi_vaksin_kandang(
                     # Kandang ini belum mencapai produksi minimal: rule produksi belum aktif.
                     continue
                 due_date = pemicu["tanggal"]
-                check_since = due_date
+                check_since = due_date - timedelta(days=3)
                 patokan_teks = (
                     f"produksi kandang mencapai {pemicu['persen']:g}% "
                     f"(ambang {ambang:g}%; tgl {due_date:%d-%m-%Y})"
@@ -1268,6 +1299,7 @@ def evaluasi_vaksin_kandang(
                     dose_due_since = due_date - timedelta(days=3)
                     sudah = (
                         any(_record_matches_order(tv, txt, required_count) for _, txt in parsed_history)
+                        or len(matching_dates) >= required_count
                         or any(d >= dose_due_since for d in matching_dates)
                     )
                 elif dose_tag == "u":
@@ -1347,6 +1379,7 @@ def evaluasi_vaksin_kandang(
                 "sisa_hari": sisa_hari,
                 "belum": belum_label,
                 "patokan": patokan_teks,
+                "id_kcl": lin.get("id_kcl") or None,
                 "silsilah": id_tag,
                 "tipe_aturan": rule["tipe"],
                 "sources": {k: v for k, v in sources.items() if k in belum_nama},
@@ -1389,7 +1422,7 @@ def evaluasi_vaksin_kandang(
                     "scope": "Per silsilah batch (mskanakayam -> ayammini -> ayam) dan ayamvaksin.",
                 })
 
-    pengingat.sort(key=lambda item: (item["sisa_hari"], item["kandang"].casefold()))
+    pengingat.sort(key=lambda item: (item["sisa_hari"], _sort_key_id(item.get("id_kcl")), item["kandang"].casefold()))
     peringatan_scan.sort(key=lambda item: (item["risk"] != "tinggi", item["tanggal"], item["kandang"].casefold()))
 
     return {
@@ -1437,7 +1470,7 @@ def _kelompok(session: Session) -> list[dict]:
 
 
 def bahan_vaksin(session: Session, kandang: str = "") -> dict:
-    hari_ini = date.today()
+    hari_ini = _today_wib()
     evaluasi = evaluasi_vaksin_kandang(session, today=hari_ini)
     standar = evaluasi["standar_rows"]
     catatan = session.execute(sa_select(Ayamvaksin.__table__)).all()
