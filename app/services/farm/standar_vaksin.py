@@ -78,9 +78,32 @@ def _date_iso(v: Any) -> str | None:
     return d.isoformat() if d else None
 
 
+def _extract_dose_tag(text: str) -> str | None:
+    """Ekstrak penanda dosis vaksin: *1 (pertama), *2 (kedua), *u/*r (berulang)."""
+    raw = str(text or "").lower()
+    if re.search(r"\*\s*1\b", raw) or re.search(r"\b(?:dosis\s*1|pertama|ke\s*-?\s*1)\b", raw):
+        return "1"
+    if re.search(r"\*\s*2\b", raw) or re.search(r"\b(?:dosis\s*2|kedua|ke\s*-?\s*2)\b", raw):
+        return "2"
+    if re.search(r"\*\s*[ur]\b", raw) or re.search(r"\b(?:berulang|ulang(?:an)?|revaksin(?:asi)?|booster|repeat)\b", raw):
+        return "u"
+    return None
+
+
+def _dose_label(tag: str | None) -> str:
+    if tag == "1":
+        return "Pertama"
+    if tag == "2":
+        return "Kedua"
+    if tag == "u":
+        return "Berulang"
+    return ""
+
+
 def _norm_tokens(text: str) -> list[str]:
     """Tokenisasi nama vaksin yang konsisten (mis. 'IB-120' -> ['ib', '120'])."""
     cleaned = str(text or "").lower()
+    cleaned = re.sub(r"\*\s*[12ur]\b", " ", cleaned)
     cleaned = re.sub(r"\bla\s+sota\b", "lasota", cleaned)
     cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned)
     cleaned = re.sub(r"([a-z]+)(\d+)", r"\1 \2", cleaned)
@@ -186,6 +209,8 @@ def cocok_nama_vaksin(target: str, record_text: str) -> bool:
     r_tokens = _norm_tokens(record_text)
     if not t_tokens or not r_tokens:
         return False
+
+
 
     t_set = set(t_tokens)
     r_set = set(r_tokens)
@@ -628,8 +653,10 @@ def _status_text(sisa_hari: int) -> str:
 
 
 def _format_target_label(nama: str, sources: dict[str, str]) -> str:
+    dose = _dose_label(_extract_dose_tag(nama))
+    base = f"{nama} ({dose})" if dose else nama
     src = sources.get(nama, "").strip()
-    return f"{nama} · {src}" if src else nama
+    return f"{base} · {src}" if src else base
 
 
 def evaluasi_vaksin_kandang(
@@ -744,12 +771,24 @@ def evaluasi_vaksin_kandang(
             belum_nama: list[str] = []
             belum_label: list[str] = []
             for tv in targets:
-                sudah = any(
-                    d >= check_since and cocok_nama_vaksin(tv, txt)
-                    for d, txt in parsed_history
-                )
-                if not sudah and rule.get("turunan_acuan"):
-                    sudah = any(cocok_nama_vaksin(tv, txt) for _, txt in parsed_history)
+                dose_tag = _extract_dose_tag(tv)
+                matching_dates = sorted({
+                    d for d, txt in parsed_history if cocok_nama_vaksin(tv, txt)
+                })
+                if dose_tag == "1":
+                    # *1 = pertama: cek apakah sudah pernah dilakukan minimal 1x di riwayat batch
+                    sudah = len(matching_dates) >= 1
+                elif dose_tag == "2":
+                    # *2 = kedua: cek apakah sudah dilakukan minimal 2x (tanggal berbeda) di riwayat batch
+                    sudah = len(matching_dates) >= 2
+                elif dose_tag == "u":
+                    # *u / *r = berulang: cek hanya di sekitar jadwal (14 hari sebelum jatuh tempo s.d. sekarang)
+                    recurring_since = due_date - timedelta(days=14)
+                    sudah = any(d >= recurring_since for d in matching_dates)
+                else:
+                    sudah = any(d >= check_since for d in matching_dates)
+                    if not sudah and rule.get("turunan_acuan"):
+                        sudah = bool(matching_dates)
                 if not sudah:
                     belum_nama.append(tv)
                     belum_label.append(_format_target_label(tv, sources))
