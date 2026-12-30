@@ -79,23 +79,48 @@ def _date_iso(v: Any) -> str | None:
 
 
 def _extract_dose_tag(text: str) -> str | None:
-    """Ekstrak penanda dosis vaksin: *1 (pertama), *2 (kedua), *u/*r (berulang)."""
+    """Ekstrak penanda urutan/pengulangan vaksin: *1..*N -> 'n:<N>', *u/*r -> 'u'."""
     raw = str(text or "").lower()
-    if re.search(r"\*\s*1\b", raw) or re.search(r"\b(?:dosis\s*1|pertama|ke\s*-?\s*1)\b", raw):
-        return "1"
-    if re.search(r"\*\s*2\b", raw) or re.search(r"\b(?:dosis\s*2|kedua|ke\s*-?\s*2)\b", raw):
-        return "2"
+    m_star_num = re.search(r"\*\s*(\d{1,2})\b", raw)
+    if m_star_num:
+        n = int(m_star_num.group(1))
+        if n >= 1:
+            return f"n:{n}"
     if re.search(r"\*\s*[ur]\b", raw) or re.search(r"\b(?:berulang|ulang(?:an)?|revaksin(?:asi)?|booster|repeat)\b", raw):
         return "u"
+    m_ord = re.search(r"\b(?:dosis\s*|ke\s*-?\s*)(\d{1,2})\b", raw)
+    if m_ord:
+        n = int(m_ord.group(1))
+        if n >= 1:
+            return f"n:{n}"
+    if re.search(r"\bpertama\b", raw):
+        return "n:1"
+    if re.search(r"\bkedua\b", raw):
+        return "n:2"
+    if re.search(r"\bketiga\b", raw):
+        return "n:3"
     return None
 
 
-def _dose_label(tag: str | None) -> str:
-    if tag == "1":
-        return "Pertama"
-    if tag == "2":
-        return "Kedua"
+def _extract_repeat_interval_days(text: str) -> int | None:
+    """Ekstrak interval pengulangan (mis. 'setiap 30 hari', 'tiap 1 bulan', 'per 2 minggu')."""
+    raw = _normalize_duration_text(str(text or "").lower())
+    m = re.search(
+        r"\b(?:setiap|tiap|per|every|ulang\s+(?:setiap|tiap|per)?)\s*(\d{1,3})\s*(hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b",
+        raw,
+    )
+    if not m:
+        return None
+    days = _unit_to_days(int(m.group(1)), m.group(2))
+    return days if 1 <= days <= 365 else None
+
+
+def _dose_label(tag: str | None, interval_days: int | None = None) -> str:
+    if tag and tag.startswith("n:"):
+        return f"Ke-{tag[2:]}"
     if tag == "u":
+        if interval_days:
+            return f"Ulang tiap {interval_days} hari"
         return "Berulang"
     return ""
 
@@ -103,7 +128,7 @@ def _dose_label(tag: str | None) -> str:
 def _norm_tokens(text: str) -> list[str]:
     """Tokenisasi nama vaksin yang konsisten (mis. 'IB-120' -> ['ib', '120'])."""
     cleaned = str(text or "").lower()
-    cleaned = re.sub(r"\*\s*[12ur]\b", " ", cleaned)
+    cleaned = re.sub(r"\*\s*(?:\d{1,2}|[ur])\b", " ", cleaned)
     cleaned = re.sub(r"\bla\s+sota\b", "lasota", cleaned)
     cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned)
     cleaned = re.sub(r"([a-z]+)(\d+)", r"\1 \2", cleaned)
@@ -118,6 +143,8 @@ def _clean_vaccine_name(raw: str) -> str:
     text = re.sub(r"\([^)]*PT\.?[^)]*\)", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?i)^(?:baru\s+|lalu\s+|kemudian\s+)?(?:di\s+)?(?:vaksin(?:asi)?|vaccine)\s+", "", text)
     text = re.sub(r"(?i)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+)?\d{1,3}\s*(?:-?\s*an\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b.*$", "", text)
+    text = re.sub(r"(?i)\s+(?:ulang\s+)?(?:setiap|tiap|per|every)\s*\d{1,3}\s*(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b.*$", "", text)
+    text = re.sub(r"(?i)\s+(?:setiap|tiap|every)\s*$", "", text)
     text = re.sub(r"(?i)\s+(?:artinya|ket(?:erangan)?|note|catatan)\b.*$", "", text)
     text = text.strip(" \t\r\n.,;:-/")
     return re.sub(r"\s+", " ", text)
@@ -244,18 +271,39 @@ def cocok_nama_vaksin(target: str, record_text: str) -> bool:
         expanded.update({"ib", "varian", "variant", "var"})
     if "ib120" in r_set:
         expanded.update({"ib", "120"})
+    gumboro_alias = {"gumboro", "gemboro", "gomboro", "gamboro", "gumbro", "gembora", "ibd"}
+    if r_set & gumboro_alias:
+        expanded.update(gumboro_alias)
+    coryza_alias = {"coryza", "coriza", "korisa", "koriza", "snot"}
+    if r_set & coryza_alias:
+        expanded.update(coryza_alias)
+    pox_alias = {"fowlpox", "fowpox", "pox", "cacar"}
+    if r_set & pox_alias:
+        expanded.update(pox_alias)
     if r_set & _KILL_TOKENS:
         expanded.update(_KILL_TOKENS)
     if r_set & _LIVE_TOKENS:
         expanded.update(_LIVE_TOKENS)
 
-    if all(tok in expanded for tok in t_tokens):
+    # Normalisasi ejaan alias di sisi target (mis. 'gemboro' <-> 'gumboro' <-> 'ibd')
+    norm_t_tokens = []
+    for tok in t_tokens:
+        if tok in gumboro_alias:
+            norm_t_tokens.append("gumboro")
+        elif tok in coryza_alias:
+            norm_t_tokens.append("coryza")
+        elif tok in pox_alias:
+            norm_t_tokens.append("fowlpox")
+        else:
+            norm_t_tokens.append(tok)
+
+    if all(tok in expanded for tok in norm_t_tokens):
         return True
 
     # Token inti tanpa kata jenis live/kill/vaksin: cocok bila minimal 2 token spesifik sama
     # dan sudah lolos pemeriksaan kill-vs-live di atas.
     ignorable = {"live", "kill", "killed", "inaktif", "inactivated", "vaksin", "vaccine"}
-    core_tokens = [tok for tok in t_tokens if tok not in ignorable]
+    core_tokens = [tok for tok in norm_t_tokens if tok not in ignorable]
     if len(core_tokens) >= 2 and all(tok in expanded for tok in core_tokens):
         return True
 
@@ -652,8 +700,8 @@ def _status_text(sisa_hari: int) -> str:
     return f"Dalam {sisa_hari} hari"
 
 
-def _format_target_label(nama: str, sources: dict[str, str]) -> str:
-    dose = _dose_label(_extract_dose_tag(nama))
+def _format_target_label(nama: str, sources: dict[str, str], interval_days: int | None = None) -> str:
+    dose = _dose_label(_extract_dose_tag(nama), interval_days=interval_days)
     base = f"{nama} ({dose})" if dose else nama
     src = sources.get(nama, "").strip()
     return f"{base} · {src}" if src else base
@@ -768,30 +816,40 @@ def evaluasi_vaksin_kandang(
             else:
                 continue
 
+            repeat_interval = _extract_repeat_interval_days(rule.get("teks_asli") or "")
             belum_nama: list[str] = []
             belum_label: list[str] = []
+            effective_due = due_date
             for tv in targets:
                 dose_tag = _extract_dose_tag(tv)
                 matching_dates = sorted({
                     d for d, txt in parsed_history if cocok_nama_vaksin(tv, txt)
                 })
-                if dose_tag == "1":
-                    # *1 = pertama: cek apakah sudah pernah dilakukan minimal 1x di riwayat batch
-                    sudah = len(matching_dates) >= 1
-                elif dose_tag == "2":
-                    # *2 = kedua: cek apakah sudah dilakukan minimal 2x (tanggal berbeda) di riwayat batch
-                    sudah = len(matching_dates) >= 2
+                if dose_tag and dose_tag.startswith("n:"):
+                    # *1 sampai *N = urutan ke-N: cek minimal N tanggal berbeda di ayamvaksin
+                    required_count = int(dose_tag[2:])
+                    sudah = len(matching_dates) >= required_count
                 elif dose_tag == "u":
-                    # *u / *r = berulang: cek hanya di sekitar jadwal (14 hari sebelum jatuh tempo s.d. sekarang)
-                    recurring_since = due_date - timedelta(days=14)
-                    sudah = any(d >= recurring_since for d in matching_dates)
+                    # *u / *r = berulang: jika ada interval (mis. setiap 30 hari / tiap 1 bulan),
+                    # hitung jadwal berikutnya dari tanggal vaksin terakhir.
+                    if repeat_interval and matching_dates:
+                        next_due = matching_dates[-1] + timedelta(days=repeat_interval)
+                        effective_due = next_due
+                        sisa_repeat = (next_due - hari_ini).days
+                        sudah = sisa_repeat > upcoming_days
+                    elif matching_dates:
+                        recurring_since = due_date - timedelta(days=14)
+                        sudah = any(d >= recurring_since for d in matching_dates)
+                    else:
+                        sudah = False
                 else:
                     sudah = any(d >= check_since for d in matching_dates)
                     if not sudah and rule.get("turunan_acuan"):
                         sudah = bool(matching_dates)
                 if not sudah:
                     belum_nama.append(tv)
-                    belum_label.append(_format_target_label(tv, sources))
+                    belum_label.append(_format_target_label(tv, sources, interval_days=repeat_interval))
+            due_date = effective_due
 
             if not belum_nama:
                 continue
