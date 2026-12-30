@@ -1069,9 +1069,16 @@ def evaluasi_vaksin_kandang(
                     # *1 sampai *N: cocok bila catatan menyebut angka urutannya (mis. 'gumboro 1'/'gumboro 2')
                     # ATAU sudah tercatat minimal N tanggal berbeda di ayamvaksin.
                     required_count = int(dose_tag[2:])
+                    # Jangan menyimpulkan dosis *N* selesai hanya karena ada N
+                    # catatan dengan nama vaksin serupa. Catatan generik bisa
+                    # merupakan dosis terdahulu (*1/*2), atau pengulangan batch.
+                    # Dosis target dianggap selesai jika nomor dosis tertulis
+                    # eksplisit, atau ada catatan pada/setelah tanggal jadwal
+                    # dosis ini (toleransi input 3 hari lebih awal).
+                    dose_due_since = due_date - timedelta(days=3)
                     sudah = (
                         any(_record_matches_order(tv, txt, required_count) for _, txt in parsed_history)
-                        or len(matching_dates) >= required_count
+                        or any(d >= dose_due_since for d in matching_dates)
                     )
                 elif dose_tag == "u":
                     # *U/*R adalah program berulang, bukan dosis yang harus diberikan
