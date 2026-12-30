@@ -190,22 +190,25 @@ def _clean_vaccine_name(raw: str) -> str:
     text = str(raw or "").strip()
     text = re.split(r"(?i)(?:[.;,]\s*)?\b(?:source|sumber)\b", text)[0]
     text = re.sub(r"\([^)]*PT\.?[^)]*\)", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"(?i)^(?:(?:baru|lalu|kemudian)\s+)?(?:program\s+)?(?:di\s+)?(?:vaksin(?:asi)?|vaccine)\s+", "", text)
-    text = re.sub(r"(?i)^program\s+", "", text)
+    text = re.sub(r"(?i)^(?:baru\s+|lalu\s+|kemudian\s+)?(?:di\s+)?(?:vaksin(?:asi)?|vaccine)\s+", "", text)
     text = re.sub(r"(?i)\s+(?:pada\s+|di\s+)?(?:umur\s+|usia\s+)?\d{1,3}\s*(?:-?\s*an\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:diulang\s+|ulang(?:i|an)?\s+)?(?:setiap|tiap|per|every)\s*(?:\d{1,3}\s*)?(?:hari|days?|minggu|mgg|weeks?|bulan|bln|months?|tahun|thn|years?)\b.*$", "", text)
     text = re.sub(r"(?i)\s+(?:setiap|tiap|every)\s*$", "", text)
     text = re.sub(r"(?i)\s+(?:artinya|ket(?:erangan)?|note|catatan)\b.*$", "", text)
+    # Format "ND LS Live/Ajs": teks setelah slash adalah distributor,
+    # bukan vaksin kedua. Buang hanya suffix distributor tersebut dari nama.
+    text = re.sub(r"\s*/\s*[A-Za-z][A-Za-z0-9 ._-]{0,24}(?=\s*\*\s*(?:\d{1,2}|[ur])\b|$)", "", text, flags=re.IGNORECASE)
     text = text.strip(" \t\r\n.,;:-/")
     return re.sub(r"\s+", " ", text)
 
 
 def _split_target_vaccines(raw: str) -> list[str]:
-    """Pisahkan kombinasi vaksin seperti 'IB 120 - IB Varian' menjadi daftar."""
+    """Pisahkan kombinasi vaksin; slash tanpa spasi adalah penanda distributor."""
     cleaned = _clean_vaccine_name(raw)
     if not cleaned:
         return []
-    parts = re.split(r"\s+(?:[-+/&]|dan|and)\s+|\s*[,;/+]\s*", cleaned, flags=re.IGNORECASE)
+    # Jangan split '/' karena suffix seperti /Ajs adalah distributor.
+    parts = re.split(r"\s+(?:[-+&]|dan|and)\s+|\s*[,;+]\s*", cleaned, flags=re.IGNORECASE)
     hasil: list[str] = []
     seen: set[str] = set()
     for part in parts:
@@ -941,24 +944,15 @@ def evaluasi_vaksin_kandang(
                 elif dose_tag == "u":
                     # *u / *r = berulang: jika ada interval (mis. setiap 30 hari / tiap 1 bulan),
                     # hitung jadwal berikutnya dari tanggal vaksin terakhir.
-                    # *U dimulai setelah vaksin acuan. Catatan sebelum jadwal
-                    # pengulangan pertama tidak dihitung sebagai booster.
-                    if repeat_interval:
-                        repeat_dates = [d for d in matching_dates if d >= due_date]
-                        last_repeat = repeat_dates[-1] if repeat_dates else None
-                        next_due = (
-                            last_repeat + timedelta(days=repeat_interval)
-                            if last_repeat is not None else due_date
-                        )
+                    if repeat_interval and matching_dates:
+                        next_due = matching_dates[-1] + timedelta(days=repeat_interval)
                         effective_due = next_due
-                        sudah = last_repeat is not None and (
-                            (next_due - hari_ini).days > upcoming_days
-                        )
+                        sisa_repeat = (next_due - hari_ini).days
+                        sudah = sisa_repeat > upcoming_days
                     elif matching_dates:
                         recurring_since = due_date - timedelta(days=14)
                         sudah = any(d >= recurring_since for d in matching_dates)
                     else:
-                        sudah = False
                         sudah = False
                 else:
                     sudah = any(d >= check_since for d in matching_dates)
