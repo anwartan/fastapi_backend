@@ -397,6 +397,36 @@ def _normalize_duration_text(text: str) -> str:
     return out
 
 
+def _urut_nomor(nomor: Any) -> tuple[int, float, str]:
+    try:
+        return (0, float(nomor), "")
+    except (TypeError, ValueError):
+        return (1, 0.0, str(nomor or ""))
+
+
+def _dosis_milik_aturan_sebelumnya(
+    anchor: str, rule: dict, aturan: list[dict], history: list[tuple[date, str]]
+) -> set[date]:
+    """Tanggal yang sudah dipakai aturan ber-Nomor lebih awal dengan nama lebih spesifik.
+
+    Contoh: 'ND AI Kill *1' (day 8) tidak boleh dihitung lagi sebagai acuan 'AI Kill *1'.
+    """
+    dasar = set(_norm_tokens(anchor))
+    terpakai: set[date] = set()
+    for lain in aturan:
+        if lain is rule:
+            break
+        for nama in lain["target_vaksin"]:
+            tag = _extract_dose_tag(nama)
+            if not (tag and tag.startswith("n:") and dasar < set(_norm_tokens(nama))):
+                continue
+            tanggal = sorted({d for d, txt in history if cocok_nama_vaksin(nama, txt)})
+            ke = int(tag[2:])
+            if len(tanggal) >= ke:
+                terpakai.add(tanggal[ke - 1])
+    return terpakai
+
+
 def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Ubah baris teks bebas di ``standard_vaksin`` menjadi aturan terstruktur."""
     aturan: list[dict[str, Any]] = []
@@ -592,11 +622,8 @@ def parse_aturan_vaksin(standar_rows: list[dict[str, Any]]) -> list[dict[str, An
         if not (r.get("turunan_acuan") and all(t.casefold() in explicit_anchors for t in r["target_vaksin"]))
     ]
 
-    aturan.sort(key=lambda r: (
-        r["umur_hari"] if r.get("umur_hari") is not None else 9999,
-        1 if r["tipe"] == "setelah_vaksin" else 0,
-        str(r.get("nomor") or ""),
-    ))
+    # Urutan program mengikuti kolom Nomor
+    aturan.sort(key=lambda r: _urut_nomor(r.get("nomor")))
     return aturan
 
 
@@ -873,15 +900,18 @@ def evaluasi_vaksin_kandang(
                 anchor_age = rule.get("anchor_umur_hari")
                 jeda = rule["jeda_hari"]
 
+                terpakai = _dosis_milik_aturan_sebelumnya(anchor_name, rule, aturan, parsed_history)
+                riwayat_acuan = [(d, t) for d, t in parsed_history if d not in terpakai]
+
                 anchor_order = _extract_dose_tag(anchor_name)
                 if anchor_order and anchor_order.startswith("n:"):
                     req_anchor = int(anchor_order[2:])
                     explicit_dates = sorted({
-                        d for d, txt in parsed_history
+                        d for d, txt in riwayat_acuan
                         if _record_matches_order(anchor_name, txt, req_anchor)
                     })
                     all_anchor_dates = sorted({
-                        d for d, txt in parsed_history
+                        d for d, txt in riwayat_acuan
                         if cocok_nama_vaksin(anchor_name, txt)
                     })
                     if explicit_dates:
@@ -894,7 +924,7 @@ def evaluasi_vaksin_kandang(
                         continue
                 else:
                     anchor_dates = sorted({
-                        d for d, txt in parsed_history if cocok_nama_vaksin(anchor_name, txt)
+                        d for d, txt in riwayat_acuan if cocok_nama_vaksin(anchor_name, txt)
                     })
                 if not anchor_dates:
                     continue
@@ -988,7 +1018,9 @@ def evaluasi_vaksin_kandang(
                 continue
 
             sisa_hari = (due_date - hari_ini).days
-            if sisa_hari < -max_overdue_days:
+            # Dosis yang belum tercatat tidak disembunyikan walau sudah lama lewat;
+            # batas max_overdue_days hanya berlaku untuk program berulang.
+            if repeat_interval and sisa_hari < -max_overdue_days:
                 terlewat_lama_count += 1
                 continue
             if sisa_hari > upcoming_days:
@@ -1004,6 +1036,7 @@ def evaluasi_vaksin_kandang(
 
             pengingat.append({
                 "id": stable_id,
+                "nomor": rule.get("nomor"),
                 "kandang": nama_kandang,
                 "fase": lin.get("fase", "besar"),
                 "judul": judul,
@@ -1055,7 +1088,7 @@ def evaluasi_vaksin_kandang(
                     "scope": "Per silsilah batch (mskanakayam -> ayammini -> ayam) dan ayamvaksin.",
                 })
 
-    pengingat.sort(key=lambda item: (item["sisa_hari"], item["kandang"].casefold()))
+    pengingat.sort(key=lambda item: (item["kandang"].casefold(), _urut_nomor(item["nomor"])))
     peringatan_scan.sort(key=lambda item: (item["risk"] != "tinggi", item["tanggal"], item["kandang"].casefold()))
 
     return {
