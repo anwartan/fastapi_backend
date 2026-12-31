@@ -668,6 +668,7 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
             "vaksin": vaksin_txt,
             "per_vaksin": per_txt,
             "ket_umum": ket_txt,
+            "id_kcl": _id(v.get("ID_Kcl")),
         }
         b_id = _id(v.get("ID_Bsr"))
         m_id = _id(v.get("ID_Mini"))
@@ -682,10 +683,18 @@ def _build_lineages(session: Session) -> tuple[list[dict[str, Any]], list[dict[s
     def _collect_lineage_history(id_bsr: str, id_mini: str, id_kcl: str) -> list[dict[str, Any]]:
         seen: set[tuple[str, str, str, str]] = set()
         out: list[dict[str, Any]] = []
-        for pool, key in ((vax_by_bsr, id_bsr), (vax_by_mini, id_mini), (vax_by_kcl, id_kcl)):
-            if not key:
-                continue
-            for rec in pool.get(key, ()):
+        # Sebagian catatan fase mini menyimpan mskanakayam.ID di kolom ID_Mini
+        # (lihat endpoint /kandangmini/vaksin), jadi dicek juga dengan id_kcl.
+        mini_pakai_kcl = [
+            r for r in vax_by_mini.get(id_kcl, ()) if r["id_kcl"] in ("", id_kcl)
+        ] if id_kcl else []
+        for records in (
+            vax_by_bsr.get(id_bsr, ()) if id_bsr else (),
+            vax_by_mini.get(id_mini, ()) if id_mini else (),
+            vax_by_kcl.get(id_kcl, ()) if id_kcl else (),
+            mini_pakai_kcl,
+        ):
+            for rec in records:
                 sig = (
                     rec["tanggal"],
                     rec["vaksin"].casefold(),
@@ -1018,9 +1027,7 @@ def evaluasi_vaksin_kandang(
                 continue
 
             sisa_hari = (due_date - hari_ini).days
-            # Dosis yang belum tercatat tidak disembunyikan walau sudah lama lewat;
-            # batas max_overdue_days hanya berlaku untuk program berulang.
-            if repeat_interval and sisa_hari < -max_overdue_days:
+            if sisa_hari < -max_overdue_days:
                 terlewat_lama_count += 1
                 continue
             if sisa_hari > upcoming_days:
