@@ -281,6 +281,11 @@ def cocok_nama_vaksin(target: str, record_text: str) -> bool:
     - 'IB 120' <-> 'IB120', 'IB-120', 'IB 120 - IB Varian' (TIDAK cocok 'IB Varian' saja)
     - 'IB Varian' <-> 'IB-Varian', 'IB Var', 'IB Variant'
     """
+    # "A atau B": pilihan alternatif, cukup salah satu yang tercatat
+    pilihan = re.split(r"(?i)\s+(?:atau|or)\s+", str(target or "").strip())
+    if len(pilihan) > 1:
+        return any(cocok_nama_vaksin(p, record_text) for p in pilihan)
+
     t_tokens = _norm_tokens(target)
     r_tokens = _norm_tokens(record_text)
     if not t_tokens or not r_tokens:
