@@ -863,14 +863,15 @@ def _mortality_population_context(shared_context: dict[str, Any], today: date) -
 
 def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[str, Any]:
     """Fungsi analisis murni yang dipakai API dan pemindai mingguan."""
-    today = today or date.today()
+    from app.services.farm.farm_query_engine import _today_wib, build_question_context
+
+    today = today or _today_wib()
     start = today - timedelta(days=MONITORING_DAYS - 1)
     warnings: list[dict[str, Any]] = []
-    from app.services.farm.farm_query_engine import build_question_context
 
     shared_context = build_question_context(
         session=session,
-        question="analisis seluruh kandang: kematian produksi pakan vaksin obat",
+        question="analisis seluruh kandang: kematian produksi pakan",
         start_date=start,
         end_date=today,
         planned_domains={"ayam", "telur", "pakan", "referensi"},
@@ -888,12 +889,7 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
         "catatan": "Perbandingan gram/ekor membutuhkan validasi populasi dan umur per flock pada data produksi aktual.",
     }
     # Scan Kejanggalan khusus untuk anomali operasional (kematian, sakit, produksi, pakan).
-    # Pengingat jadwal vaksin ditangani terpisah oleh Vaksin Monitor (/vaksin-monitoring/monitoring).
-    vaccine_meta = _vaccine_scan_summary(shared_context, start, today, None)
-    vaccine_meta["catatan"] = (
-        "Jadwal dan pengingat vaksin tidak dimasukkan ke hasil Scan Kejanggalan; "
-        "pantau melalui Vaksin Monitor."
-    )
+    # Vaksin ditangani terpisah oleh Vaksin Monitor (/vaksin-monitoring/monitoring).
     mortality_context = _mortality_population_context(shared_context, today)
     external_comparison = (
         build_external_comparison(
@@ -935,7 +931,6 @@ def analyze_farm_anomalies(session: Session, today: date | None = None) -> dict[
                 "analisis_per_kandang": house_meta,
                 "pemakaian_pakan_total": feed_meta,
                 "pakan_per_ekor": feed_bird_meta,
-                "riwayat_vaksin": vaccine_meta,
             },
             "catatan": (
                 "Anomali kematian dan produksi dibandingkan per kandang menggunakan "

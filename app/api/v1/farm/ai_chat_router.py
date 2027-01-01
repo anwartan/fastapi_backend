@@ -441,19 +441,26 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
     result = analyze_farm_anomalies(session)
     warnings = [
         item for item in (result.get("data", []) or [])
-        if isinstance(item, dict) and str(item.get("kandang") or "").strip()
+        if isinstance(item, dict)
+        and str(item.get("kandang") or "").strip()
+        and "vaksin" not in f"{item.get('type', '')} {item.get('title', '')} {item.get('id', '')}".lower()
+        and "vaccine" not in f"{item.get('type', '')} {item.get('title', '')} {item.get('id', '')}".lower()
     ]
     analysis_meta = result.get("meta", {})
+    from app.services.farm.farm_query_engine import _today_wib
     period_days = 30
-    period_start = date.today() - timedelta(days=period_days - 1)
+    today_wib = _today_wib()
+    period_start = today_wib - timedelta(days=period_days - 1)
     now = datetime.now()
     user_key = _user_key(current_user)
 
     for warning in warnings:
         warning["id"] = f"{warning.get('id')}-{now.strftime('%Y%m%d%H%M%S')}"
 
+    notes: list[str] = []
     try:
-        notes = load_notes(session, user_key, limit=8)
+        private_rows = pelajaran(session, user_key)
+        notes = [str(r.Content) for r in private_rows[:8] if getattr(r, "Content", None)]
     except Exception:
         session.rollback()
         notes = []
@@ -497,7 +504,7 @@ def scan_farm_now(session: SessionDB1, current_user=Depends(get_current_user_far
             "message": message,
             "penjelasan_ai": ai_status,
             "periode_mulai": period_start.isoformat(),
-            "periode_sampai": date.today().isoformat(),
+            "periode_sampai": today_wib.isoformat(),
         },
     }
 
@@ -539,6 +546,8 @@ def latest_warnings(session: SessionDB1, current_user=Depends(get_current_user_f
         if isinstance(item, dict)
         and str(item.get("kandang") or "").strip()
         and str(item.get("id") or "") not in acknowledged
+        and "vaksin" not in f"{item.get('type', '')} {item.get('title', '')} {item.get('id', '')}".lower()
+        and "vaccine" not in f"{item.get('type', '')} {item.get('title', '')} {item.get('id', '')}".lower()
     ]
 
     return {
