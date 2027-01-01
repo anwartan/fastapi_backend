@@ -1955,13 +1955,19 @@ def _month_bounds(year: int, month: int, today: date) -> tuple[date, date] | Non
     return first, min(last, today)
 
 
+def _today_wib() -> date:
+    from datetime import timezone
+    return datetime.now(timezone(timedelta(hours=7))).date()
+
+
 def _period_from_question(question: str, today: date) -> tuple[date, date] | None:
     """Patokan waktu yang ditulis langsung di pertanyaan (menimpa periode dari aplikasi).
 
-    Mendukung: tanggal (2026-12-01, 01/12/2026, "1 Desember 2026"), "5 Desember" (tanpa tahun),
-    "Oktober 2026", "bulan Oktober", "tahun 2025", "kemarin", "minggu/bulan/tahun ini|lalu",
-    dan "N hari/minggu/bulan/tahun terakhir". Mengembalikan None bila pertanyaan tidak
-    membawa patokan waktu sendiri.
+    Mendukung: tanggal numerik (2026-12-01, 01/12/2026), tanggal bernama dengan/tanpa tahun
+    dan singkatan tanpa spasi ("1 Desember 2026", "20 des", "20des"), "Oktober 2026",
+    "bulan Oktober", "tahun 2025", "semalam"/"kemarin"/"tadi malam"/"h-1",
+    "kemarin lusa"/"h-2", "hari ini"/"skrg", "minggu/bulan/tahun ini|lalu",
+    "N hari yang lalu", dan "N hari/minggu/bulan/tahun terakhir".
     """
     q = _normal(question)
 
@@ -1974,10 +1980,10 @@ def _period_from_question(question: str, today: date) -> tuple[date, date] | Non
     if len(parsed) == 1:
         return parsed[0], parsed[0]
 
-    # 2. Tanggal bernama dengan tahun: "1 Desember 2026".
+    # 2. Tanggal bernama dengan tahun: "1 Desember 2026" atau "20des2026".
     month_pattern = "|".join(sorted(_MONTH_NAMES, key=len, reverse=True))
     named: list[date] = []
-    for m in re.finditer(rf"(?<!\d)(\d{{1,2}})\s+({month_pattern})\s+(\d{{4}})(?!\d)", q):
+    for m in re.finditer(rf"(?<!\d)(\d{{1,2}})\s*({month_pattern})[a-z]*\s*(\d{{4}})(?!\d)", q):
         try:
             d = date(int(m.group(3)), _MONTH_NAMES[m.group(2)], int(m.group(1)))
         except ValueError:
@@ -1997,12 +2003,12 @@ def _period_from_question(question: str, today: date) -> tuple[date, date] | Non
         if bounds:
             return bounds
 
-    # 4. "5 Desember" tanpa tahun -> tahun ini (atau tahun lalu bila belum terjadi).
-    m = re.search(rf"(?<!\d)(\d{{1,2}})\s+({full_pattern})\b(?!\s*\d{{4}})", q)
+    # 4. "5 Desember" / "20 des" / "20des" tanpa tahun -> tahun ini (atau tahun lalu bila belum terjadi).
+    m = re.search(rf"(?<!\d)(\d{{1,2}})\s*({month_pattern})\b(?!\s*\d{{4}})", q)
     if m:
         for year in (today.year, today.year - 1):
             try:
-                d = date(year, _FULL_MONTHS[m.group(2)], int(m.group(1)))
+                d = date(year, _MONTH_NAMES[m.group(2)], int(m.group(1)))
             except ValueError:
                 continue
             if d <= today:
@@ -2022,11 +2028,33 @@ def _period_from_question(question: str, today: date) -> tuple[date, date] | Non
         year = int(m.group(1))
         return date(year, 1, 1), min(date(year, 12, 31), today)
 
-    # 7. Kata relatif. Bila dua disebut sekaligus ("minggu ini vs minggu lalu"), pakai gabungannya
-    # agar perbandingan tetap punya kedua sisi. "kemarin" sengaja tidak membatasi periode
-    # karena "naik/turun dibanding kemarin" butuh lebih dari satu hari.
+    # 7. Kata relatif. Bila dua disebut sekaligus ("hari ini vs kemarin", "minggu ini vs minggu lalu"),
+    # pakai gabungannya agar perbandingan tetap punya kedua sisi.
     monday = today - timedelta(days=today.weekday())
+    yesterday = today - timedelta(days=1)
     ranges: list[tuple[date, date]] = []
+
+    has_kemarin_lusa = bool(re.search(r"\b(?:kemarin|kemaren|kmrn|kmarin|kmren)\s+lusa\b|\bh\s*-\s*2\b", q))
+    if has_kemarin_lusa:
+        d2 = today - timedelta(days=2)
+        ranges.append((d2, d2))
+
+    # "N hari (yang) lalu" -> tanggal tunggal today - N hari (kecuali bila digabung "terakhir").
+    m_lalu = re.search(r"\b(\d{1,3})\s*hari\s*(?:yang\s*|yg\s*)?lalu\b", q)
+    if m_lalu:
+        d_lalu = today - timedelta(days=max(1, int(m_lalu.group(1))))
+        ranges.append((d_lalu, d_lalu))
+
+    has_kemarin = (
+        not has_kemarin_lusa
+        and bool(re.search(r"\b(?:semalam|smlm|tadi\s*mal[ae]m|td\s*mlm|kemarin|kemaren|kmrn|kmarin|kmren|h\s*-\s*1)\b", q))
+    )
+    has_hari_ini = bool(re.search(r"\b(?:hari\s*ini|hr\s*ini|skrg|sekarang|today)\b", q))
+    if has_kemarin:
+        ranges.append((yesterday, yesterday))
+    if has_hari_ini:
+        ranges.append((today, today))
+
     if "minggu lalu" in q:
         ranges.append((monday - timedelta(days=7), monday - timedelta(days=1)))
     if "minggu ini" in q:
@@ -2066,7 +2094,6 @@ def _period_from_question(question: str, today: date) -> tuple[date, date] | Non
         return start, today
     return None
 
-
 def _earliest_farm_date(session: Session | None, today: date) -> date:
     """Tanggal tertua data Farm (batch masuk paling awal); dipakai bila periode tidak dibatasi."""
     if session is not None:
@@ -2090,7 +2117,7 @@ def _resolve_analysis_period(
     Tanpa keduanya TIDAK ada periode bawaan: seluruh riwayat sejak data tertua s.d. hari ini
     (diringkas per bulan oleh SQL; detail baris hanya untuk 14 hari terakhir).
     """
-    today = date.today()
+    today = _today_wib()
     from_question = _period_from_question(question, today)
     if from_question:
         return from_question
@@ -2168,9 +2195,17 @@ def _find_house(question: str, houses: list[dict[str, Any]]) -> dict[str, Any] |
     matches = []
     for item in houses:
         name = _normal(item["kandang"])
-        aliases = [name, name.removeprefix("kandang ")]
-        if any(a and re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", q) for a in aliases):
-            matches.append(item)
+        short = name.removeprefix("kandang ").removeprefix("kdg ").strip()
+        if not short:
+            continue
+        # Jika nama kandang berupa angka/kode pendek (mis. "4", "9c"), wajib didahului kata kandang/kdg/kd/knd/house.
+        if re.fullmatch(r"\d+[a-z]?", short):
+            if re.search(rf"\b(?:kandang|kandng|kndg|kdg|kd|knd|house)\s*[-:#]?\s*{re.escape(short)}(?![a-z0-9])", q):
+                matches.append(item)
+        else:
+            aliases = [name, short]
+            if any(a and re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", q) for a in aliases):
+                matches.append(item)
     return max(matches, key=lambda x: len(_normal(x["kandang"]))) if matches else None
 
 

@@ -21,7 +21,7 @@ from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.perubahandataayam import PerubahanDataAyam
 from app.model.farm.telurpro import Telurpro
 from app.services.farm.farm_query_engine import (
-    _period_from_question, _sql_date_at_or_before, _sql_date_filter, _to_date,
+    _period_from_question, _sql_date_at_or_before, _sql_date_filter, _to_date, _today_wib,
 )
 
 _BULAN = ("januari februari maret april mei juni juli agustus "
@@ -136,7 +136,7 @@ def parse_user_fact(q: str) -> list[tuple[str, str, int]]:
 
 def save_user_facts(session: Session, user_key: str, facts: list[tuple[str, str, int]]) -> None:
     for jenis, house, value in facts:
-        content = f"{jenis}={value} per {date.today().isoformat()}"
+        content = f"{jenis}={value} per {_today_wib().isoformat()}"
         session.add(FarmAIKnowledge(
             Title=f"{house}: {content}", Content=content,
             Category=f"{_PREFIX}{house}", CreatedBy=user_key,
@@ -313,4 +313,4 @@ def jawab_standar(session: Session, question: str, user_key: str, previous: str 
             question = previous
     elif not is_standard_question(question):
         return None
-    return format_answer(hitung(session, target_date(question, date.today()), user_key))
+    return format_answer(hitung(session, target_date(question, _today_wib()), user_key))

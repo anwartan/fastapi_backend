@@ -8,7 +8,9 @@ from typing import Any
 _DATA_INTENT = re.compile(
     r"\b(berapa|jumlah|total|rata.?rata|bandingkan|perbandingan|produksi|pakan|"
     r"konsumsi|mati|kematian|sakit|vaksin|persentase|persen|naik|turun|"
-    r"analisis|kondisi|rekap|ranking|urutkan)\b", re.I
+    r"analisis|analisa|kondisi|rekap|ranking|urutkan|"
+    r"performa\w*|perfoma\w*|peforma\w*|preforma\w*|kinerja|evaluasi|"
+    r"perkembangan|laporan|lapor|ringkas\w*|cek|semalam|kemarin)\b", re.I
 )
 _HOUSE_LABEL = re.compile(r"\b(?:kandang|kdg|kd|knd|house)\s*[-:#]?\s*\d+[a-z]?\b", re.I)
 _NUMBER = re.compile(r"(?<![A-Za-z])\d+(?:[.,]\d+)?%?")

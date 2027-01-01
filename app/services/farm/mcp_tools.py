@@ -184,7 +184,8 @@ def pakan_ayam_muda(kelompok: str, kelas: str = "", kandang: str = "", dari: str
 @mcp.tool()
 def pakan_ayam_besar(kandang: str = "", dari: str = "", sampai: str = "") -> str:
     """Pakan ayam besar/dewasa (kg) per kandang dan per jenis pakan. kandang kosong = semua. Tanggal YYYY-MM-DD."""
-    awal, akhir = _tgl(dari), _tgl(sampai) or date.today()
+    from app.services.farm.farm_query_engine import _today_wib
+    awal, akhir = _tgl(dari), _tgl(sampai) or _today_wib()
     with Session(engine_db) as s:
         kode = pm._kode_pakan(s)
         ket = table("ketayammkn", column("ID_ayam"), column("Tgl"), column("Jenis"))
@@ -305,7 +306,8 @@ def standar_produksi(tanggal: str = "") -> str:
     from app.services.farm.produksi_standar import hitung, ringkas
 
     with Session(engine_db) as s:
-        return _json(ringkas(hitung(s, _tgl(tanggal) or date.today(), USER_KEY.get())))
+        from app.services.farm.farm_query_engine import _today_wib
+        return _json(ringkas(hitung(s, _tgl(tanggal) or _today_wib(), USER_KEY.get())))
 
 
 @mcp.tool()
@@ -333,7 +335,8 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
     from app.services.farm import produksi_standar as ps
     from app.services.farm.farm_query_engine import _to_date
 
-    awal, akhir = _tgl(dari), _tgl(sampai) or date.today()
+    from app.services.farm.farm_query_engine import _today_wib
+    awal, akhir = _tgl(dari), _tgl(sampai) or _today_wib()
     with Session(engine_db) as s:
         std = ps.load_standard(s)
         if not std:
@@ -386,7 +389,7 @@ def bandingkan_produksi(dari: str = "", sampai: str = "", kandang: str = "") -> 
                     r = isi[-1]
                     if r.Jmlh and r.Persen and r.Persen >= 5:
                         pop = round(r.Jmlh * 100 / r.Persen)
-                    elif m.Jmlh:
+                    elif m and m.Jmlh:
                         pop = m.Jmlh
                 if pop is None or st["persen"] is None:
                     lewat += 1

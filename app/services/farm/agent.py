@@ -319,20 +319,44 @@ def _tanpa_html(teks: str) -> str:
     return "\n".join(b.strip() for b in teks.split("\n") if b.strip())
 
 
+def _coba_fast_path_performa(pesan: str, rentang: tuple) -> tuple[str, dict, str] | None:
+    from app.services.farm.fast_performa import (
+        format_performa_jawaban,
+        hitung_performa_kandang,
+        parse_performa_kandang,
+        today_wib,
+    )
+
+    today = today_wib()
+    parsed = parse_performa_kandang(pesan, today)
+    if not parsed:
+        return None
+    dari_s = (rentang[0].isoformat() if rentang and rentang[0] else None) or parsed["dari"]
+    sampai_s = (rentang[1].isoformat() if rentang and rentang[1] else None) or parsed["sampai"]
+    dari_d = date.fromisoformat(dari_s)
+    sampai_d = date.fromisoformat(sampai_s)
+    with Session(engine_db) as s:
+        hasil = hitung_performa_kandang(s, dari=dari_d, sampai=sampai_d, kandang=parsed.get("kandang"))
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
+    return format_performa_jawaban(hasil), usage, "fast-path-performa"
+
+
 def _coba_fast_path_total_telur(pesan: str, rentang: tuple) -> tuple[str, dict, str] | None:
+    from app.services.farm.fast_performa import today_wib
     from app.services.farm.fast_produksi import (
         format_total_produksi_jawaban,
         hitung_total_produksi_kandang,
         parse_total_produksi_kandang,
     )
 
-    parsed = parse_total_produksi_kandang(pesan, date.today())
+    today = today_wib()
+    parsed = parse_total_produksi_kandang(pesan, today)
     if not parsed:
         return None
     dari = (rentang[0].isoformat() if rentang and rentang[0] else None) or parsed.get("dari") or ""
     sampai = (rentang[1].isoformat() if rentang and rentang[1] else None) or parsed.get("sampai") or ""
     with Session(engine_db) as s:
-        hasil = hitung_total_produksi_kandang(s, kandang=parsed["kandang"], dari=dari, sampai=sampai)
+        hasil = hitung_total_produksi_kandang(s, kandang=parsed["kandang"], dari=dari, sampai=sampai, today=today)
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0}
     return format_total_produksi_jawaban(hasil), usage, "fast-path-db"
 
@@ -343,6 +367,9 @@ def jawab(pesan: str, riwayat: list[dict], user_key: str, warning: dict | None =
         fast = _coba_fast_path_total_telur(pesan, rentang)
         if fast is not None:
             return fast
+        fast_perf = _coba_fast_path_performa(pesan, rentang)
+        if fast_perf is not None:
+            return fast_perf
     token = USER_KEY.set(user_key)
     hasil: list[dict] = []
     token_hasil = _TERKUMPUL.set(hasil)
@@ -406,7 +433,8 @@ def _jawab_dengan_konteks(pesan: str, riwayat: list[dict], user_key: str,
             logger.info("[FARM LEARNING] private=stored global=%s contributors=%s",
                         kontribusi.get("status"), kontribusi.get("contributor_count", 0))
 
-    system = PROMPT + f"\nHari ini: {date.today().isoformat()}."
+    from app.services.farm.fast_performa import today_wib
+    system = PROMPT + f"\nHari ini (WIB): {today_wib().isoformat()}."
     if ajaran:
         system += "\n\nPelajaran dari pengguna (WAJIB diikuti):\n- " + "\n- ".join(ajaran)
     if any(rentang):

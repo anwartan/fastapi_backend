@@ -20,7 +20,7 @@ from app.model.farm.ayam import Ayam
 from app.model.farm.ayammini import Ayammini
 from app.model.farm.mskanakayam import Mskanakayam
 from app.model.farm.telurpro import Telurpro
-from app.services.farm.farm_query_engine import _period_from_question, _to_date
+from app.services.farm.farm_query_engine import _period_from_question, _to_date, _today_wib
 
 # Pola yang menandakan pertanyaan BUKAN sekadar "total butir 1 kandang"
 _BLOCK_INTENT = re.compile(
@@ -104,7 +104,7 @@ def parse_total_produksi_kandang(question: str, today: date | None = None) -> di
     if re.search(r"\b(?:kandang|kdg|kd)\s*[0-9]{1,3}[a-z]?\s*(?:,|dan|&|\+|sama|dengan|s/d|-)\s*[0-9]{1,3}[a-z]?\b", q, re.I):
         return None
 
-    ref = today or date.today()
+    ref = today or _today_wib()
     periode = _period_from_question(q, ref)
     dari = periode[0].isoformat() if periode and periode[0] else None
     sampai = periode[1].isoformat() if periode and periode[1] else None
@@ -119,7 +119,7 @@ def hitung_total_produksi_kandang(
     today: date | None = None,
 ) -> dict[str, Any]:
     """Hitung total butir telur aktual 1 kandang secara akurat dan transparan."""
-    ref = today or date.today()
+    ref = today or _today_wib()
     nama = _rapi_kandang(kandang)
     if not nama:
         return {"status": "invalid", "message": "Nama kandang wajib disebutkan."}
